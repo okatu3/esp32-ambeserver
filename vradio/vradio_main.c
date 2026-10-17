@@ -5,7 +5,7 @@
  *
  *   vradio [-p COM21] [-v] [-g dB] [-j ms] [-d device | -n] [-w dir] [-t s] [-l]
  *     -v  also log every poll/ping        -g  output gain in dB (default 0)
- *     -j  jitter buffer before playing (default 100 ms)
+ *     -j  jitter buffer before playing (default 300 ms)
  *     -d  speaker number from -l (default: Windows' default output)    -n  no speaker
  *     -w  save every call as a WAV file in this folder                -l  list speakers and exit
  *     -t  stop after this many seconds (tests)
@@ -47,6 +47,10 @@ static bool s_in_call;
 static dstar_rx_t s_sd;
 static unsigned s_frames;
 static double s_call_start_ms, s_last_voice_ms;
+/* arrival timing of the call's frames: lateness against an ideal 20 ms clock started by the first frame */
+static double s_first_frame_ms, s_last_frame_ms, s_late_min, s_late_max, s_late_last, s_gap_max;
+static unsigned s_gaps_60;
+static audio_stats_t s_at_start;                /* audio counters when the call's first frame came */
 
 /* audio */
 static audio_out_t *s_audio;
@@ -125,11 +129,20 @@ static void end_call(const char *why)
     logf_("RX  end (%s): %u frames, %.1f s%s%s%s", why, s_frames, s_frames * 0.02, msg[0] ? ", message \"" : "",
           msg, msg[0] ? "\"" : "");
     s_in_call = false;
+    if (s_frames > 1) {
+        /* spread = how far the frames drifted from an even 20 ms pace; final = where the last frame ended up:
+         * final close to spread means a slow sender (drift), final close to 0 means only jitter */
+        logf_("    arrival: average %.2f ms per frame, longest gap %.0f ms, %u gaps over 60 ms, spread %.0f ms, "
+              "final %+.0f ms", (s_last_frame_ms - s_first_frame_ms) / (s_frames - 1), s_gap_max, s_gaps_60,
+              s_late_max - s_late_min, s_late_last);
+    }
     if (s_audio) {
         audio_end_of_call(s_audio);
         const audio_stats_t *as = audio_stats(s_audio);
-        logf_("    audio: %u ms still to play, underruns %u, dropped %u, decode errors %u", audio_queued_ms(s_audio),
-              (unsigned)as->underruns, (unsigned)as->dropped, (unsigned)s_decode_errors);
+        logf_("    audio: %u ms still to play, underruns %u, pauses stretched %u / shortened %u (frames), dropped %u, "
+              "decode errors %u", audio_queued_ms(s_audio), (unsigned)(as->underruns - s_at_start.underruns),
+              (unsigned)(as->stretched - s_at_start.stretched), (unsigned)(as->skipped - s_at_start.skipped),
+              (unsigned)as->dropped, (unsigned)s_decode_errors);
     }
     wav_close(&s_wav);
 }
@@ -141,11 +154,29 @@ static void on_voice(void *ctx, const uint8_t frame[DSTAR_FRAME_LEN], unsigned s
     if (!s_in_call) {
         return;
     }
-    s_last_voice_ms = now_ms();
+    double t = now_ms();
     if (end) {
+        s_last_voice_ms = t;
         end_call("end frame");
         return;
     }
+    if (s_frames == 0) {
+        s_first_frame_ms = t;
+        s_late_min = s_late_max = s_late_last = s_gap_max = 0.0;
+        s_gaps_60 = 0;
+        if (s_audio) {
+            s_at_start = *audio_stats(s_audio);
+        }
+    } else {
+        double gap = t - s_last_voice_ms;
+        double late = t - (s_first_frame_ms + 20.0 * s_frames);
+        s_late_last = late;
+        s_gap_max = gap > s_gap_max ? gap : s_gap_max;
+        s_gaps_60 += gap > 60.0;
+        s_late_min = late < s_late_min ? late : s_late_min;
+        s_late_max = late > s_late_max ? late : s_late_max;
+    }
+    s_last_voice_ms = s_last_frame_ms = t;
     s_frames++;
     dstar_rx_frame(&s_sd, frame);
 
@@ -186,7 +217,7 @@ int main(int argc, char **argv)
 {
     const char *port = "COM21";
     int device = -1;
-    unsigned prebuffer_ms = 100;
+    unsigned prebuffer_ms = 300;          /* 100 ms gave 22 underruns on a Peanut call via XRF080 */
     bool speaker = true;
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "-p") == 0 && i + 1 < argc) {

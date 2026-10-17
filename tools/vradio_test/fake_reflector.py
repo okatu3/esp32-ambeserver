@@ -1,0 +1,115 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""A stand-in reflector for testing vradio/refl_rx.py without the internet: accepts one DExtra or DCS link,
+answers keepalives, then streams the AMBE frames of a file (from make_ambe.py) in real time as one call, with
+the formats of xlxd (DExtra: DSVT 56/27-byte packets; DCS: 100-byte "0001" packets).
+
+  fake_reflector.py --proto dextra|dcs --ambe FILE [--port N] [--msg TEXT] [--pace MS] [--jitter MS]"""
+import argparse, random, socket, struct, time
+
+SYNC = bytes([0x55, 0x2D, 0x16])
+SCR = bytes([0x70, 0x4F, 0x93])
+
+
+def crc_dstar(data):
+    crc = 0xFFFF
+    for b in data:
+        crc ^= b
+        for _ in range(8):
+            crc = (crc >> 1) ^ 0x8408 if crc & 1 else crc >> 1
+    return (~crc) & 0xFFFF
+
+
+def field(s, n):
+    return s.upper().ljust(n)[:n].encode()
+
+
+def frames12(ambe, msg):
+    msg = msg.ljust(20)[:20].encode()
+    out = []
+    for i, a in enumerate(ambe):
+        pos = i % 21
+        if pos == 0:
+            sd = SYNC
+        else:
+            raw = b"\x66\x66\x66"
+            if pos <= 8:
+                part = (pos - 1) // 2
+                c = msg[part * 5:part * 5 + 5]
+                raw = bytes([0x40 | part]) + c[:2] if pos & 1 else c[2:5]
+            sd = bytes(x ^ y for x, y in zip(raw, SCR))
+        out.append(a + sd)
+    return out
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--proto", choices=["dextra", "dcs"], required=True)
+    ap.add_argument("--ambe", required=True)
+    ap.add_argument("--port", type=int)
+    ap.add_argument("--msg", default="FAKE REFLECTOR TEST")
+    ap.add_argument("--pace", type=float, default=20.0, help="ms per frame (a real Peanut call via XRF080 came at 22.4)")
+    ap.add_argument("--jitter", type=float, default=0.0, help="random extra delay per frame, 0..N ms (frames then come in bursts)")
+    a = ap.parse_args()
+    port = a.port or (30001 if a.proto == "dextra" else 30051)
+    d = open(a.ambe, "rb").read()
+    ambe = [d[i:i + 9] for i in range(0, len(d) - 8, 9)]
+    fr = frames12(ambe, a.msg)
+    h39 = b"\x00\x00\x00" + field("XLX999 B", 8) + field("XLX999 G", 8) + field("CQCQCQ", 8) + field("JA9TST", 8) + field("FAKE", 4)
+
+    u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    u.bind(("127.0.0.1", port))
+    u.settimeout(30)
+    p, peer = u.recvfrom(2048)
+    ok = (len(p) == 11 and p[9:10] != b" ") if a.proto == "dextra" else len(p) == 519
+    print(f"connect from {peer}: {len(p)} bytes, callsign {p[:8]!r}, module {p[8:9]!r} -> {p[9:10]!r}: {'ok' if ok else 'BAD'}", flush=True)
+    if not ok:
+        return
+    u.sendto(p[:10] + b"ACK\x00", peer)
+    keepalives = 0
+    u.settimeout(0.001)
+    t_start = time.perf_counter() + 1.0
+    sid = struct.pack("<H", 0x1234)
+    i = -1                                       # -1: header still to send
+    t = t_start
+    disconnected = False
+    while not disconnected:
+        try:
+            q, _ = u.recvfrom(2048)
+            if len(q) == 11 and q[9:10] == b" ":
+                disconnected = True
+                print("disconnect received", flush=True)
+            elif len(q) in (9, 17):
+                keepalives += 1
+        except (socket.timeout, BlockingIOError, ConnectionResetError):
+            pass
+        now = time.perf_counter()
+        if i <= len(fr) and now >= t:
+            if a.proto == "dextra":
+                if i < 0:
+                    c = crc_dstar(h39)
+                    u.sendto(b"DSVT\x10\x00\x00\x00\x20\x00\x01\x02" + sid + b"\x80" + h39 + struct.pack("<H", c), peer)
+                elif i < len(fr):
+                    u.sendto(b"DSVT\x20\x00\x00\x00\x20\x00\x01\x02" + sid + bytes([i % 21]) + fr[i], peer)
+                else:
+                    u.sendto(b"DSVT\x20\x00\x00\x00\x20\x00\x01\x02" + sid + bytes([(i % 21) | 0x40]) +
+                             bytes([0x55, 0xC8, 0x7A, 0, 0, 0, 0, 0, 0, 0x25, 0x1A, 0xC6]), peer)
+            else:
+                if i >= 0:
+                    last = i == len(fr)
+                    f12 = fr[i] if not last else bytes([0x55, 0xC8, 0x7A, 0, 0, 0, 0, 0, 0, 0x25, 0x1A, 0xC6])
+                    pkt = b"0001" + h39 + sid + bytes([(i % 21) | (0x40 if last else 0)]) + f12
+                    pkt += struct.pack("<I", i)[:3] + b"\x01" + b"\x00" * 38
+                    u.sendto(pkt, peer)
+            i += 1
+            if i > 0:
+                nominal = t_start + (i - 1) * a.pace / 1000.0
+                t = max(t, nominal + random.uniform(0, a.jitter) / 1000.0)   # never earlier than the previous frame
+            if i == len(fr) + 1:
+                print(f"stream sent: {len(fr)} frames", flush=True)
+        if now - t_start > len(fr) * 0.02 + 15:
+            break
+    print(f"keepalives received: {keepalives}", flush=True)
+
+
+if __name__ == "__main__":
+    main()

@@ -2,6 +2,10 @@
 /* Speaker output for received calls (Win32 waveOut, 8 kHz, 16 bit, mono) with a jitter buffer: RS-MS3W delivers
  * voice faster than real time (one frame per ACK, about 16.6 ms apart) and the network adds gaps, so playback
  * starts only when `prebuffer_ms` of audio is queued, then runs at the sound card's own 20 ms pace.
+ * Adaptive playout: a call can also arrive slower than real time on average (a Peanut call via XRF080 needed
+ * 17.0 s for 15.2 s of voice), which no fixed buffer survives. So when the buffer runs low, a quiet frame (pause
+ * between words) is played again (up to 4 times when the buffer is very low); when it grows far beyond the target, quiet frames are left out. Speech
+ * frames are never repeated or dropped.
  * Single-threaded: call audio_pump() often (every few ms) from the same loop that pushes frames. */
 #include <stdbool.h>
 #include <stdint.h>
@@ -14,6 +18,7 @@ typedef struct {
     uint32_t frames_played, underruns;      /* underrun: the queue ran dry in the middle of a call */
     uint32_t max_queue_ms;                  /* deepest the buffer got */
     uint32_t dropped;                       /* frames thrown away because the buffer was full */
+    uint32_t stretched, skipped;            /* extra plays of quiet frames / quiet frames left out, to follow the sender's pace */
 } audio_stats_t;
 
 /* device: -1 = Windows' default output. Returns NULL (and prints why) on failure. */

@@ -7,8 +7,10 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define NBUF       16                       /* frames handed to the sound card at once (320 ms) */
+#define NBUF       4                        /* frames handed to the sound card ahead (80 ms): the playout decisions
+                                               below are taken close to the moment a frame is heard */
 #define FIFO_LEN   3000                     /* frames waiting in the jitter buffer (60 s: a call arriving faster than real time is never cut) */
+#define QUIET_RMS  400.0f                   /* below this (-38 dBFS) a frame is a pause that may be stretched or left out */
 
 struct audio_out {
     HWAVEOUT wo;
@@ -16,9 +18,11 @@ struct audio_out {
     int16_t buf[NBUF][AUDIO_FRAME];
     bool busy[NBUF];                        /* handed to the sound card, not yet done */
     int16_t fifo[FIFO_LEN][AUDIO_FRAME];
+    bool quiet[FIFO_LEN];
     unsigned head, count;                   /* fifo read position and fill */
-    unsigned prebuffer;                     /* frames */
+    unsigned prebuffer;                     /* frames: start threshold and the depth playout aims for */
     bool playing, flushing;
+    unsigned repeats;                       /* extra plays of the head frame so far (pause stretching) */
     audio_stats_t st;
 };
 
@@ -92,7 +96,13 @@ void audio_push(audio_out_t *a, const int16_t pcm[AUDIO_FRAME])
         a->st.dropped++;
         return;
     }
-    memcpy(a->fifo[(a->head + a->count) % FIFO_LEN], pcm, sizeof(a->fifo[0]));
+    unsigned slot = (a->head + a->count) % FIFO_LEN;
+    memcpy(a->fifo[slot], pcm, sizeof(a->fifo[0]));
+    float e = 0.0f;
+    for (int i = 0; i < AUDIO_FRAME; ++i) {
+        e += (float)pcm[i] * (float)pcm[i];
+    }
+    a->quiet[slot] = e < QUIET_RMS * QUIET_RMS * AUDIO_FRAME;
     a->count++;
     a->flushing = false;
     unsigned q = audio_queued_ms(a);
@@ -127,13 +137,34 @@ void audio_pump(audio_out_t *a)
         a->playing = false;
         return;
     }
+    /* Below the target depth a pause frame is played twice, below half of it up to 4 times: a slow sender (Peanut via
+     * XRF080: 21.9 ms per frame, then a 226 ms gap in the middle of a sentence) must be caught up in the pauses
+     * that come before the next long stretch of speech. Above 3 x target, pause frames are left out. */
+    unsigned target = a->prebuffer > 2 ? a->prebuffer : 2;
+    unsigned high = a->prebuffer * 3;
     for (int i = 0; i < NBUF && a->count > 0; ++i) {
         if (a->busy[i]) {
             continue;
         }
+        unsigned total = a->count + card_queue(a);
+        bool quiet = a->quiet[a->head] && !a->flushing;
+        if (quiet && total > high && a->repeats == 0) {
+            a->head = (a->head + 1) % FIFO_LEN;                   /* leave a pause frame out */
+            a->count--;
+            a->st.skipped++;
+            --i;                                                  /* this sound card buffer is still free */
+            continue;
+        }
         memcpy(a->buf[i], a->fifo[a->head], sizeof(a->buf[i]));
-        a->head = (a->head + 1) % FIFO_LEN;
-        a->count--;
+        unsigned max_repeats = total * 2 <= target ? 3 : (total < target ? 1 : 0);
+        if (quiet && a->repeats < max_repeats) {
+            a->repeats++;                                         /* play this pause frame once more */
+            a->st.stretched++;
+        } else {
+            a->repeats = 0;
+            a->head = (a->head + 1) % FIFO_LEN;
+            a->count--;
+        }
         a->hdr[i].dwFlags &= ~WHDR_DONE;
         if (waveOutWrite(a->wo, &a->hdr[i], sizeof(WAVEHDR)) == MMSYSERR_NOERROR) {
             a->busy[i] = true;
