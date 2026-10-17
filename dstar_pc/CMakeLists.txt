@@ -1,0 +1,43 @@
+# dstar_pc: a software-only D-STAR station for reflectors (DExtra / DCS), see README.md.
+# The codec is the firmware's (main/ambe_codec.c, dv3000_protocol.c, noise_reduce.c + mbelib-neo, as in
+# pc_server); D-STAR framing, audio output and WAV come from vradio/. Build with dstar_pc\build.bat.
+cmake_minimum_required(VERSION 3.16)
+project(dstar_pc C)
+
+set(ROOT "${CMAKE_CURRENT_LIST_DIR}/..")
+include("${ROOT}/pc_server/mbelib_neo.cmake")
+
+add_library(dstar_core STATIC
+    engine.c refl.c vocoder.c mic_win.c itap_host.c
+    "${ROOT}/vradio/dstar.c" "${ROOT}/vradio/audio_win.c" "${ROOT}/vradio/wav.c"
+    "${ROOT}/vradio/itap_radio.c" "${ROOT}/vradio/serial_win.c"
+    "${ROOT}/main/ambe_codec.c" "${ROOT}/main/dv3000_protocol.c" "${ROOT}/main/noise_reduce.c")
+target_include_directories(dstar_core PUBLIC "${CMAKE_CURRENT_LIST_DIR}" "${ROOT}/vradio"
+                                      PRIVATE "${ROOT}/pc_server/shim" "${ROOT}/main")
+# ESP_PLATFORM: the firmware's tuned encoder path, ESP-IDF headers from pc_server/shim (as in pc_server).
+target_compile_definitions(dstar_core PRIVATE ESP_PLATFORM=1 _USE_MATH_DEFINES _CRT_SECURE_NO_WARNINGS)
+target_link_libraries(dstar_core PUBLIC mbelib_neo ws2_32 winmm)
+
+add_executable(dstar_cli cli_main.c)
+target_link_libraries(dstar_cli PRIVATE dstar_core)
+
+if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/gui_main.c")
+    add_executable(dstar_pc WIN32 gui_main.c)
+    target_link_libraries(dstar_pc PRIVATE dstar_core comctl32)
+    if(NOT MSVC)
+        target_link_options(dstar_pc PRIVATE -municode)   # wWinMain (Unicode window)
+    endif()
+endif()
+
+foreach(t dstar_core dstar_cli dstar_pc)
+    if(TARGET ${t})
+        if(MSVC)
+            set_property(TARGET ${t} PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+        else()
+            target_compile_options(${t} PRIVATE -Wall -Wextra -Wno-unused-parameter)
+            if(NOT t STREQUAL "dstar_core")
+                target_link_options(${t} PRIVATE -static)
+            endif()
+        endif()
+    endif()
+endforeach()
