@@ -1,0 +1,34 @@
+#pragma once
+/* Speaker output for received calls (Win32 waveOut, 8 kHz, 16 bit, mono) with a jitter buffer: RS-MS3W delivers
+ * voice faster than real time (one frame per ACK, about 16.6 ms apart) and the network adds gaps, so playback
+ * starts only when `prebuffer_ms` of audio is queued, then runs at the sound card's own 20 ms pace.
+ * Single-threaded: call audio_pump() often (every few ms) from the same loop that pushes frames. */
+#include <stdbool.h>
+#include <stdint.h>
+
+#define AUDIO_FRAME 160                     /* samples per 20 ms frame */
+
+typedef struct audio_out audio_out_t;
+
+typedef struct {
+    uint32_t frames_played, underruns;      /* underrun: the queue ran dry in the middle of a call */
+    uint32_t max_queue_ms;                  /* deepest the buffer got */
+    uint32_t dropped;                       /* frames thrown away because the buffer was full */
+} audio_stats_t;
+
+/* device: -1 = Windows' default output. Returns NULL (and prints why) on failure. */
+audio_out_t *audio_open(int device, unsigned prebuffer_ms);
+void audio_close(audio_out_t *a);
+
+/* Queues one 20 ms frame (dropped, with a count, when more than 60 s are already waiting). */
+void audio_push(audio_out_t *a, const int16_t pcm[AUDIO_FRAME]);
+/* The call ended: play what is queued even if it is less than the prebuffer. */
+void audio_end_of_call(audio_out_t *a);
+/* Recycles finished buffers and hands queued frames to the sound card. */
+void audio_pump(audio_out_t *a);
+
+/* Milliseconds of audio queued or playing. */
+unsigned audio_queued_ms(const audio_out_t *a);
+const audio_stats_t *audio_stats(const audio_out_t *a);
+/* Prints the output devices (index and name) to stderr. */
+void audio_list_devices(void);

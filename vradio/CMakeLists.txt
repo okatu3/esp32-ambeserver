@@ -18,9 +18,14 @@ else()
     target_link_options(itap_sim PRIVATE -static)
 endif()
 
-# Stage 2: the virtual radio on a COM port (com0com pair) for RS-MS3W. Receive only.
-add_executable(vradio vradio_main.c serial_win.c)
-target_link_libraries(vradio PRIVATE vradio_core winmm)
+# Stage 2/3: the virtual radio on a COM port (com0com pair) for RS-MS3W. Receive only; decodes with the
+# firmware's codec (main/ambe_codec.c + mbelib-neo, as in pc_server) and plays the calls.
+set(ROOT "${CMAKE_CURRENT_LIST_DIR}/..")
+include("${ROOT}/pc_server/mbelib_neo.cmake")
+add_executable(vradio vradio_main.c serial_win.c audio_win.c wav.c "${ROOT}/main/ambe_codec.c")
+target_include_directories(vradio PRIVATE "${ROOT}/pc_server/shim" "${ROOT}/main")
+target_compile_definitions(vradio PRIVATE _USE_MATH_DEFINES _CRT_SECURE_NO_WARNINGS)
+target_link_libraries(vradio PRIVATE vradio_core mbelib_neo winmm)
 if(MSVC)
     set_property(TARGET vradio PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 else()

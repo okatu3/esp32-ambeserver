@@ -15,6 +15,12 @@ import os, random, socket, sys, threading, time, queue
 
 ARGS = [a for a in sys.argv[1:] if not a.startswith("--")]
 NO_REPLY = "--no-reply" in sys.argv
+# --ambe=FILE: the first call carries these real AMBE frames (9 bytes each, from make_ambe.py) instead of random ones
+AMBE_FILE = next((a[7:] for a in sys.argv if a.startswith("--ambe=")), None)
+REAL_AMBE = []
+if AMBE_FILE:
+    d = open(AMBE_FILE, "rb").read()
+    REAL_AMBE = [d[i:i + 9] for i in range(0, len(d) - 8, 9)]
 ADDR = ARGS[0] if ARGS else "127.0.0.1:20001"
 host, _, port = ADDR.partition(":")
 ACK_WAIT = 0.06                               # QnetITAP gives up on the radio after 60 ms (terminal mode)
@@ -59,6 +65,8 @@ class Link:
     def __init__(self):
         if ADDR.upper().startswith("COM"):
             self.s = SerialSock(ADDR)
+        elif ADDR.upper().startswith("CNC"):          # com0com's own port names (CNCA0 / CNCB0)
+            self.s = SerialSock("\\\\.\\" + ADDR)
         else:
             self.s = socket.create_connection((host, int(port)))
             self.s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -121,12 +129,12 @@ class Link:
         check(ok, f"{what} ({'%.1f ms' % ((t - t0) * 1000) if t else 'nothing'}{'' if ok or f is None else ', got ' + f.hex(' ')})")
         return f
 
-def build_frames(n, msg):
+def build_frames(n, msg, real=None):
     """n voice frames as a radio/PC sends them: sync at position 0, message in positions 1..8."""
     out = []
     msg = msg.ljust(20)[:20].encode()
     for i in range(n):
-        ambe = os.urandom(9)
+        ambe = real[i] if real else os.urandom(9)
         pos = i % 21
         if pos == 0:
             sd = SYNC
@@ -153,13 +161,13 @@ def decode_message(frames):
                 msg[p * 5:p * 5 + 5] = (a[1:] + b).decode("latin-1")
     return "".join(msg).rstrip()
 
-def call_to_radio(L, nframes, msg):
+def call_to_radio(L, nframes, msg, real=None):
     hdr = bytes([0, 0, 0]) + field("JR3VH  G", 8) + field("JR3VH  B", 8) + field("CQCQCQ", 8) \
         + field("JA3TST", 8) + field("TEST", 4)
     L.write(bytes([0x29, 0x20]) + hdr)
     L.expect(b"\x03\x21\x00", ACK_WAIT, "header PC->radio acknowledged within 60 ms")
     L.expect(b"\x03\x03\x01", ACK_WAIT, "then a pong with status 01 (receiving), unasked, like the ID-31")
-    frames = build_frames(nframes, msg)
+    frames = build_frames(nframes, msg, real)
     late = bad = 0
     for counter, (pos, f) in enumerate(frames):
         L.write(bytes([0x10, 0x22, counter & 0xFF, pos]) + f)
@@ -243,7 +251,7 @@ def main():
     L.write(b"\x02\x02")
     L.expect(b"\x03\x03", 0.05, "still in step after a CI-V frame and junk")
 
-    sent = call_to_radio(L, 63, "HELLO FROM TEST 123")
+    sent = call_to_radio(L, len(REAL_AMBE) or 63, "HELLO FROM TEST 123", REAL_AMBE or None)
     reply_from_radio(L, sent, "ECHO HELLO FROM TEST")
 
     print("-- second, shorter call (state reset between calls) --")
