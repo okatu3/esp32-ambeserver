@@ -35,3 +35,10 @@ __pycache__/
 # PC server build (pc_server/build.bat)
 build_pc/
 build_vradio/
+
+# itap_tap.py / usb2itap.py recordings (contain callsigns)
+*.jsonl
+*.pcap
+*.pcapng
+itap_*.txt
+recordings/*.txt
