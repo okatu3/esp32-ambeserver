@@ -15,7 +15,9 @@ ADDR = sys.argv[1] if len(sys.argv) > 1 else "127.0.0.1:20001"
 host, _, port = ADDR.partition(":")
 ACK_WAIT = 0.06                               # QnetITAP gives up on the radio after 60 ms (terminal mode)
 SYNC = bytes([0x55, 0x2D, 0x16])
-END = bytes([0x55, 0x55, 0x55, 0x55, 0xC8, 0x7A, 0, 0, 0, 0, 0, 0])
+# Last-frame payloads as recorded on 2026-10-17 (not the air end pattern 55 55 55 55 C8 7A ...)
+END = bytes([0x55, 0xC8, 0x7A] + [0x55] * 9)          # what RS-MS3W sends to the radio
+RADIO_END = bytes([0x55, 0xC8, 0x7A] + [0] * 9)       # what the ID-31 sends
 SCR = bytes([0x70, 0x4F, 0x93])
 RADIO_LENS = {3, 4, 0x10, 0x2C}               # what a radio sends (DStarRepeater's getResponse)
 
@@ -41,6 +43,7 @@ class Link:
         self.s = socket.create_connection((host, int(port)))
         self.s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         self.q = queue.Queue()
+        self.ff_run, self.after_frame = 0, False
         threading.Thread(target=self.reader, daemon=True).start()
 
     def reader(self):
@@ -55,8 +58,18 @@ class Link:
             buf += d
             while buf:
                 if buf[0] == 0xFF:
+                    # The radio answers each poll with FF FF FF (ID-31, recorded 2026-10-17); the 0xFF after a
+                    # frame is only its terminator.
+                    if self.after_frame:
+                        self.after_frame = False
+                    else:
+                        self.ff_run += 1
+                        if self.ff_run == 3:
+                            self.ff_run = 0
+                            self.q.put((time.perf_counter(), b"POLL-ECHO"))
                     buf = buf[1:]
                     continue
+                self.ff_run = 0
                 if buf[0] not in RADIO_LENS:
                     self.q.put((time.perf_counter(), b"BAD:" + buf[:1]))
                     buf = buf[1:]
@@ -65,6 +78,7 @@ class Link:
                     break
                 self.q.put((time.perf_counter(), buf[:buf[0]]))
                 buf = buf[buf[0]:]
+                self.after_frame = True
 
     def write(self, frame, term=True):
         data = frame + (b"\xff" if term else b"")
@@ -124,6 +138,7 @@ def call_to_radio(L, nframes, msg):
         + field("JA3TST", 8) + field("TEST", 4)
     L.write(bytes([0x29, 0x20]) + hdr)
     L.expect(b"\x03\x21\x00", ACK_WAIT, "header PC->radio acknowledged within 60 ms")
+    L.expect(b"\x03\x03\x01", ACK_WAIT, "then a pong with status 01 (receiving), unasked, like the ID-31")
     frames = build_frames(nframes, msg)
     late = bad = 0
     for counter, (pos, f) in enumerate(frames):
@@ -136,6 +151,7 @@ def call_to_radio(L, nframes, msg):
     check(late == 0 and bad == 0, f"{nframes} voice frames acknowledged with their counter within 60 ms (late {late}, wrong {bad})")
     L.write(bytes([0x10, 0x22, nframes & 0xFF, (nframes % 21) | 0x40]) + END)
     L.expect(bytes([4, 0x23, nframes & 0xFF, 0]), ACK_WAIT, "end frame acknowledged")
+    L.expect(b"\x03\x03\x00", 0.5, "then a pong with status 00 (idle again)")
     return [f for _, f in frames]
 
 def reply_from_radio(L, sent, expect_msg):
@@ -171,8 +187,8 @@ def reply_from_radio(L, sent, expect_msg):
     check([g[:9] for g in got] == [s[:9] for s in sent], "AMBE frames echoed unchanged and in order")
     m = decode_message(got)
     check(m == expect_msg, f"slow-data message \"{m}\" (expected \"{expect_msg}\")")
-    check(end is not None and end[4:10] == END[:6] and end[2] == len(got) & 0xFF and (end[3] & 0x1F) == len(got) % 21,
-          "end frame: flag 0x40, next counter and position, end pattern")
+    check(end is not None and end[4:16] == RADIO_END and end[2] == len(got) & 0xFF and (end[3] & 0x1F) == len(got) % 21,
+          "end frame: flag 0x40, next counter and position, 55 C8 7A 00.. like the ID-31")
     if len(times) > 1:
         d = [(b - a) * 1000 for a, b in zip(times, times[1:])]
         span = (times[-1] - times[0]) * 1000 / (len(times) - 1)
@@ -182,11 +198,18 @@ def reply_from_radio(L, sent, expect_msg):
 def main():
     random.seed(1)
     L = Link()
-    for _ in range(18):                       # connection start: polls, no answer expected
+    # Connection start as RS-MS3W does it (recorded with an ID-31): a poll FF FF FF every ~109 ms (faster here)
+    # until the radio has answered 10 of them with FF FF FF, then pings.
+    echoes = polls = 0
+    while echoes < 10 and polls < 30:
         L.write(b"\xff\xff", term=True)
-        time.sleep(0.005)
-    t, f = L.get(0.2)
-    check(f is None, "no answer to polls")
+        polls += 1
+        t, f = L.get(0.05)
+        if f == b"POLL-ECHO":
+            echoes += 1
+        elif f is not None:
+            check(False, f"unexpected answer to a poll: {f.hex(' ')}")
+    check(echoes == 10 and polls == 10, f"every poll answered with FF FF FF ({echoes} answers to {polls} polls)")
     for i in range(3):
         L.write(b"\x02\x02")
         L.expect(b"\x03\x03", 0.05, f"ping {i + 1} answered with pong")

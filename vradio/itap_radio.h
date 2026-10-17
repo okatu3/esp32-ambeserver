@@ -25,7 +25,7 @@ typedef struct {
 } itap_callbacks_t;
 
 typedef struct {
-    uint32_t pings, headers_in, voice_in, acks_in, unknown, resyncs;
+    uint32_t polls, pings, headers_in, voice_in, acks_in, unknown, resyncs;
     uint32_t headers_out, voice_out;
 } itap_stats_t;
 
@@ -34,6 +34,9 @@ typedef struct {
     uint8_t buf[ITAP_MAX_FRAME];
     size_t len;
     bool civ;                      /* collecting a CI-V frame (FE FE ... FD) */
+    uint8_t ff_run;                /* consecutive poll bytes (0xFF) outside a frame */
+    bool after_frame;              /* the next 0xFF is the terminator of the frame just read */
+    bool rx_busy;                  /* a call from the PC is in progress (pong status 01) */
     uint8_t tx_counter;            /* ordinal of our next voice frame, reset by each header */
     itap_stats_t st;
 } itap_radio_t;

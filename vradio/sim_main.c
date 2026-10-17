@@ -216,8 +216,8 @@ int main(int argc, char **argv)
             reply_step();
         }
         const itap_stats_t *st = &s_radio.st;
-        fprintf(stderr, "[I] PC disconnected. pings %u, in: headers %u voice %u acks %u, out: headers %u voice %u, "
-                        "unknown %u, resyncs %u\n", st->pings, st->headers_in, st->voice_in, st->acks_in,
+        fprintf(stderr, "[I] PC disconnected. polls %u, pings %u, in: headers %u voice %u acks %u, out: headers %u voice %u, "
+                        "unknown %u, resyncs %u\n", st->polls, st->pings, st->headers_in, st->voice_in, st->acks_in,
                 st->headers_out, st->voice_out, st->unknown, st->resyncs);
         closesocket(s_client);
         s_client = INVALID_SOCKET;
