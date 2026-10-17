@@ -52,8 +52,12 @@ SCORE onset_avg 0.00 frames  onset_max 0  glides 0/12  mid_err 63/201  gap_open 
 | `level` | ボードで復号した音と入力の、大きさの差 | 0 dB 付近 |
 | `tone` | 1 kHz の音の、大きさの差 | 0 dB 付近 |
 
-* Wi-Fi の系統では、`score.py` / `latency.py` はそのままでは使えません（シリアル用）。UDP で同じパケットを
-  送る形に直せば使えます（`stats.py` は UDP に対応）。
+* Wi-Fi の系統と PC 版（`pc_server/`）では、COM ポートの代わりに `udp:アドレス[:ポート]` を指定します
+  （BlueDV と同じく、1 パケット = 1 データグラムで送ります。ポートを省くと 2460）。
+  ```
+  python tools/audio_test/score.py udp:192.168.0.100 t_clean.wav decoded.wav
+  python tools/audio_test/latency.py udp:127.0.0.1 t_clean.wav
+  ```
 * ボードの USB シリアルは、PC が RTS だけ ON で開くとリセットされます。ツールは DTR・RTS とも OFF で開きます。
 
 ## 4. 現在の基準値（`usb-esp32`、2026-10-17）

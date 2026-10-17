@@ -50,6 +50,7 @@
 * [PROTOCOL.md](PROTOCOL.md)：実装している DV3000 パケットと、調整用の独自コマンド
 * [AUDIO_FINDINGS.md](AUDIO_FINDINGS.md)：音質について調べたこと、わかったこと、**未解決の課題（助けてほしいこと）**
 * [TESTING.md](TESTING.md)：試験のしかたと、試験用のツール（`tools/audio_test/`）
+* [../pc_server/README.md](../pc_server/README.md)：ハードウェアなしの PC 版（同じ符号化のコードを Windows の .exe にしたもの。`esp32` 系統）
 * [BlueDV_D-STAR_hosts_fix.pdf](BlueDV_D-STAR_hosts_fix.pdf)：BlueDV の D-STAR のホスト一覧のエラーの回避手順
 
 ## ライセンスと特許

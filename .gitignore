@@ -31,3 +31,6 @@ sdkconfig.s3
 .vscode/
 *.code-workspace
 __pycache__/
+
+# PC server build (pc_server/build.bat)
+build_pc/

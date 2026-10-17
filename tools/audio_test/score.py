@@ -1,14 +1,15 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Runs a test WAV through the board (encode, then decode by the board) and scores it against the truth file.
-  score.py COMx test.wav [decoded_out.wav]
+  score.py COMx|udp:HOST[:PORT] test.wav [decoded_out.wav]
 Scores: onset = frames after each word start until the decoded pitch is within 12 % (and stays for 2 frames);
 glide = words whose first decoded frames start >25 % off; gap_open = AMBE voice frames sent in gaps;
 level = decoded minus input level on voiced frames; tone = decoded 1 kHz level and peak frequency."""
-import sys, time, wave, struct, math, serial
+import sys, time, wave, struct, math
+from link import open_link
 port, src = sys.argv[1], sys.argv[2]
 w = wave.open(src); pcm = w.readframes(w.getnframes()); n = len(pcm) // 320
 truth = open(src + ".truth").read().split("\n")
-s = serial.Serial(); s.port = port; s.baudrate = 460800; s.timeout = 0.02; s.dtr = False; s.rts = False; s.open()
+s = open_link(port, 0.02)
 time.sleep(0.3); s.read(65536)
 def xfer(pkt, hdr, size):
     s.write(pkt); buf = b""; t = time.time()

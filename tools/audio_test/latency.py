@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Real-time encode test over USB: speech paced like BlueDV (5 frames / 100 ms), per-frame reply latency."""
-import sys, time, wave, struct, threading, serial
+import sys, time, wave, struct, threading
+from link import open_link
 w = wave.open(sys.argv[2]); pcm = w.readframes(w.getnframes()); n = len(pcm)//320
 n = min(n, int(sys.argv[3]) if len(sys.argv) > 3 else n)
-s = serial.Serial(); s.port=sys.argv[1]; s.baudrate=460800; s.timeout=0.05; s.dtr=False; s.rts=False; s.open(); time.sleep(0.5); s.read(65536)
+s = open_link(sys.argv[1], 0.05); time.sleep(0.5); s.read(65536)
 s.write(bytes.fromhex("6100010033")); time.sleep(0.3); s.write(bytes.fromhex("610003004b0505")); s.write(bytes.fromhex("61000d000a013007634000000000000048")); time.sleep(0.3); s.read(65536)
 sent_t = []; recv_t = []; stop = False; buf = bytearray()
 def rd():
