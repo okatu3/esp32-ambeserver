@@ -42,3 +42,4 @@ build_vradio/
 *.pcapng
 itap_*.txt
 recordings/*.txt
+recordings/*.log

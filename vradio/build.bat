@@ -13,4 +13,4 @@ if exist "%W64DEVKIT%\bin\gcc.exe" (
 cd /d "%~dp0.."
 cmake -S vradio -B build_vradio -G Ninja -DCMAKE_BUILD_TYPE=Release || exit /b 1
 cmake --build build_vradio || exit /b 1
-echo Built build_vradio\itap_sim.exe
+echo Built build_vradio\itap_sim.exe and build_vradio\vradio.exe

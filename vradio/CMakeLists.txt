@@ -17,3 +17,13 @@ else()
     target_compile_options(itap_sim PRIVATE -Wall -Wextra)
     target_link_options(itap_sim PRIVATE -static)
 endif()
+
+# Stage 2: the virtual radio on a COM port (com0com pair) for RS-MS3W. Receive only.
+add_executable(vradio vradio_main.c serial_win.c)
+target_link_libraries(vradio PRIVATE vradio_core winmm)
+if(MSVC)
+    set_property(TARGET vradio PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+else()
+    target_compile_options(vradio PRIVATE -Wall -Wextra)
+    target_link_options(vradio PRIVATE -static)
+endif()

@@ -192,8 +192,8 @@ python tools\vradio_test\itap_host.py
 まだ確かめていないこと：本物の RS-MS3W との相性（1.6 の 4 点）。これは段階 1・2 で確かめる。
 
 ### 3.2 段階 1：ID-31 と RS-MS3W の通信を記録する
-2 つの方法を用意した。この PC では com0com のドライバーが読み込まれなかった（2026-10-17、入れ直しても COM20/21 が
-`SERIALCOMM` に出ない）ので、**方法 A（USBPcap）** を使う。どちらの方法でも、止めると 1.6 の答え（CI-V などの ITAP
+2 つの方法を用意した。記録のときは com0com 3.0.0.0 のドライバーが Windows 11 で読み込まれなかった（コード 52）ので、
+**方法 A（USBPcap）** を使った（そのあと 2.2.2.0 で解決。3.3）。どちらの方法でも、止めると 1.6 の答え（CI-V などの ITAP
 以外のもの、pong の値、無線機ヘッダーの最後のバイトと CRC、送る間隔、ACK）を集計して、`.jsonl` の隣の `.txt` に書く。
 
 #### 方法 A：USB の通信を記録する（USBPcap、仮想 COM ポートは使わない）
@@ -239,9 +239,43 @@ RS-MS3W が設定した RTS・DTR も ID-31 へ伝えて、記録に残す。
 * どちらの方法も記録するだけで、中身は変えない。ID-31 は本物の無線機として普通に動く。
 * 記録には自分のコールサインが入る。録音と同じく、リポジトリには入れない（`recordings\` に置く。`.gitignore` で
   `*.jsonl`、`*.pcap`、`*.pcapng`、`recordings/*.txt` を除外）。
-* **段階 2 への影響**：vradio を RS-MS3W につなぐには、仮想 COM ポートの組（com0com など）が要る。この PC で
-  com0com が使えないままなら、別の方法を考える必要がある（例：署名の新しい仮想 COM ドライバー、または USB の
-  シリアル機器として振る舞う小さなボード（手元の Raspberry Pi Pico や ESP32-S3）を、RS-MS3W と vradio の間に置く）。
+### 3.3 仮想 COM ポートの組（段階 2 の準備、2026-10-17）
+vradio を RS-MS3W につなぐには、仮想 COM ポートの組が要る。
+* **com0com 3.0.0.0**（SourceForge の `com0com-3.0.0.0-i386-and-x64-signed`、署名 CyberCircuits）：Windows 11 では
+  ドライバーが読み込まれない（デバイス マネージャーでコード 52、`CM_PROB_UNSIGNED_DRIVER`）。
+* **com0com 2.2.2.0**（SourceForge の `com0com-2.2.2.0-x64-fre-signed.zip`、署名 Steven William Hatchett）：**動いた**。
+  ```
+  （3.0.0.0 を外す）管理者の PowerShell で、com0com のフォルダーに cd してから  .\setupc.exe uninstall
+  （2.2.2.0 の setupc.exe のあるフォルダーで）                                .\setupc.exe install PortName=COM20 PortName=COM21
+  ```
+  `setupc.exe` は、今いるフォルダーの `com0com.inf` を使う。別のフォルダーから実行すると「ファイルが見つからない」になる。
+  ほかに、最初からある組 CNCA0/CNCB0 もできる（使わない）。
+* 確かめ：COM20 ⇄ COM21 の両方向で 2000 バイトが一致、3 バイトのフレームの遅れは平均 0.02 ms、最大 0.08 ms。
+* 使い方（段階 2）：RS-MS3W は **COM20**、vradio は **COM21**。方法 B の中継記録（`itap_tap.py`）もこの組で使える。
+* 非公式の com0com.com にある「Windows 11 用の署名パッチ」は使わない（出どころのわからないカーネルドライバー）。
+
+### 3.4 段階 2：vradio を RS-MS3W につなぐ
+`vradio.exe`（`vradio_main.c` ＋ `serial_win.c`）：COM ポート（38400 8N1、フロー制御なし、DTR/RTS オフ）で `itap_radio` を動かす。
+**受信だけ**：ポーリング・ping・ACK に答えて、RS-MS3W から見て「つながった無線機」になり、届いた交信（呼び出し元、
+UR、RPT、flag の意味、フレーム数、メッセージ）を表示する。PTT はない（4 の確認が済むまで送信しない）。音声の復号は段階 3。
+```
+build_vradio\vradio.exe -p COM21        （-v でポーリング・ping も 1 回ずつ表示）
+```
+表示の例：`RS-MS3W is polling; answering` → `CONNECTED: RS-MS3W pings, the radio answers` → 交信が届くと `RX ...`。
+RS-MS3W から 5 秒何も来ないと `link lost`。
+
+試験（RS-MS3W なし）：vradio を COM21、`itap_host.py COM20 --no-reply` を COM20 で → **すべて合格**（ポーリングへの答え 10 回、
+ping、CI-V と雑音のあとも続く、交信 2 つの ACK と状態の pong、vradio から何も送らない）。
+
+手順（RS-MS3W と）：
+1. `vradio.exe -p COM21` を起動しておく。
+2. RS-MS3W の COM ポートを **COM20** にする（サーバーは `trust.d-star.info` のまま。1 回目の記録で、サーバーにつながらないと
+   RS-MS3W は ping のあとすぐ止まった）。ID-31 は外しておくか、RS-MS3W からは使わない。
+3. RS-MS3W の「開始」を押す → RS-MS3W が「接続」を表示し、vradio に `CONNECTED` が出れば段階 2 は完了。
+
+結果（2026-10-17 19:28、RS-MS3W 1.1.5、COM20、`trust.d-star.info`）：開始から 2.2 秒で 19 回のポーリングに答えたあと、RS-MS3W が
+ping を始めて `CONNECTED`。そのあと ping が続き、`link lost` は出ていない（本物の ID-31 のときと同じ流れ）。
+RS-MS3W の画面も「接続」になり、その状態が続いた。**段階 2 完了**（無線機なしで、RS-MS3W が vradio を無線機として扱った）。
 
 ## 4. 先に確かめること（送信の前に必ず）
 * **免許と規約**：ターミナルモードは、免許を受けた自分の無線機を通して運用する前提で作られている。

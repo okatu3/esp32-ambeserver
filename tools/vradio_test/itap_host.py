@@ -3,7 +3,9 @@
 serial link, the way QnetGateway's QnetITAP and DStarRepeater's IcomController do it, against itap_sim.exe
 (the radio on TCP, parrot mode). Written from the protocol description, independently of the C code.
 
-  itap_host.py [HOST:PORT]        default 127.0.0.1:20001
+  itap_host.py [HOST:PORT | COMx] [--no-reply]        default 127.0.0.1:20001
+  COMx: the radio is on a COM port (e.g. vradio.exe on COM21, this tool on COM20 of the com0com pair).
+  --no-reply: the radio does not send anything back (vradio.exe is receive only); skip the reply checks.
 
 Checks: polls/pings and pongs, junk and CI-V resilience, a call PC -> radio (header, 3 superframes with sync
 and slow-data message, end frame) acknowledged within QnetITAP's 60 ms, then the radio's reply: header CRC and
@@ -11,7 +13,9 @@ fields, ordinal counters, superframe positions, sync, the AMBE frames echoed in 
 end frame, 20 ms pacing. Every write is cut into random pieces (a serial port does not keep frame boundaries)."""
 import os, random, socket, sys, threading, time, queue
 
-ADDR = sys.argv[1] if len(sys.argv) > 1 else "127.0.0.1:20001"
+ARGS = [a for a in sys.argv[1:] if not a.startswith("--")]
+NO_REPLY = "--no-reply" in sys.argv
+ADDR = ARGS[0] if ARGS else "127.0.0.1:20001"
 host, _, port = ADDR.partition(":")
 ACK_WAIT = 0.06                               # QnetITAP gives up on the radio after 60 ms (terminal mode)
 SYNC = bytes([0x55, 0x2D, 0x16])
@@ -38,10 +42,26 @@ def crc_dstar(data):
 def field(s, n):
     return s.upper().ljust(n)[:n].encode()
 
+class SerialSock:
+    """A COM port with the two socket calls Link uses (38400 8N1, like RS-MS3W)."""
+    def __init__(self, name):
+        import serial
+        self.p = serial.Serial(name, 38400, timeout=0.02)
+    def recv(self, n):
+        while True:                          # never b"": that would mean "closed" to the reader
+            d = self.p.read(max(1, min(n, self.p.in_waiting)))
+            if d:
+                return d
+    def sendall(self, d):
+        self.p.write(d)
+
 class Link:
     def __init__(self):
-        self.s = socket.create_connection((host, int(port)))
-        self.s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        if ADDR.upper().startswith("COM"):
+            self.s = SerialSock(ADDR)
+        else:
+            self.s = socket.create_connection((host, int(port)))
+            self.s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         self.q = queue.Queue()
         self.ff_run, self.after_frame = 0, False
         threading.Thread(target=self.reader, daemon=True).start()
@@ -155,6 +175,10 @@ def call_to_radio(L, nframes, msg):
     return [f for _, f in frames]
 
 def reply_from_radio(L, sent, expect_msg):
+    if NO_REPLY:
+        t, f = L.get(1.0)
+        check(f is None, "radio stays silent after the call (receive only)" + ("" if f is None else f": got {f.hex(' ')}"))
+        return
     t, f = L.get(2.0)
     ok = f is not None and len(f) == 0x2C and f[1] == 0x10
     check(ok, "radio sends its header (length 0x2C, type 0x10)")
