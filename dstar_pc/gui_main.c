@@ -6,6 +6,7 @@
 #include <windows.h>
 #include <commctrl.h>
 #include <mmsystem.h>
+#include <setupapi.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -18,7 +19,7 @@
 enum {
     ID_NAME = 100, ID_HOST, ID_MODULE, ID_PROTO, ID_CONNECT, ID_MYCALL, ID_SUFFIX, ID_UR, ID_MSG, ID_MIC, ID_SPK,
     ID_TXGAIN, ID_RXGAIN, ID_JITTER, ID_PTT, ID_STATUS, ID_RXINFO, ID_MICBAR, ID_RXBAR, ID_HEARD, ID_LOG,
-    ID_SAVEWAV, ID_MODE, ID_COMPORT, ID_RADIOPORT, ID_RPLAY, ID_RMON, ID_RNET, ID_TUNE, ID_RADIOSTAT, ID_TIMER = 1
+    ID_SAVEWAV, ID_MODE, ID_COMPORT, ID_RADIOPORT, ID_RPLAY, ID_RMON, ID_RNET, ID_TUNE, ID_RADIOSTAT, ID_COMHINT, ID_TIMER = 1
 };
 #define WM_APP_LOG (WM_APP + 1)
 
@@ -62,6 +63,102 @@ static void edit(int id, int x, int y, int w, int maxlen, bool upper)
     SendMessageW(e, EM_SETLIMITTEXT, maxlen, 0);
 }
 
+/* ------------------------------------------------------------------ COM ports */
+/* Fills a COM port drop-down with the ports present now, "COM15  USB Serial Port" (the device's own name). The
+ * text typed or picked is kept; only the first word (COM15) is used. */
+#define MAX_PORTS 64
+
+/* The ports present now, as "COM15  USB Serial Port", in COM-number order; returns how many. */
+static int list_ports(wchar_t items[MAX_PORTS][300])
+{
+    int n = 0;
+    HDEVINFO set = SetupDiGetClassDevsW(NULL, NULL, NULL, DIGCF_ALLCLASSES | DIGCF_PRESENT);
+    if (set == INVALID_HANDLE_VALUE) {
+        return 0;
+    }
+    SP_DEVINFO_DATA d;
+    d.cbSize = sizeof(d);
+    for (DWORD i = 0; n < MAX_PORTS && SetupDiEnumDeviceInfo(set, i, &d); ++i) {
+        /* The port name is in the device's own registry key ("PortName"): com0com's friendly name has no "(COMn)". */
+        wchar_t port[16] = L"";
+        HKEY key = SetupDiOpenDevRegKey(set, &d, DICS_FLAG_GLOBAL, 0, DIREG_DEV, KEY_READ);
+        if (key != INVALID_HANDLE_VALUE) {
+            DWORD type, size = sizeof(port) - sizeof(wchar_t);
+            if (RegQueryValueExW(key, L"PortName", NULL, &type, (LPBYTE)port, &size) != ERROR_SUCCESS || type != REG_SZ) {
+                port[0] = 0;
+            }
+            port[15] = 0;
+            RegCloseKey(key);
+        }
+        if (wcsncmp(port, L"COM", 3) != 0) {
+            continue;
+        }
+        wchar_t name[256] = L"";
+        if (!SetupDiGetDeviceRegistryPropertyW(set, &d, SPDRP_FRIENDLYNAME, NULL, (PBYTE)name, sizeof(name), NULL)) {
+            SetupDiGetDeviceRegistryPropertyW(set, &d, SPDRP_DEVICEDESC, NULL, (PBYTE)name, sizeof(name), NULL);
+        }
+        wchar_t *paren = wcsstr(name, L" (COM");        /* "USB Serial Port (COM15)" -> "USB Serial Port" */
+        if (paren) {
+            *paren = 0;
+        }
+        int num = _wtoi(port + 3), at = n;
+        while (at > 0 && _wtoi(items[at - 1] + 3) > num) {   /* insertion sort by COM number */
+            wcscpy(items[at], items[at - 1]);
+            --at;
+        }
+        swprintf(items[at], 300, L"%ls  %ls", port, name);
+        ++n;
+    }
+    SetupDiDestroyDeviceInfoList(set);
+    return n;
+}
+
+/* Puts the present ports in a COM drop-down. It is rebuilt only when the set of ports changed: rebuilding a list that
+ * is just being opened could leave it empty. The text typed or picked is kept; only its first word (COM15) is used. */
+static void fill_ports(HWND combo)
+{
+    static wchar_t items[MAX_PORTS][300];
+    int n = list_ports(items);
+    bool same = (int)SendMessageW(combo, CB_GETCOUNT, 0, 0) == n;
+    for (int i = 0; same && i < n; ++i) {
+        wchar_t cur[300];
+        SendMessageW(combo, CB_GETLBTEXT, i, (LPARAM)cur);
+        same = wcscmp(cur, items[i]) == 0;
+    }
+    if (same) {
+        return;
+    }
+    wchar_t keep[300];
+    GetWindowTextW(combo, keep, 300);
+    SendMessageW(combo, CB_RESETCONTENT, 0, 0);
+    for (int i = 0; i < n; ++i) {
+        SendMessageW(combo, CB_ADDSTRING, 0, (LPARAM)items[i]);
+    }
+    SetWindowTextW(combo, keep);
+}
+
+
+static void port_box(int id, int x, int y, int w)
+{
+    HWND c = add(L"COMBOBOX", L"", CBS_DROPDOWN | CBS_AUTOHSCROLL | WS_TABSTOP | WS_VSCROLL, x, y, w, 220, id);
+    SendMessageW(c, CB_SETDROPPEDWIDTH, S(360), 0);
+    fill_ports(c);
+}
+
+/* One COM field serves every mode: in RS-MS3W mode it is our end of the com0com pair (COM21), in the other modes
+ * the real radio (COM15; empty in reflector mode = no radio). Each mode's last choice is kept and shown again. */
+static wchar_t s_port_rs[300], s_port_radio[300];
+static LRESULT s_mode_shown = -1;
+
+static void sync_port_field(void)               /* the field's text -> the variable of the mode it shows */
+{
+    if (s_mode_shown == 1) {
+        GetWindowTextW(ctl(ID_COMPORT), s_port_rs, 300);
+    } else if (s_mode_shown >= 0) {
+        GetWindowTextW(ctl(ID_COMPORT), s_port_radio, 300);
+    }
+}
+
 /* ------------------------------------------------------------------ settings (dstar_pc.ini) */
 static void ini_get(const wchar_t *key, const wchar_t *def, int id)
 {
@@ -79,8 +176,8 @@ static void ini_put(const wchar_t *key, int id)
 
 static void load_settings(void)
 {
-    ini_get(L"com_port", L"COM21", ID_COMPORT);
-    ini_get(L"radio_port", L"", ID_RADIOPORT);
+    GetPrivateProfileStringW(L"station", L"com_port", L"COM21", s_port_rs, 300, s_ini);
+    GetPrivateProfileStringW(L"station", L"radio_port", L"", s_port_radio, 300, s_ini);
     ini_get(L"tune", L"", ID_TUNE);
     SendMessageW(ctl(ID_RPLAY), BM_SETCHECK, GetPrivateProfileIntW(L"station", L"radio_play", 1, s_ini), 0);
     SendMessageW(ctl(ID_RMON), BM_SETCHECK, GetPrivateProfileIntW(L"station", L"radio_monitor", 0, s_ini), 0);
@@ -104,8 +201,9 @@ static void load_settings(void)
 
 static void save_settings(void)
 {
-    ini_put(L"com_port", ID_COMPORT);
-    ini_put(L"radio_port", ID_RADIOPORT);
+    sync_port_field();
+    WritePrivateProfileStringW(L"station", L"com_port", s_port_rs, s_ini);
+    WritePrivateProfileStringW(L"station", L"radio_port", s_port_radio, s_ini);
     ini_put(L"tune", ID_TUNE);
     {
         wchar_t b[8];
@@ -152,6 +250,16 @@ static void get_a(int id, char *out, int size)
     memmove(out, s, strlen(s) + 1);
     for (int n = (int)strlen(out); n > 0 && out[n - 1] == ' '; --n) {
         out[n - 1] = 0;
+    }
+}
+
+/* "COM15  USB Serial Port" -> "COM15" */
+static void get_port(int id, char *out, int size)
+{
+    get_a(id, out, size);
+    char *sp = strchr(out, ' ');
+    if (sp) {
+        *sp = 0;
     }
 }
 
@@ -205,7 +313,7 @@ static void update_status(void)
     } else if (st.link == LINK_UP) {
         if (SendMessageW(ctl(ID_MODE), CB_GETCURSEL, 0, 0) == 1) {
             char port[16];
-            get_a(ID_COMPORT, port, sizeof(port));
+            get_port(ID_COMPORT, port, sizeof(port));
             swprintf(s, 200, L"接続中  RS-MS3W（%hs）", port);
         } else if (SendMessageW(ctl(ID_MODE), CB_GETCURSEL, 0, 0) == 2) {
             swprintf(s, 200, L"ローカル  無線機とだけ");
@@ -228,7 +336,10 @@ static void update_status(void)
     SendMessageW(ctl(ID_RXBAR), PBM_SETPOS, st.rx ? bar_pos(st.rx_dbfs) : 0, 0);
     {
         char rport[16];
-        get_a(ID_RADIOPORT, rport, sizeof(rport));
+        rport[0] = 0;
+        if (SendMessageW(ctl(ID_MODE), CB_GETCURSEL, 0, 0) != 1) {
+            get_port(ID_COMPORT, rport, sizeof(rport));
+        }
         wchar_t r[160];
         switch (engine_running() ? st.radio : RADIO_NONE) {
         case RADIO_WAITING: swprintf(r, 160, L"無線機（%hs）：応答を待っています（ターミナルモードにし、RS-MS3W は閉じる）", rport); break;
@@ -288,12 +399,16 @@ static void do_connect(void)
     c.refl.proto = SendMessageW(ctl(ID_PROTO), CB_GETCURSEL, 0, 0) == 1 ? REFL_DCS : REFL_DEXTRA;
     LRESULT mi = SendMessageW(ctl(ID_MODE), CB_GETCURSEL, 0, 0);
     c.mode = mi == 1 ? MODE_RSMS3W : (mi == 2 ? MODE_LOCAL : MODE_REFLECTOR);
-    get_a(ID_RADIOPORT, c.radio_port, sizeof(c.radio_port));
+    if (mi != 1) {
+        get_port(ID_COMPORT, c.radio_port, sizeof(c.radio_port));     /* the radio (ID-31 ...) */
+    }
     get_a(ID_TUNE, c.tune, sizeof(c.tune));
     c.radio_play_rx = SendMessageW(ctl(ID_RPLAY), BM_GETCHECK, 0, 0) != 0;
     c.radio_monitor_tx = SendMessageW(ctl(ID_RMON), BM_GETCHECK, 0, 0) != 0;
     c.radio_to_net = SendMessageW(ctl(ID_RNET), BM_GETCHECK, 0, 0) != 0;
-    get_a(ID_COMPORT, c.com_port, sizeof(c.com_port));
+    if (mi == 1) {
+        get_port(ID_COMPORT, c.com_port, sizeof(c.com_port));         /* our end of the com0com pair */
+    }
     get_a(ID_SUFFIX, c.suffix, sizeof(c.suffix));
     char ur[16];
     get_a(ID_UR, ur, sizeof(ur));
@@ -318,13 +433,17 @@ static void do_connect(void)
         CreateDirectoryW(dir, NULL);
         WideCharToMultiByte(CP_ACP, 0, dir, -1, c.wav_dir, sizeof(c.wav_dir), NULL, NULL);
     }
-    if (c.mode == MODE_LOCAL && (!c.radio_port[0] || !c.refl.mycall[0])) {
-        MessageBoxW(s_wnd, L"ローカルでは、無線機の COM ポート（例 COM15）と自局のコールサインを入れてください。",
+    if (!c.refl.mycall[0]) {
+        MessageBoxW(s_wnd, L"「自局」にコールサインを入れてください。", L"dstar_pc", MB_ICONINFORMATION);
+        return;
+    }
+    if (c.mode == MODE_LOCAL && !c.radio_port[0]) {
+        MessageBoxW(s_wnd, L"ローカルでは「無線機 COM」で、無線機（ID-31）のポートを選んでください（例 COM15  USB Serial Port）。",
                     L"dstar_pc", MB_ICONINFORMATION);
         return;
     }
-    if (c.mode == MODE_RSMS3W && (!c.com_port[0] || !c.refl.mycall[0])) {
-        MessageBoxW(s_wnd, L"RS-MS3W では、COM ポート（com0com の組の、RS-MS3W とは反対側。例 COM21）と自局のコールサインを入れてください。",
+    if (c.mode == MODE_RSMS3W && !c.com_port[0]) {
+        MessageBoxW(s_wnd, L"RS-MS3W では「COM ポート」で、com0com の組の RS-MS3W とは反対側を選んでください（例 COM21）。",
                     L"dstar_pc", MB_ICONINFORMATION);
         return;
     }
@@ -360,8 +479,12 @@ static void update_mode_fields(void)
     EnableWindow(ctl(ID_HOST), refl);
     EnableWindow(ctl(ID_MODULE), refl);
     EnableWindow(ctl(ID_PROTO), refl);
-    EnableWindow(ctl(ID_COMPORT), rs);
-    EnableWindow(ctl(ID_RADIOPORT), !rs);         /* RS-MS3W mode already plays the radio's part */
+    if (s_mode_shown != mi) {                      /* show this mode's port */
+        sync_port_field();
+        SetWindowTextW(ctl(ID_COMPORT), rs ? s_port_rs : s_port_radio);
+        s_mode_shown = mi;
+    }
+    SetWindowTextW(ctl(ID_COMHINT), rs ? L"com0com の組の側" : (refl ? L"無線機（空＝なし）" : L"無線機"));
     EnableWindow(ctl(ID_RPLAY), refl);
     EnableWindow(ctl(ID_RMON), refl);
     EnableWindow(ctl(ID_RNET), refl);
@@ -434,8 +557,8 @@ static void create_controls(void)
     SendMessageW(md, CB_ADDSTRING, 0, (LPARAM)L"RS-MS3W（JARL 網・ターミナルモード、UR で宛先）");
     SendMessageW(md, CB_ADDSTRING, 0, (LPARAM)L"ローカル（ネットなし。無線機とだけ）");
     label(L"COM ポート", 415, y, 70);
-    edit(ID_COMPORT, 490, y, 70, 8, true);
-    add(L"STATIC", L"（RS-MS3W 用）", SS_LEFT, 565, y + 3, 110, 18, -1);
+    port_box(ID_COMPORT, 490, y, 80);
+    add(L"STATIC", L"", SS_LEFT, 575, y + 3, 105, 18, ID_COMHINT);
     y += 32;
     label(L"リフレクター", 0, y, 80);
     edit(ID_NAME, 85, y, 80, 8, true);
@@ -490,11 +613,10 @@ static void create_controls(void)
     add(L"BUTTON", L"受信した交信を WAV で保存（recordings）", BS_AUTOCHECKBOX | WS_TABSTOP, 410, y, 260, 22, ID_SAVEWAV);
 
     y += 32;
-    label(L"無線機 COM", 0, y, 80);
-    edit(ID_RADIOPORT, 85, y, 60, 8, true);
-    add(L"BUTTON", L"受信を無線機で鳴らす", BS_AUTOCHECKBOX | WS_TABSTOP, 152, y, 150, 22, ID_RPLAY);
-    add(L"BUTTON", L"自分の送信も無線機へ", BS_AUTOCHECKBOX | WS_TABSTOP, 305, y, 150, 22, ID_RMON);
-    add(L"BUTTON", L"無線機の送信をリフレクターへ", BS_AUTOCHECKBOX | WS_TABSTOP, 458, y, 215, 22, ID_RNET);
+    label(L"無線機", 0, y, 80);
+    add(L"BUTTON", L"受信を無線機で鳴らす", BS_AUTOCHECKBOX | WS_TABSTOP, 85, y, 160, 22, ID_RPLAY);
+    add(L"BUTTON", L"自分の送信も無線機へ", BS_AUTOCHECKBOX | WS_TABSTOP, 250, y, 160, 22, ID_RMON);
+    add(L"BUTTON", L"無線機の送信をリフレクターへ", BS_AUTOCHECKBOX | WS_TABSTOP, 415, y, 255, 22, ID_RNET);
 
     y += 32;
     label(L"調整（F2）", 0, y, 80);
@@ -550,6 +672,8 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             do_connect();
         } else if (LOWORD(wp) == ID_PTT) {
             toggle_ptt();
+        } else if (LOWORD(wp) == ID_COMPORT && HIWORD(wp) == CBN_DROPDOWN) {
+            fill_ports((HWND)lp);                  /* a cable plugged in since: list it */
         } else if (LOWORD(wp) == ID_MODE && HIWORD(wp) == CBN_SELCHANGE) {
             update_mode_fields();
         }

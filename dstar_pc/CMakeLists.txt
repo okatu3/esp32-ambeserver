@@ -23,7 +23,7 @@ target_link_libraries(dstar_cli PRIVATE dstar_core)
 
 if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/gui_main.c")
     add_executable(dstar_pc WIN32 gui_main.c)
-    target_link_libraries(dstar_pc PRIVATE dstar_core comctl32)
+    target_link_libraries(dstar_pc PRIVATE dstar_core comctl32 setupapi)
     if(NOT MSVC)
         target_link_options(dstar_pc PRIVATE -municode)   # wWinMain (Unicode window)
     endif()
