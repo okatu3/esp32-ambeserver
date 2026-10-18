@@ -23,7 +23,10 @@ target_link_libraries(dstar_cli PRIVATE dstar_core)
 
 if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/gui_main.c")
     add_executable(dstar_pc WIN32 gui_main.c dstar_pc.rc)   # icon + manifest (common controls v6)
-    target_link_libraries(dstar_pc PRIVATE dstar_core comctl32 setupapi)
+    target_link_libraries(dstar_pc PRIVATE dstar_core comctl32 setupapi winhttp)
+    # the reflector list (Pi-Star host files) next to the program, hosts\
+    add_custom_command(TARGET dstar_pc POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_directory
+                       "${CMAKE_CURRENT_LIST_DIR}/hosts" "$<TARGET_FILE_DIR:dstar_pc>/hosts")
     if(NOT MSVC)
         target_link_options(dstar_pc PRIVATE -municode)   # wWinMain (Unicode window)
     endif()

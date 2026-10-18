@@ -9,10 +9,12 @@
 #include <commctrl.h>
 #include <mmsystem.h>
 #include <setupapi.h>
+#include <winhttp.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
+#include <ctype.h>
 
 #include "audio_win.h"
 #include "engine.h"
@@ -22,9 +24,10 @@ enum {
     ID_NAME = 100, ID_HOST, ID_MODULE, ID_PROTO, ID_CONNECT, ID_MYCALL, ID_SUFFIX, ID_UR, ID_MSG, ID_MIC, ID_SPK,
     ID_TXGAIN, ID_RXGAIN, ID_JITTER, ID_PTT, ID_STATUS, ID_RXINFO, ID_HEARD, ID_LOG,
     ID_SAVEWAV, ID_MODE, ID_COMPORT, ID_RPLAY, ID_RMON, ID_RNET, ID_RADIOSTAT, ID_COMHINT, ID_TUNEBTN, ID_CODER,
-    ID_CODERADDR, ID_SETBTN, ID_SETCLOSE, ID_COMPICK, ID_TIMER = 1
+    ID_CODERADDR, ID_SETBTN, ID_SETCLOSE, ID_COMPICK, ID_REFLPICK, ID_REFLHINT, ID_TIMER = 1
 };
 #define WM_APP_LOG (WM_APP + 1)
+#define WM_APP_HOSTS (WM_APP + 2)   /* the list download finished (wp = files fetched) */
 
 static HWND s_wnd, s_set_wnd, s_ctl[64];
 static HFONT s_font, s_small, s_val, s_title, s_big, s_ptt;
@@ -307,10 +310,13 @@ static LRESULT CALLBACK combo_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_
         EndPaint(h, &ps);
         return 0;
     }
-    if (msg == WM_ENABLE || msg == WM_SETFOCUS || msg == WM_KILLFOCUS) {
+    LRESULT r = DefSubclassProc(h, msg, wp, lp);
+    /* the control also draws its face directly on these; paint ours over it */
+    if (msg == WM_ENABLE || msg == WM_SETFOCUS || msg == WM_KILLFOCUS || msg == CB_SETCURSEL || msg == WM_KEYDOWN ||
+        msg == WM_CHAR || msg == WM_MOUSEWHEEL || msg == WM_LBUTTONUP || msg == WM_CAPTURECHANGED || msg == WM_SETTEXT) {
         InvalidateRect(h, NULL, FALSE);
     }
-    return DefSubclassProc(h, msg, wp, lp);
+    return r;
 }
 
 static HWND combo(int id, int x, int y, int w, DWORD style)
@@ -353,6 +359,37 @@ static void tg_set(HWND b, bool on)
 /* Owner-drawn buttons: pills (K_BUTTON), the PTT (yellow, red while sending) and toggle switches. */
 static bool draw_item(const DRAWITEMSTRUCT *d)
 {
+    if (d->CtlType == ODT_LISTBOX) {           /* rows "name<tab>host<tab>protocols", the selection a soft band */
+        if (d->itemID == (UINT)-1) {
+            return true;
+        }
+        HDC dc = d->hDC;
+        RECT r = d->rcItem;
+        FillRect(dc, &r, brush(get_color(d->hwndItem, L"bg", C_CARD)));
+        if (d->itemState & ODS_SELECTED) {
+            RECT band = r;
+            InflateRect(&band, -S(4), -S(1));
+            fill_round(dc, band, S(7), C_BTN_DOWN);
+        }
+        wchar_t t[200];
+        SendMessageW(d->hwndItem, LB_GETTEXT, d->itemID, (LPARAM)t);
+        SelectObject(dc, (HFONT)SendMessageW(d->hwndItem, WM_GETFONT, 0, 0));
+        SetBkMode(dc, TRANSPARENT);
+        static const int COL[3] = { 14, 112, 330 };
+        wchar_t *s = t;
+        for (int c = 0; c < 3 && s; ++c) {
+            wchar_t *tab = wcschr(s, L'\t');
+            if (tab) {
+                *tab = 0;
+            }
+            RECT cr = r;
+            cr.left = r.left + S(COL[c]);
+            SetTextColor(dc, c == 0 ? C_TEXT : C_LABEL);
+            DrawTextW(dc, s, -1, &cr, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+            s = tab ? tab + 1 : NULL;
+        }
+        return true;
+    }
     if (d->CtlType != ODT_BUTTON) {
         return false;
     }
@@ -492,12 +529,19 @@ static bool theme_message(HWND h, UINT msg, WPARAM wp, LPARAM lp, LRESULT *res)
     case WM_DRAWITEM:
         *res = draw_item((const DRAWITEMSTRUCT *)lp);
         return true;
+    case WM_MEASUREITEM:
+        ((MEASUREITEMSTRUCT *)lp)->itemHeight = S(28);
+        *res = TRUE;
+        return true;
     case WM_CTLCOLORSTATIC:
     case WM_CTLCOLOREDIT:
     case WM_CTLCOLORLISTBOX:
         *res = ctl_color(msg, (HDC)wp, (HWND)lp);
         return true;
     case WM_COMMAND:
+        if ((HIWORD(wp) == CBN_SELCHANGE || HIWORD(wp) == CBN_CLOSEUP) && lp) {
+            InvalidateRect((HWND)lp, NULL, FALSE);   /* a drop-down's face after choosing */
+        }
         if ((HIWORD(wp) == BN_CLICKED || HIWORD(wp) == BN_DOUBLECLICKED) && lp &&
             (INT_PTR)GetPropW((HWND)lp, L"kind") == K_TOGGLE) {
             tg_set((HWND)lp, !tg_get((HWND)lp));
@@ -1487,6 +1531,368 @@ static void tune_open(void)
     ShowWindow(s_tune_wnd, SW_SHOW);
 }
 
+/* ------------------------------------------------------------------ reflector list */
+/* The Pi-Star host files in hosts\ next to the program (XLXHosts.txt "745;host;..", DExtra_Hosts.txt and
+ * DCS_Hosts.txt "XRF080<tab>host"), merged by name. A name typed in the settings fills in its host and protocol;
+ * 「一覧から選ぶ」 searches the list; 「一覧を更新」 downloads the three files again from pistar.uk. */
+typedef struct {
+    char name[16], host[64];
+    bool dextra, dcs;
+} refl_entry_t;
+static refl_entry_t *s_refl;
+static int s_refl_n, s_refl_cap;
+static const wchar_t *const HOST_FILES[3] = { L"XLXHosts.txt", L"DExtra_Hosts.txt", L"DCS_Hosts.txt" };
+
+static void hosts_path(wchar_t *out, const wchar_t *file)    /* <program dir>\hosts\<file> ("" = the folder) */
+{
+    wcscpy(out, s_ini);
+    wchar_t *slash = wcsrchr(out, L'\\');
+    swprintf(slash ? slash + 1 : out, MAX_PATH - 8, L"hosts\\%ls", file);
+}
+
+static refl_entry_t *refl_find(const char *name)
+{
+    for (int i = 0; i < s_refl_n; ++i) {
+        if (!_stricmp(s_refl[i].name, name)) {
+            return &s_refl[i];
+        }
+    }
+    return NULL;
+}
+
+static void refl_add(const char *name, const char *host, bool dextra, bool dcs)
+{
+    refl_entry_t *e = refl_find(name);
+    if (!e) {
+        if (s_refl_n == s_refl_cap) {
+            s_refl_cap = s_refl_cap ? s_refl_cap * 2 : 1024;
+            s_refl = realloc(s_refl, (size_t)s_refl_cap * sizeof(*s_refl));
+        }
+        e = &s_refl[s_refl_n++];
+        memset(e, 0, sizeof(*e));
+        snprintf(e->name, sizeof(e->name), "%s", name);
+        snprintf(e->host, sizeof(e->host), "%s", host);
+    }
+    e->dextra = e->dextra || dextra;
+    e->dcs = e->dcs || dcs;
+}
+
+static int refl_rank(const char *name)          /* XLX first, then XRF, then DCS */
+{
+    return !strncmp(name, "XLX", 3) ? 0 : (!strncmp(name, "XRF", 3) ? 1 : (!strncmp(name, "DCS", 3) ? 2 : 3));
+}
+
+static int refl_cmp(const void *a, const void *b)
+{
+    const char *x = ((const refl_entry_t *)a)->name, *y = ((const refl_entry_t *)b)->name;
+    int r = refl_rank(x) - refl_rank(y);
+    return r ? r : strcmp(x, y);
+}
+
+static void refl_load(void)
+{
+    s_refl_n = 0;
+    for (int k = 0; k < 3; ++k) {
+        wchar_t path[MAX_PATH];
+        hosts_path(path, HOST_FILES[k]);
+        FILE *f = _wfopen(path, L"r");
+        if (!f) {
+            continue;
+        }
+        char line[256];
+        while (fgets(line, sizeof(line), f)) {
+            char *tok = strtok(line, k == 0 ? ";\r\n" : " \t\r\n");
+            char *host = tok ? strtok(NULL, k == 0 ? ";\r\n" : " \t\r\n") : NULL;
+            if (!tok || !host || tok[0] == '#' || strlen(tok) > 6 || !host[0]) {
+                continue;
+            }
+            char name[16];
+            snprintf(name, sizeof(name), k == 0 ? "XLX%s" : "%s", tok);   /* XLXHosts.txt has the number only */
+            for (char *c = name; *c; ++c) {
+                *c = (char)toupper((unsigned char)*c);
+            }
+            bool xlx = !strncmp(name, "XLX", 3);
+            refl_add(name, host, k == 1 || xlx, k == 2 || xlx);   /* XLX reflectors take DExtra and DCS */
+        }
+        fclose(f);
+    }
+    qsort(s_refl, (size_t)s_refl_n, sizeof(*s_refl), refl_cmp);
+}
+
+static const wchar_t *refl_protos(const refl_entry_t *e)
+{
+    return e->dextra && e->dcs ? L"DExtra・DCS" : (e->dcs ? L"DCS" : L"DExtra");
+}
+
+/* The reflector name in the settings -> its host and protocol from the list (fill = false: the hint only). */
+static bool s_loading;
+
+static void refl_autofill(bool fill)
+{
+    char name[16];
+    get_a(ID_NAME, name, sizeof(name));
+    refl_entry_t *e = name[0] ? refl_find(name) : NULL;
+    wchar_t hint[200] = L"";
+    if (e) {
+        if (fill) {
+            wchar_t host[64];
+            MultiByteToWideChar(CP_ACP, 0, e->host, -1, host, 64);
+            SetWindowTextW(ctl(ID_HOST), host);
+            LRESULT proto = SendMessageW(ctl(ID_PROTO), CB_GETCURSEL, 0, 0);
+            if (proto == 0 && !e->dextra) {
+                SendMessageW(ctl(ID_PROTO), CB_SETCURSEL, 1, 0);
+            } else if (proto == 1 && !e->dcs) {
+                SendMessageW(ctl(ID_PROTO), CB_SETCURSEL, 0, 0);
+            }
+            InvalidateRect(ctl(ID_PROTO), NULL, FALSE);
+        }
+        swprintf(hint, 200, L"一覧より：%hs  %hs（%ls）", e->name, e->host, refl_protos(e));
+    } else if (name[0] && !s_refl_n) {
+        wcscpy(hint, L"一覧がありません。「一覧から選ぶ」→「一覧を更新」");
+    } else if (name[0]) {
+        wcscpy(hint, L"一覧にない名前です。ホストを入れてください");
+    }
+    SetWindowTextW(ctl(ID_REFLHINT), hint);
+    InvalidateRect(ctl(ID_REFLHINT), NULL, FALSE);
+}
+
+/* 一覧を更新: the three files again from pistar.uk (only when asked), on a thread so the window keeps working.
+ * Each file is fetched to <name>.new and replaces the old one only if it looks like a host list. */
+static wchar_t s_upd_result[3][160];
+static volatile LONG s_updating;
+
+static bool http_get_file(const wchar_t *path, const wchar_t *dst, DWORD *status)
+{
+    bool ok = false;
+    *status = 0;
+    HINTERNET s = WinHttpOpen(L"dstar_pc/1.0", 4 /* automatic proxy, Windows 8.1+ */, NULL, NULL, 0);
+    if (!s) {
+        s = WinHttpOpen(L"dstar_pc/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, NULL, NULL, 0);
+    }
+    HINTERNET c = s ? WinHttpConnect(s, L"www.pistar.uk", INTERNET_DEFAULT_HTTP_PORT, 0) : NULL;
+    HINTERNET r = c ? WinHttpOpenRequest(c, L"GET", path, NULL, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
+                                         WINHTTP_FLAG_REFRESH) : NULL;
+    if (s) {
+        WinHttpSetTimeouts(s, 5000, 5000, 10000, 15000);
+    }
+    if (r && WinHttpSendRequest(r, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+        WinHttpReceiveResponse(r, NULL)) {
+        DWORD size = sizeof(*status);
+        WinHttpQueryHeaders(r, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX,
+                            status, &size, WINHTTP_NO_HEADER_INDEX);
+        FILE *f = *status == 200 ? _wfopen(dst, L"wb") : NULL;
+        if (f) {
+            char buf[8192];
+            DWORD got;
+            ok = true;
+            while (WinHttpReadData(r, buf, sizeof(buf), &got) && got > 0) {
+                ok = ok && fwrite(buf, 1, got, f) == got;
+            }
+            fclose(f);
+        }
+    }
+    if (r) WinHttpCloseHandle(r);
+    if (c) WinHttpCloseHandle(c);
+    if (s) WinHttpCloseHandle(s);
+    return ok;
+}
+
+static DWORD WINAPI refl_update_thread(LPVOID arg)
+{
+    (void)arg;
+    wchar_t dir[MAX_PATH];
+    hosts_path(dir, L"");
+    CreateDirectoryW(dir, NULL);
+    int ok = 0;
+    for (int k = 0; k < 3; ++k) {
+        wchar_t path[100], tmp[MAX_PATH], dst[MAX_PATH], name[64];
+        swprintf(path, 100, L"/downloads/%ls", HOST_FILES[k]);
+        swprintf(name, 64, L"%ls.new", HOST_FILES[k]);
+        hosts_path(tmp, name);
+        hosts_path(dst, HOST_FILES[k]);
+        DWORD status;
+        if (!http_get_file(path, tmp, &status)) {
+            swprintf(s_upd_result[k], 160, L"一覧の更新：%ls を取れませんでした（%ls %lu）", HOST_FILES[k],
+                     status ? L"HTTP" : L"接続できない、err", status ? (unsigned long)status : (unsigned long)GetLastError());
+            DeleteFileW(tmp);
+            continue;
+        }
+        FILE *f = _wfopen(tmp, L"rb");
+        char head[8] = "";
+        size_t n = f ? fread(head, 1, sizeof(head) - 1, f) : 0;
+        if (f) {
+            fclose(f);
+        }
+        if (n > 0 && head[0] == '#' && MoveFileExW(tmp, dst, MOVEFILE_REPLACE_EXISTING)) {
+            ++ok;
+            swprintf(s_upd_result[k], 160, L"一覧の更新：%ls を取りました", HOST_FILES[k]);
+        } else {
+            swprintf(s_upd_result[k], 160, L"一覧の更新：%ls は一覧ではなかったので、前のものを残しました", HOST_FILES[k]);
+            DeleteFileW(tmp);                      /* an error page: keep the old one */
+        }
+    }
+    PostMessageW(s_wnd, WM_APP_HOSTS, (WPARAM)ok, 0);
+    return 0;
+}
+
+static void refl_update_start(void)
+{
+    if (InterlockedExchange(&s_updating, 1)) {
+        return;                                    /* already running */
+    }
+    memset(s_upd_result, 0, sizeof(s_upd_result));
+    HANDLE th = CreateThread(NULL, 0, refl_update_thread, NULL, 0, NULL);
+    if (th) {
+        CloseHandle(th);
+    } else {
+        InterlockedExchange(&s_updating, 0);
+    }
+}
+
+/* ------------------------------------------------------------------ reflector picker window */
+#define ID_PICKSEARCH 3000
+#define ID_PICKLIST   3001
+#define ID_PICKINFO   3002
+#define ID_PICKUPDATE 3003
+static HWND s_pick_wnd;
+
+static void pick_info(void)
+{
+    wchar_t path[MAX_PATH], s[200];
+    hosts_path(path, HOST_FILES[0]);
+    WIN32_FILE_ATTRIBUTE_DATA a;
+    SYSTEMTIME st = { 0 };
+    if (GetFileAttributesExW(path, GetFileExInfoStandard, &a)) {
+        FILETIME lt;
+        FileTimeToLocalFileTime(&a.ftLastWriteTime, &lt);
+        FileTimeToSystemTime(&lt, &st);
+    }
+    swprintf(s, 200, L"%d 件（Pi-Star の一覧）。名前か番号で絞り込み、ダブルクリックか「選ぶ」", s_refl_n);
+    if (st.wYear) {
+        swprintf(s, 200, L"%d 件（Pi-Star の一覧、%u/%02u/%02u）。名前か番号で絞り込み、ダブルクリックか「選ぶ」", s_refl_n,
+                 st.wYear, st.wMonth, st.wDay);
+    }
+    SetWindowTextW(GetDlgItem(s_pick_wnd, ID_PICKINFO), s);
+}
+
+static void pick_fill(void)
+{
+    wchar_t q[64];
+    char qa[64];
+    GetWindowTextW(GetDlgItem(s_pick_wnd, ID_PICKSEARCH), q, 64);
+    WideCharToMultiByte(CP_ACP, 0, q, -1, qa, sizeof(qa), NULL, NULL);
+    for (char *c = qa; *c; ++c) {
+        *c = (char)toupper((unsigned char)*c);
+    }
+    HWND lb = GetDlgItem(s_pick_wnd, ID_PICKLIST);
+    SendMessageW(lb, WM_SETREDRAW, FALSE, 0);
+    SendMessageW(lb, LB_RESETCONTENT, 0, 0);
+    for (int i = 0; i < s_refl_n; ++i) {
+        const refl_entry_t *e = &s_refl[i];
+        if (qa[0] && !strstr(e->name, qa) && !strstr(e->host, qa)) {
+            continue;
+        }
+        wchar_t row[160];
+        swprintf(row, 160, L"%hs\t%hs\t%ls", e->name, e->host, refl_protos(e));
+        LRESULT at = SendMessageW(lb, LB_ADDSTRING, 0, (LPARAM)row);
+        SendMessageW(lb, LB_SETITEMDATA, at, i);
+    }
+    SendMessageW(lb, LB_SETCURSEL, 0, 0);
+    SendMessageW(lb, WM_SETREDRAW, TRUE, 0);
+    InvalidateRect(lb, NULL, TRUE);
+}
+
+static void pick_choose(void)
+{
+    HWND lb = GetDlgItem(s_pick_wnd, ID_PICKLIST);
+    LRESULT sel = SendMessageW(lb, LB_GETCURSEL, 0, 0);
+    if (sel == LB_ERR) {
+        return;
+    }
+    const refl_entry_t *e = &s_refl[SendMessageW(lb, LB_GETITEMDATA, sel, 0)];
+    wchar_t name[16];
+    MultiByteToWideChar(CP_ACP, 0, e->name, -1, name, 16);
+    SendMessageW(ctl(ID_MODE), CB_SETCURSEL, 0, 0);    /* a reflector: reflector mode */
+    update_mode_fields();
+    SetWindowTextW(ctl(ID_NAME), name);                /* EN_CHANGE fills in host, protocol and the hint */
+    refl_autofill(true);
+    SendMessageW(s_pick_wnd, WM_CLOSE, 0, 0);
+    SetFocus(ctl(ID_MODULE));
+    SendMessageW(ctl(ID_MODULE), EM_SETSEL, 0, -1);
+}
+
+static LRESULT CALLBACK pick_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
+{
+    LRESULT res;
+    if (theme_message(h, msg, wp, lp, &res)) {
+        return res;
+    }
+    switch (msg) {
+    case WM_PAINT:
+        paint_buffered(h, NULL, NULL);
+        return 0;
+    case WM_COMMAND:
+        if (LOWORD(wp) == ID_PICKSEARCH && HIWORD(wp) == EN_CHANGE) {
+            pick_fill();
+        } else if (LOWORD(wp) == IDOK || (LOWORD(wp) == ID_PICKLIST && HIWORD(wp) == LBN_DBLCLK)) {
+            pick_choose();
+        } else if (LOWORD(wp) == ID_PICKUPDATE) {
+            refl_update_start();
+            SetWindowTextW(GetDlgItem(h, ID_PICKUPDATE), L"更新中…");
+            EnableWindow(GetDlgItem(h, ID_PICKUPDATE), FALSE);
+            SetWindowTextW(GetDlgItem(h, ID_PICKINFO), L"pistar.uk から一覧を取っています …");
+        } else if (LOWORD(wp) == IDCANCEL) {
+            SendMessageW(h, WM_CLOSE, 0, 0);
+        }
+        return 0;
+    case WM_CLOSE:
+        DestroyWindow(h);
+        s_pick_wnd = NULL;
+        return 0;
+    }
+    return DefWindowProcW(h, msg, wp, lp);
+}
+
+static void pick_open(void)
+{
+    if (s_pick_wnd) {
+        SetForegroundWindow(s_pick_wnd);
+        return;
+    }
+    s_pick_wnd = make_window(L"dstar_pc_pick", pick_proc, L"リフレクターを選ぶ", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
+                             560, 560, s_set_wnd, CW_USEDEFAULT, 0);
+    RECT sr;
+    GetWindowRect(s_set_wnd, &sr);
+    SetWindowPos(s_pick_wnd, NULL, sr.left + S(40), sr.top + S(40), 0, 0, SWP_NOSIZE | SWP_NOZORDER);
+    HWND keep = s_parent;
+    s_parent = s_pick_wnd;
+    s_cur_bg = C_BG;
+    label(L"絞り込み", 16, 12, 70);
+    field(ID_PICKSEARCH, 90, 12, 454, 20, true, false);
+    HWND lb = add(L"LISTBOX", L"", WS_VSCROLL | WS_TABSTOP | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS, 16, 56,
+                  528, 386, ID_PICKLIST);
+    set_color(lb, L"bg", C_CARD);
+    dark_control(lb, L"DarkMode_Explorer");
+    note(L"", 16, 452, 528, 36, ID_PICKINFO);
+    button(IDOK, L"選ぶ", K_BUTTON, 16, 506, 120, 36);
+    button(ID_PICKUPDATE, L"一覧を更新", K_BUTTON, 146, 506, 150, 36);
+    button(IDCANCEL, L"閉じる", K_BUTTON, 424, 506, 120, 36);
+    s_parent = keep;
+    s_cur_bg = C_BG;
+    char name[16];
+    get_a(ID_NAME, name, sizeof(name));
+    pick_fill();
+    pick_info();
+    for (int i = 0; name[0] && i < SendMessageW(lb, LB_GETCOUNT, 0, 0); ++i) {   /* start at the current one */
+        if (&s_refl[SendMessageW(lb, LB_GETITEMDATA, i, 0)] == refl_find(name)) {
+            SendMessageW(lb, LB_SETCURSEL, i, 0);
+            break;
+        }
+    }
+    ShowWindow(s_pick_wnd, SW_SHOW);
+    SetFocus(GetDlgItem(s_pick_wnd, ID_PICKSEARCH));
+}
+
 /* ------------------------------------------------------------------ settings window */
 static card_set_t s_set_cards;
 
@@ -1540,12 +1946,12 @@ static void settings_open(void)
 static void create_settings(void)
 {
     s_set_wnd = make_window(L"dstar_pc_settings", settings_proc, L"dstar_pc - 設定",
-                            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, 996, 548, s_wnd, CW_USEDEFAULT, 0);
+                            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, 996, 528, s_wnd, CW_USEDEFAULT, 0);
     s_parent = s_set_wnd;
     s_set_cards.n = 0;
 
     /* left column */
-    int y = card(12, 12, 200, L"接続");
+    int y = card(12, 12, 240, L"接続");
     label(L"接続のしかた", 28, y, 90);
     HWND md = combo(ID_MODE, 122, y, 354, CBS_DROPDOWNLIST);
     SendMessageW(md, CB_ADDSTRING, 0, (LPARAM)L"リフレクター（XRF・XLX・DCS）");
@@ -1566,8 +1972,11 @@ static void create_settings(void)
     HWND p = combo(ID_PROTO, 176, y, 110, CBS_DROPDOWNLIST);
     SendMessageW(p, CB_ADDSTRING, 0, (LPARAM)L"DExtra");
     SendMessageW(p, CB_ADDSTRING, 0, (LPARAM)L"DCS");
+    button(ID_REFLPICK, L"一覧から選ぶ", K_BUTTON, 300, y + 1, 176, 30);
+    y += 40;
+    note(L"", 122, y + 2, 354, 18, ID_REFLHINT);
 
-    y = card(12, 224, 120, L"自局");
+    y = card(12, 264, 120, L"自局");
     label(L"コールサイン", 28, y, 90);
     field(ID_MYCALL, 122, y, 96, 8, true, false);
     label(L"サフィックス", 228, y, 72);
@@ -1578,7 +1987,7 @@ static void create_settings(void)
     label(L"メッセージ", 28, y, 90);
     field(ID_MSG, 122, y, 354, 20, false, false);
 
-    y = card(12, 356, 120, L"符号化");
+    y = card(12, 396, 120, L"符号化");
     label(L"方式", 28, y, 90);
     HWND cd = combo(ID_CODER, 122, y, 220, CBS_DROPDOWNLIST);
     SendMessageW(cd, CB_ADDSTRING, 0, (LPARAM)L"内蔵（この PC）");
@@ -1628,7 +2037,7 @@ static void create_settings(void)
 
     s_cur_bg = C_BG;
     note(L"変更は、次の「接続」から使います（閉じると保存）。", 504, 386, 480, 18, -1);
-    button(ID_SETCLOSE, L"閉じる", K_BUTTON, 854, 498, 130, 36);
+    button(ID_SETCLOSE, L"閉じる", K_BUTTON, 854, 480, 130, 36);
     s_parent = s_wnd;
 }
 
@@ -1676,6 +2085,14 @@ static void handle_command(WPARAM wp, LPARAM lp)
     case ID_PTT:
         toggle_ptt();
         break;
+    case ID_REFLPICK:
+        pick_open();
+        break;
+    case ID_NAME:
+        if (HIWORD(wp) == EN_CHANGE && !s_loading) {
+            refl_autofill(true);               /* a known reflector: its host and protocol */
+        }
+        break;
     case ID_COMPICK:
         pick_port();                           /* the ports present now (a cable plugged in since is listed) */
         break;
@@ -1699,7 +2116,11 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         s_wnd = h;
         create_main();
         create_settings();
+        refl_load();
+        s_loading = true;
         load_settings();
+        s_loading = false;
+        refl_autofill(false);
         update_mode_fields();
         update_status();
         SetTimer(h, ID_TIMER, 100, NULL);
@@ -1714,6 +2135,31 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         append_log((const char *)lp);
         free((void *)lp);
         return 0;
+    case WM_APP_HOSTS: {                       /* the list download finished */
+        for (int k = 0; k < 3; ++k) {
+            if (s_upd_result[k][0]) {
+                append_logw(s_upd_result[k]);
+            }
+        }
+        refl_load();
+        refl_autofill(false);
+        InterlockedExchange(&s_updating, 0);
+        HWND owner = s_wnd;
+        if (s_pick_wnd) {
+            pick_fill();
+            pick_info();
+            SetWindowTextW(GetDlgItem(s_pick_wnd, ID_PICKUPDATE), L"一覧を更新");
+            EnableWindow(GetDlgItem(s_pick_wnd, ID_PICKUPDATE), TRUE);
+            owner = s_pick_wnd;
+        }
+        wchar_t m[200];
+        swprintf(m, 200, wp == 3 ? L"一覧を更新しました（%d 件）。" :
+                         L"一覧の一部か全部を取れませんでした（取れたファイル %d / 3）。ログに理由があります。"
+                         L"インターネットにつながっているか確かめてください。",
+                 wp == 3 ? s_refl_n : (int)wp);
+        MessageBoxW(owner, m, L"リフレクターの一覧", wp == 3 ? MB_ICONINFORMATION : MB_ICONWARNING);
+        return 0;
+    }
     case WM_LBUTTONUP: {                       /* a summary card opens the settings */
         POINT pt = { (short)LOWORD(lp), (short)HIWORD(lp) };
         for (int i = 0; i < 4; ++i) {
@@ -1787,6 +2233,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
     while (GetMessageW(&m, NULL, 0, 0) > 0) {
         if (m.message == WM_KEYDOWN && m.wParam == VK_F2 && !(m.lParam & (1 << 30))) {
             toggle_ptt();                         /* F2 anywhere in the program (key repeat ignored) */
+            continue;
+        }
+        if (s_pick_wnd && IsDialogMessageW(s_pick_wnd, &m)) {   /* Enter = 選ぶ, Esc = 閉じる */
             continue;
         }
         if (s_tune_wnd && IsDialogMessageW(s_tune_wnd, &m)) {   /* Tab, Enter = 確定, Esc = 閉じる */
