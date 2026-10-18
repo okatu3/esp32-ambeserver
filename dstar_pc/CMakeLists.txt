@@ -2,7 +2,7 @@
 # The codec is the firmware's (main/ambe_codec.c, dv3000_protocol.c, noise_reduce.c + mbelib-neo, as in
 # pc_server); D-STAR framing, audio output and WAV come from vradio/. Build with dstar_pc\build.bat.
 cmake_minimum_required(VERSION 3.16)
-project(dstar_pc C)
+project(dstar_pc C RC)
 
 set(ROOT "${CMAKE_CURRENT_LIST_DIR}/..")
 include("${ROOT}/pc_server/mbelib_neo.cmake")
@@ -22,7 +22,7 @@ add_executable(dstar_cli cli_main.c)
 target_link_libraries(dstar_cli PRIVATE dstar_core)
 
 if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/gui_main.c")
-    add_executable(dstar_pc WIN32 gui_main.c)
+    add_executable(dstar_pc WIN32 gui_main.c dstar_pc.rc)   # icon + manifest (common controls v6)
     target_link_libraries(dstar_pc PRIVATE dstar_core comctl32 setupapi)
     if(NOT MSVC)
         target_link_options(dstar_pc PRIVATE -municode)   # wWinMain (Unicode window)

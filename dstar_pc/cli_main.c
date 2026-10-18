@@ -6,6 +6,10 @@
  *     --mymod D          our module letter              --ur CQCQCQ   --suffix XXXX   --msg "20 characters"
  *     --time S           stop after S seconds (default: until Ctrl+C)
  *     --tx-wav FILE      transmit this WAV (8 kHz mono 16 bit) once, starting --tx-at S seconds after linking
+ *     --encoder HOST[:PORT]  encode on a DV3000 over UDP (the ESP32 AMBE server, pc_server; port 2460) instead
+ *                        of here; tuning goes there too. Decoding stays here. COMx = a DV3000 over USB (S3).
+ *     --tx-noise S       its first S seconds stand for the room noise heard before PTT (seeds the noise gate,
+ *                        as the window does with the last second of the microphone); still sent
  *     --wav DIR          save received calls          -n            no speaker
  *     --mic N / --spk N  devices (see -l)              --jitter MS   --tx-gain dB   --rx-gain dB
  *     -l                 list microphones and speakers
@@ -71,11 +75,11 @@ int main(int argc, char **argv)
         first_opt = 5;
     } else {
         fprintf(stderr, "usage: dstar_cli HOST REFLECTOR MODULE MYCALL [--proto dcs] [--port N] [--mymod D] [--ur U]\n"
-                        "       [--suffix S] [--msg M] [--time S] [--tx-wav F] [--tx-at S] [--wav DIR] [-n]\n"
+                        "       [--suffix S] [--msg M] [--time S] [--tx-wav F] [--tx-at S] [--tx-noise S] [--wav DIR] [-n]\n"
                         "       [--mic N] [--spk N] [--jitter MS] [--tx-gain dB] [--rx-gain dB]\n"
                         "   or: dstar_cli --rsms3w COM21 MYCALL [--ur /JP4YEFA] [same options]\n"
                         "   or: dstar_cli --local MYCALL --radio COM15 [same options]\n"
-                        "   radio: [--radio COMx] [--radio-monitor] [--radio-no-play] [--radio-no-net]  tuning: [--tune \"7=6,20=1\"]\n"
+                        "   radio: [--radio COMx] [--radio-monitor] [--radio-no-play] [--radio-no-net]  tuning: [--tune \"7=6,20=1\"] [--encoder 192.168.0.100]\n"
                         "   or: dstar_cli -l\n");
         return 2;
     }
@@ -91,6 +95,8 @@ int main(int argc, char **argv)
         else if (!strcmp(a, "--time")) { run_s = atof(v); ++i; }
         else if (!strcmp(a, "--tx-wav")) { snprintf(c.tx_wav, sizeof(c.tx_wav), "%s", v); ++i; }
         else if (!strcmp(a, "--tx-at")) { tx_at = atof(v); ++i; }
+        else if (!strcmp(a, "--encoder")) { snprintf(c.vocoder, sizeof(c.vocoder), "%s", v); ++i; }
+        else if (!strcmp(a, "--tx-noise")) { c.tx_wav_noise_ms = (int)(atof(v) * 1000); ++i; }
         else if (!strcmp(a, "--wav")) { snprintf(c.wav_dir, sizeof(c.wav_dir), "%s", v); ++i; }
         else if (!strcmp(a, "-n")) { c.no_speaker = true; }
         else if (!strcmp(a, "--mic")) { c.mic_device = atoi(v); ++i; }

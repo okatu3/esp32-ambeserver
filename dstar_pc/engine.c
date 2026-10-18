@@ -31,6 +31,7 @@ static engine_log_fn s_log;
 static HANDLE s_thread;
 static volatile LONG s_stop, s_ptt, s_running;
 static CRITICAL_SECTION s_cs;
+static char s_tune_new[512];       /* tuning confirmed in the window, applied by the thread (under s_cs) */
 static engine_status_t s_st;
 static LARGE_INTEGER s_freq;
 
@@ -104,6 +105,9 @@ static void set_link(link_state_t l)
 /* ---------------------------------------------------------------- test transmission from a WAV file */
 static int16_t *s_wav_pcm;
 static size_t s_wav_n, s_wav_pos;
+#define PRE_FRAMES 50                      /* microphone kept from before PTT: 1 s */
+static int16_t s_pre[PRE_FRAMES * 160];    /* ring of the latest idle frames, for the noise gate's start */
+static int s_pre_n, s_pre_at;
 
 static bool load_wav(const char *path)
 {
@@ -310,7 +314,13 @@ static struct {
     double start, next;
     bool to_radio;
     wav_t mic;                            /* the microphone as it went into the encoder: replay it with --tx-wav */
+    char base[400];                       /* recordings: "<dir>\<time>_tx" (empty = not saving) */
 } T;
+/* Kept during a transmission for <time>_tx_ab.wav: stereo, left = what was sent, decoded; right = the input */
+#define TX_KEEP_FRAMES 15000              /* 5 min */
+static uint8_t s_tx_ambe[TX_KEEP_FRAMES][9];
+static int16_t s_tx_pcm[TX_KEEP_FRAMES][160];
+static void tx_save_ab(void);
 
 static void tx_start(double t)
 {
@@ -350,15 +360,31 @@ static void tx_start(double t)
         itap_host_send_header(&s_rhost, &T.h);
     }
     dstar_tx_init(&T.sd, s_cfg.message);
-    if (s_cfg.wav_dir[0] && !s_cfg.tx_wav[0]) {
+    T.base[0] = 0;
+    if (s_cfg.wav_dir[0]) {
         SYSTEMTIME st;
         GetLocalTime(&st);
-        char path[400];
-        snprintf(path, sizeof(path), "%s\\%04u%02u%02u_%02u%02u%02u_tx_mic.wav", s_cfg.wav_dir, st.wYear, st.wMonth % 13u,
+        snprintf(T.base, sizeof(T.base), "%s\\%04u%02u%02u_%02u%02u%02u_tx", s_cfg.wav_dir, st.wYear, st.wMonth % 13u,
                  st.wDay % 32u, st.wHour % 24u, st.wMinute % 60u, st.wSecond % 60u);
-        wav_open(&T.mic, path);
+        if (!s_cfg.tx_wav[0]) {                  /* (a test WAV is its own input recording) */
+            char path[420];
+            snprintf(path, sizeof(path), "%s_mic.wav", T.base);
+            wav_open(&T.mic, path);
+        }
     }
     vocoder_tx_start();
+    if (s_wav_pcm) {                             /* test source: its first part plays the room before PTT */
+        size_t n = (size_t)(s_cfg.tx_wav_noise_ms / 20) * 160;
+        vocoder_seed_noise(s_wav_pcm, (int)((n < s_wav_n ? n : s_wav_n) / 160));
+    } else if (s_pre_n > 0) {                    /* the microphone's last second, oldest first */
+        static int16_t pre[PRE_FRAMES * 160];
+        for (int i = 0; i < s_pre_n; ++i) {
+            int f = (s_pre_at - s_pre_n + i + PRE_FRAMES) % PRE_FRAMES;
+            memcpy(pre + i * 160, s_pre + f * 160, 160 * sizeof(int16_t));
+        }
+        vocoder_seed_noise(pre, s_pre_n);
+    }
+    s_pre_n = 0;
     EnterCriticalSection(&s_cs);
     s_st.tx = true;
     s_st.tx_seconds = 0;
@@ -372,6 +398,10 @@ static void tx_voice(const int16_t pcm[160], double t)
     uint8_t ambe[9], frame[DSTAR_FRAME_LEN];
     wav_write(&T.mic, pcm, 160);
     vocoder_encode(pcm, ambe);
+    if (T.count < TX_KEEP_FRAMES) {
+        memcpy(s_tx_ambe[T.count], ambe, 9);
+        memcpy(s_tx_pcm[T.count], pcm, sizeof(s_tx_pcm[0]));
+    }
     T.seq = dstar_tx_frame(&T.sd, ambe, frame);
     if (s_cfg.mode == MODE_RSMS3W) {
         itap_send_voice(&s_radio, frame, T.seq);
@@ -412,6 +442,10 @@ static void tx_finish(double t)
     T.active = false;
     wav_close(&T.mic);
     logf_("    end of transmission: %.1f s, %u frames", (t - T.start) / 1000.0, (unsigned)T.count);
+    if (vocoder_lost()) {
+        logf_("[W] %u frames came back from the encoder too late or not at all (sent as silence)", vocoder_lost());
+    }
+    tx_save_ab();
     EnterCriticalSection(&s_cs);
     s_st.tx = false;
     LeaveCriticalSection(&s_cs);
@@ -430,6 +464,39 @@ static struct {
     char call[14];
 } RT;
 static link_state_t s_link;              /* the network side, for the radio callbacks */
+
+/* After a transmission: <time>_tx_ab.wav, stereo, left = what was sent, decoded (mbelib, as a receiving PC would
+ * hear it), right = the input; the decoded side is moved earlier by the chain's delay so both play in step.
+ * The codec is shared, so only when no other call is being decoded. */
+#define TX_AB_DELAY 240                   /* samples the decoded audio lags the input: 30 ms, measured on bursts (+-1 frame) */
+static void tx_save_ab(void)
+{
+    if (!T.base[0] || !T.count || R.active || (RT.active && RT.decode)) {
+        return;
+    }
+    uint32_t n = T.count < TX_KEEP_FRAMES ? T.count : TX_KEEP_FRAMES, total = n * 160;
+    int16_t *out = malloc((size_t)total * sizeof(int16_t)), *lr = malloc((size_t)total * 2 * sizeof(int16_t));
+    char path[420];
+    wav_t w = { 0 };
+    snprintf(path, sizeof(path), "%s_ab.wav", T.base);
+    if (out && lr && wav_open_stereo(&w, path) == 0) {
+        vocoder_rx_start();
+        for (uint32_t i = 0; i < n; ++i) {
+            vocoder_decode(s_tx_ambe[i], out + i * 160);
+        }
+        const int16_t *in = &s_tx_pcm[0][0];
+        uint32_t delay = TX_AB_DELAY + (uint32_t)vocoder_latency_frames() * 160;   /* + frames in flight (UDP) */
+        for (uint32_t i = 0; i < total; ++i) {
+            lr[2 * i] = i + delay < total ? out[i + delay] : 0;
+            lr[2 * i + 1] = in[i];
+        }
+        wav_write(&w, lr, total * 2);
+        wav_close(&w);
+        logf_("    saved %s_ab.wav (left: sent, decoded / right: input)", T.base);
+    }
+    free(out);
+    free(lr);
+}
 
 static void radio_link(void *ctx, bool up)
 {
@@ -602,8 +669,13 @@ static DWORD WINAPI run(LPVOID arg)
     memset(&T, 0, sizeof(T));
     memset(&RT, 0, sizeof(RT));
     s_link = LINK_OFF;
+    EnterCriticalSection(&s_cs);
+    s_tune_new[0] = 0;                           /* s_cfg.tune already holds the confirmed values */
+    LeaveCriticalSection(&s_cs);
+    bool coder_ok = vocoder_connect(s_cfg.vocoder, s_log);   /* (logs the error itself) */
     vocoder_tune(s_cfg.tune, s_log);
-    bool ok = s_cfg.mode == MODE_RSMS3W ? open_rsms3w() : (s_cfg.mode == MODE_REFLECTOR ? open_reflector() : true);
+    bool ok = coder_ok &&
+              (s_cfg.mode == MODE_RSMS3W ? open_rsms3w() : (s_cfg.mode == MODE_REFLECTOR ? open_reflector() : true));
     if (ok && s_cfg.radio_port[0]) {
         s_rport = serial_open(s_cfg.radio_port);
         if (!s_rport) {
@@ -754,6 +826,16 @@ static DWORD WINAPI run(LPVOID arg)
             rx_finish(" (no end frame)");
         }
 
+        /* ---- tuning confirmed while running (the vocoder belongs to this thread) */
+        if (s_tune_new[0]) {
+            char spec[sizeof(s_tune_new)];
+            EnterCriticalSection(&s_cs);
+            memcpy(spec, s_tune_new, sizeof(spec));
+            s_tune_new[0] = 0;
+            LeaveCriticalSection(&s_cs);
+            vocoder_tune(spec, NULL);           /* the window logs what was confirmed */
+        }
+
         /* ---- transmit */
         bool want = s_ptt && link == LINK_UP;
         if (want && !T.active) {
@@ -792,6 +874,10 @@ static DWORD WINAPI run(LPVOID arg)
         }
         if (T.active && have && want && s_ptt) {
             tx_voice(pcm, t);
+        } else if (have && !T.active) {
+            memcpy(s_pre + s_pre_at * 160, pcm, sizeof(pcm));
+            s_pre_at = (s_pre_at + 1) % PRE_FRAMES;
+            s_pre_n += s_pre_n < PRE_FRAMES;
         }
         if (T.active && (!want || !s_ptt || s_stop)) {
             tx_finish(t);
@@ -838,6 +924,7 @@ static DWORD WINAPI run(LPVOID arg)
     mic_close(mic);
     free(s_wav_pcm);
     s_wav_pcm = NULL;
+    vocoder_disconnect();
     set_link(LINK_OFF);
     timeEndPeriod(1);
     InterlockedExchange(&s_running, 0);
@@ -899,6 +986,14 @@ bool engine_running(void)
 void engine_set_ptt(bool on)
 {
     InterlockedExchange(&s_ptt, on ? 1 : 0);
+}
+
+void engine_set_tune(const char *spec)
+{
+    init_once();
+    EnterCriticalSection(&s_cs);
+    snprintf(s_tune_new, sizeof(s_tune_new), "%s", spec);
+    LeaveCriticalSection(&s_cs);
 }
 
 void engine_get_status(engine_status_t *s)

@@ -1,0 +1,3 @@
+// dstar_pc.exe: icon (make_icon.py) and the manifest for common controls v6 (dark drop-downs and scrollbars).
+1 ICON "dstar_pc.ico"
+1 24 "dstar_pc.manifest"

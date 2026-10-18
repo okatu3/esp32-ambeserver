@@ -26,6 +26,7 @@ typedef struct {
     unsigned tot_s;                /* transmit time-out, e.g. 180 */
     char wav_dir[260];             /* "" = do not save received calls */
     char tx_wav[260];              /* tests: transmit this WAV (8 kHz mono 16 bit) instead of the microphone */
+    int tx_wav_noise_ms;           /* tests: its first ms stand for the room noise heard before PTT (gate seed) */
     bool no_speaker;               /* tests */
     /* A real radio (ID-31 etc. in terminal mode) on its own COM port, dstar_pc acting as its PC (like RS-MS3W):
      * reference AMBE chip for listening and a source of genuine AMBE. "" = none. */
@@ -33,7 +34,8 @@ typedef struct {
     bool radio_play_rx;            /* calls heard from the network are also played by the radio */
     bool radio_monitor_tx;         /* our own (software-encoded) transmissions are also sent to the radio */
     bool radio_to_net;             /* the radio's own transmissions (its PTT) go out on the reflector */
-    char tune[160];                /* encoder tuning, "id=value,..." as the DV3000 private F2 command (main/dv3000_protocol.c) */
+    char vocoder[80];              /* where encoding runs: "" = built in, "192.168.0.100[:2460]" = ESP32 over UDP */
+    char tune[256];                /* encoder tuning, "id=value,..." as the DV3000 private F2 command (main/dv3000_protocol.c) */
 } engine_cfg_t;
 
 typedef enum { LINK_OFF, LINK_CONNECTING, LINK_UP, LINK_REFUSED } link_state_t;
@@ -65,4 +67,5 @@ bool engine_start(const engine_cfg_t *c, engine_log_fn log);   /* connects; fals
 void engine_stop(void);                                         /* ends a transmission, unlinks, waits */
 bool engine_running(void);
 void engine_set_ptt(bool on);
+void engine_set_tune(const char *spec);                         /* applies "id=value,..." between frames (running only) */
 void engine_get_status(engine_status_t *s);

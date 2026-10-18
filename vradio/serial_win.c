@@ -35,6 +35,11 @@ static bool set_timeout(serial_port_t *p, unsigned ms)
 
 serial_port_t *serial_open(const char *name)
 {
+    return serial_open_baud(name, 38400);
+}
+
+serial_port_t *serial_open_baud(const char *name, unsigned baud)
+{
     char path[64];
     snprintf(path, sizeof(path), "\\\\.\\%s", name);          /* needed for COM10 and above */
     HANDLE h = CreateFileA(path, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
@@ -46,7 +51,7 @@ serial_port_t *serial_open(const char *name)
     memset(&dcb, 0, sizeof(dcb));
     dcb.DCBlength = sizeof(dcb);
     GetCommState(h, &dcb);
-    dcb.BaudRate = 38400;
+    dcb.BaudRate = baud;
     dcb.ByteSize = 8;
     dcb.Parity = NOPARITY;
     dcb.StopBits = ONESTOPBIT;

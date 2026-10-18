@@ -1,5 +1,7 @@
 /* dstar_pc: a software-only D-STAR station for reflectors, with a window (README.md).
- * Settings are kept in dstar_pc.ini next to the program. F2 toggles PTT like the button. */
+ * Settings are kept in dstar_pc.ini next to the program. F2 toggles PTT like the button.
+ * Look: a dark theme drawn over the standard Windows controls - the main window shows the station (summary cards,
+ * the yellow PTT pill, meters, last heard, log); every setting is in the 設定 window, the encoder tuning in its own. */
 #define WIN32_LEAN_AND_MEAN
 #define UNICODE
 #define _UNICODE
@@ -18,18 +20,20 @@
 
 enum {
     ID_NAME = 100, ID_HOST, ID_MODULE, ID_PROTO, ID_CONNECT, ID_MYCALL, ID_SUFFIX, ID_UR, ID_MSG, ID_MIC, ID_SPK,
-    ID_TXGAIN, ID_RXGAIN, ID_JITTER, ID_PTT, ID_STATUS, ID_RXINFO, ID_MICBAR, ID_RXBAR, ID_HEARD, ID_LOG,
-    ID_SAVEWAV, ID_MODE, ID_COMPORT, ID_RADIOPORT, ID_RPLAY, ID_RMON, ID_RNET, ID_TUNE, ID_RADIOSTAT, ID_COMHINT, ID_TIMER = 1
+    ID_TXGAIN, ID_RXGAIN, ID_JITTER, ID_PTT, ID_STATUS, ID_RXINFO, ID_HEARD, ID_LOG,
+    ID_SAVEWAV, ID_MODE, ID_COMPORT, ID_RPLAY, ID_RMON, ID_RNET, ID_RADIOSTAT, ID_COMHINT, ID_TUNEBTN, ID_CODER,
+    ID_CODERADDR, ID_SETBTN, ID_SETCLOSE, ID_COMPICK, ID_TIMER = 1
 };
 #define WM_APP_LOG (WM_APP + 1)
 
-static HWND s_wnd, s_ctl[64];
-static HFONT s_font, s_big;
+static HWND s_wnd, s_set_wnd, s_ctl[64];
+static HFONT s_font, s_small, s_val, s_title, s_big, s_ptt;
 static int s_dpi = 96;
 static wchar_t s_ini[MAX_PATH];
 static bool s_connected, s_tx_warned;
 static int s_heard_shown = -1;
 static char s_heard_top[32];
+static char s_tune[256];           /* encoder tuning that differs from the defaults (tuning window) */
 
 static int S(int v)
 {
@@ -41,31 +45,515 @@ static HWND ctl(int id)
     return s_ctl[id - ID_NAME];
 }
 
+/* ------------------------------------------------------------------ look: colours, drawing helpers */
+/* No pure white text or lines: soft violet-grey text on a dark violet-black, the one strong colour is the PTT. */
+#define C_BG        RGB(0x15, 0x14, 0x1c)
+#define C_CARD      RGB(0x22, 0x20, 0x2d)
+#define C_FIELD     RGB(0x30, 0x2d, 0x3f)
+#define C_FIELD_OFF RGB(0x1c, 0x1a, 0x25)
+#define C_TEXT      RGB(0xd9, 0xd6, 0xf2)
+#define C_LABEL     RGB(0x8f, 0x8b, 0xc0)
+#define C_MUTED     RGB(0x6c, 0x68, 0x94)
+#define C_LINE      RGB(0x34, 0x31, 0x3f)
+#define C_BTN       RGB(0x34, 0x31, 0x46)
+#define C_BTN_DOWN  RGB(0x44, 0x40, 0x5a)
+#define C_BTN_TEXT  RGB(0xd0, 0xcc, 0xf0)
+#define C_ON        RGB(0xb8, 0xb2, 0xef)
+#define C_PTT       RGB(0xff, 0xc4, 0x00)
+#define C_PTT_DOWN  RGB(0xe6, 0xad, 0x00)
+#define C_PTT_TEXT  RGB(0x3a, 0x2a, 0x00)
+#define C_TX        RGB(0xe5, 0x48, 0x4d)
+#define C_TX_TEXT   RGB(0x2c, 0x07, 0x08)
+#define C_TX_LABEL  RGB(0xff, 0x8f, 0x8f)
+#define C_RX        RGB(0x7f, 0xd0, 0xb0)
+#define C_RX_LABEL  RGB(0x9f, 0xe1, 0xb0)
+
+enum { K_BUTTON = 1, K_PTT, K_TOGGLE };   /* owner-drawn button kinds (property "kind") */
+
+static COLORREF s_cur_bg = C_BG;          /* surface the controls being created sit on */
+static HWND s_parent;                     /* window the controls being created go into */
+
+static HBRUSH brush(COLORREF c)
+{
+    static COLORREF key[24];
+    static HBRUSH b[24];
+    static int n;
+    for (int i = 0; i < n; ++i) {
+        if (key[i] == c) {
+            return b[i];
+        }
+    }
+    if (n == 24) {
+        return (HBRUSH)GetStockObject(BLACK_BRUSH);
+    }
+    key[n] = c;
+    b[n] = CreateSolidBrush(c);
+    return b[n++];
+}
+
+static void set_color(HWND h, const wchar_t *key, COLORREF c)
+{
+    SetPropW(h, key, (HANDLE)(INT_PTR)(c + 1));
+}
+
+static COLORREF get_color(HWND h, const wchar_t *key, COLORREF def)
+{
+    INT_PTR v = (INT_PTR)GetPropW(h, key);
+    return v ? (COLORREF)(v - 1) : def;
+}
+
+/* GDI+ (flat API, loaded at run time) for smooth rounded shapes; plain GDI RoundRect if it is not there. */
+static struct {
+    bool ok;
+    int(WINAPI *from_hdc)(HDC, void **);
+    int(WINAPI *smoothing)(void *, int);
+    int(WINAPI *pixel_offset)(void *, int);
+    int(WINAPI *solid)(DWORD, void **);
+    int(WINAPI *path)(int, void **);
+    int(WINAPI *arc)(void *, float, float, float, float, float, float);
+    int(WINAPI *close)(void *);
+    int(WINAPI *fill)(void *, void *, void *);
+    int(WINAPI *del_path)(void *);
+    int(WINAPI *del_brush)(void *);
+    int(WINAPI *del_graphics)(void *);
+} gp;
+
+static void gdiplus_init(void)
+{
+    HMODULE m = LoadLibraryW(L"gdiplus.dll");
+    if (!m) {
+        return;
+    }
+    struct { UINT32 version; void *debug; BOOL no_thread, no_codecs; } in = { 1, NULL, FALSE, FALSE };
+    int(WINAPI *startup)(ULONG_PTR *, const void *, void *) = (void *)GetProcAddress(m, "GdiplusStartup");
+    gp.from_hdc = (void *)GetProcAddress(m, "GdipCreateFromHDC");
+    gp.smoothing = (void *)GetProcAddress(m, "GdipSetSmoothingMode");
+    gp.pixel_offset = (void *)GetProcAddress(m, "GdipSetPixelOffsetMode");
+    gp.solid = (void *)GetProcAddress(m, "GdipCreateSolidFill");
+    gp.path = (void *)GetProcAddress(m, "GdipCreatePath");
+    gp.arc = (void *)GetProcAddress(m, "GdipAddPathArc");
+    gp.close = (void *)GetProcAddress(m, "GdipClosePathFigure");
+    gp.fill = (void *)GetProcAddress(m, "GdipFillPath");
+    gp.del_path = (void *)GetProcAddress(m, "GdipDeletePath");
+    gp.del_brush = (void *)GetProcAddress(m, "GdipDeleteBrush");
+    gp.del_graphics = (void *)GetProcAddress(m, "GdipDeleteGraphics");
+    ULONG_PTR token;
+    gp.ok = startup && gp.from_hdc && gp.smoothing && gp.pixel_offset && gp.solid && gp.path && gp.arc && gp.close &&
+            gp.fill && gp.del_path && gp.del_brush && gp.del_graphics && startup(&token, &in, NULL) == 0;
+}
+
+/* A filled rectangle with round corners (radius in device pixels; half the height = a pill). */
+static void fill_round(HDC dc, RECT r, int rad, COLORREF c)
+{
+    int w = r.right - r.left, h = r.bottom - r.top;
+    if (w <= 0 || h <= 0) {
+        return;
+    }
+    if (rad * 2 > w) rad = w / 2;
+    if (rad * 2 > h) rad = h / 2;
+    if (gp.ok && rad > 0) {
+        void *g = NULL, *b = NULL, *p = NULL;
+        if (gp.from_hdc(dc, &g) == 0) {
+            gp.smoothing(g, 4);              /* anti-alias */
+            gp.pixel_offset(g, 4);           /* half: edges on pixel boundaries */
+            gp.solid(0xFF000000u | ((DWORD)GetRValue(c) << 16) | ((DWORD)GetGValue(c) << 8) | GetBValue(c), &b);
+            gp.path(0, &p);
+            float x = (float)r.left, y = (float)r.top, d = (float)(rad * 2), fw = (float)w, fh = (float)h;
+            gp.arc(p, x, y, d, d, 180.0f, 90.0f);
+            gp.arc(p, x + fw - d, y, d, d, 270.0f, 90.0f);
+            gp.arc(p, x + fw - d, y + fh - d, d, d, 0.0f, 90.0f);
+            gp.arc(p, x, y + fh - d, d, d, 90.0f, 90.0f);
+            gp.close(p);
+            gp.fill(g, b, p);
+            gp.del_path(p);
+            gp.del_brush(b);
+            gp.del_graphics(g);
+            return;
+        }
+    }
+    HGDIOBJ ob = SelectObject(dc, brush(c)), op = SelectObject(dc, GetStockObject(NULL_PEN));
+    RoundRect(dc, r.left, r.top, r.right + 1, r.bottom + 1, rad * 2, rad * 2);
+    SelectObject(dc, ob);
+    SelectObject(dc, op);
+}
+
+static RECT rect_s(int x, int y, int w, int h)      /* logical (96 dpi) -> device */
+{
+    RECT r = { S(x), S(y), S(x + w), S(y + h) };
+    return r;
+}
+
+static void text_at(HDC dc, HFONT f, COLORREF c, int x, int y, int w, int h, const wchar_t *t, UINT fmt)
+{
+    RECT r = rect_s(x, y, w, h);
+    SelectObject(dc, f);
+    SetTextColor(dc, c);
+    SetBkMode(dc, TRANSPARENT);
+    DrawTextW(dc, t, -1, &r, fmt | DT_NOPREFIX | DT_SINGLELINE | DT_END_ELLIPSIS);
+}
+
+/* Windows' own dark parts: title bar (DWM), and the dark themes of drop-down lists and scrollbars (uxtheme;
+ * ordinals 133/135 are the documented-by-use AllowDarkModeForWindow / SetPreferredAppMode). All optional. */
+static HRESULT(WINAPI *s_set_theme)(HWND, LPCWSTR, LPCWSTR);
+static BOOL(WINAPI *s_allow_dark)(HWND, BOOL);
+
+static void dark_init(void)
+{
+    HMODULE ux = LoadLibraryW(L"uxtheme.dll");
+    if (!ux) {
+        return;
+    }
+    int(WINAPI *app_mode)(int) = (void *)GetProcAddress(ux, MAKEINTRESOURCEA(135));
+    if (app_mode) {
+        app_mode(2);                         /* force dark */
+    }
+    s_allow_dark = (void *)GetProcAddress(ux, MAKEINTRESOURCEA(133));
+    s_set_theme = (void *)GetProcAddress(ux, "SetWindowTheme");
+}
+
+static void dark_control(HWND c, const wchar_t *theme)
+{
+    if (s_allow_dark) {
+        s_allow_dark(c, TRUE);
+    }
+    if (s_set_theme) {
+        s_set_theme(c, theme, NULL);
+    }
+}
+
+static void dark_title(HWND h)
+{
+    HMODULE m = LoadLibraryW(L"dwmapi.dll");
+    HRESULT(WINAPI *set)(HWND, DWORD, LPCVOID, DWORD) = m ? (void *)GetProcAddress(m, "DwmSetWindowAttribute") : NULL;
+    if (!set) {
+        return;
+    }
+    BOOL on = TRUE;
+    if (set(h, 20, &on, sizeof(on)) != S_OK) {   /* DWMWA_USE_IMMERSIVE_DARK_MODE (19 before Windows 10 20H1) */
+        set(h, 19, &on, sizeof(on));
+    }
+    COLORREF cap = C_BG, txt = C_LABEL;
+    set(h, 35, &cap, sizeof(cap));               /* caption colour, Windows 11 */
+    set(h, 36, &txt, sizeof(txt));
+}
+
+/* ------------------------------------------------------------------ controls */
 static HWND add(const wchar_t *cls, const wchar_t *text, DWORD style, int x, int y, int w, int h, int id)
 {
-    HWND c = CreateWindowExW(0, cls, text, WS_CHILD | WS_VISIBLE | style, S(x), S(y), S(w), S(h), s_wnd,
+    HWND c = CreateWindowExW(0, cls, text, WS_CHILD | WS_VISIBLE | style, S(x), S(y), S(w), S(h), s_parent,
                              (HMENU)(INT_PTR)id, GetModuleHandleW(NULL), NULL);
     SendMessageW(c, WM_SETFONT, (WPARAM)s_font, TRUE);
+    set_color(c, L"bg", s_cur_bg);
     if (id >= ID_NAME && id - ID_NAME < 64) {
         s_ctl[id - ID_NAME] = c;
     }
     return c;
 }
 
-static void label(const wchar_t *text, int x, int y, int w)
+static HWND label(const wchar_t *text, int x, int y, int w)
 {
-    add(L"STATIC", text, SS_RIGHT, x, y + 3, w, 18, -1);
+    HWND c = add(L"STATIC", text, SS_LEFT | SS_NOPREFIX, x, y + 7, w, 18, -1);
+    set_color(c, L"fg", C_LABEL);
+    return c;
 }
 
-static void edit(int id, int x, int y, int w, int maxlen, bool upper)
+static HWND note(const wchar_t *text, int x, int y, int w, int h, int id)    /* small muted text */
 {
-    HWND e = add(L"EDIT", L"", WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL | (upper ? ES_UPPERCASE : 0), x, y, w, 22, id);
+    HWND c = add(L"STATIC", text, SS_LEFT | SS_NOPREFIX, x, y, w, h, id);
+    SendMessageW(c, WM_SETFONT, (WPARAM)s_small, TRUE);
+    set_color(c, L"fg", C_MUTED);
+    return c;
+}
+
+/* An input field: a borderless edit inside a rounded box the parent paints (property "field"). */
+static HWND field(int id, int x, int y, int w, int maxlen, bool upper, bool right)
+{
+    HWND e = add(L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL | (upper ? ES_UPPERCASE : 0) | (right ? ES_RIGHT : 0),
+                 x + 9, y + 7, w - 18, 18, id);
     SendMessageW(e, EM_SETLIMITTEXT, maxlen, 0);
+    SetPropW(e, L"field", (HANDLE)1);
+    return e;
+}
+
+/* Drop-downs paint their face themselves (a rounded field and a chevron); the list uses Windows' dark theme. */
+static LRESULT CALLBACK combo_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR data)
+{
+    if (msg == WM_PAINT) {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(h, &ps);
+        RECT rc;
+        GetClientRect(h, &rc);
+        FillRect(dc, &rc, brush(get_color(h, L"bg", C_BG)));
+        bool en = IsWindowEnabled(h);
+        fill_round(dc, rc, S(8), en ? C_FIELD : C_FIELD_OFF);
+        int cx = rc.right - S(16), cy = (rc.top + rc.bottom) / 2;
+        HPEN pen = CreatePen(PS_SOLID, S(2) > 1 ? S(2) - 1 : 1, en ? C_LABEL : C_MUTED);
+        HGDIOBJ op = SelectObject(dc, pen);
+        POINT v[3] = { { cx - S(4), cy - S(2) }, { cx, cy + S(2) }, { cx + S(4), cy - S(2) } };
+        Polyline(dc, v, 3);
+        SelectObject(dc, op);
+        DeleteObject(pen);
+        if ((GetWindowLongW(h, GWL_STYLE) & 3) == CBS_DROPDOWNLIST) {
+            wchar_t t[300];
+            GetWindowTextW(h, t, 300);
+            RECT tr = rc;
+            tr.left += S(10);
+            tr.right -= S(30);
+            SelectObject(dc, (HFONT)SendMessageW(h, WM_GETFONT, 0, 0));
+            SetTextColor(dc, en ? C_TEXT : C_MUTED);
+            SetBkMode(dc, TRANSPARENT);
+            DrawTextW(dc, t, -1, &tr, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+        }
+        EndPaint(h, &ps);
+        return 0;
+    }
+    if (msg == WM_ENABLE || msg == WM_SETFOCUS || msg == WM_KILLFOCUS) {
+        InvalidateRect(h, NULL, FALSE);
+    }
+    return DefSubclassProc(h, msg, wp, lp);
+}
+
+static HWND combo(int id, int x, int y, int w, DWORD style)
+{
+    HWND c = add(L"COMBOBOX", L"", style | WS_TABSTOP | WS_VSCROLL, x, y, w, 260, id);
+    dark_control(c, L"DarkMode_CFD");                       /* (first: a theme change resets the heights) */
+    SendMessageW(c, CB_SETITEMHEIGHT, (WPARAM)-1, S(30));   /* face as tall as a field box (32) */
+    SendMessageW(c, CB_SETITEMHEIGHT, 0, S(22));
+    SetWindowSubclass(c, combo_proc, 1, 0);
+    return c;
+}
+
+static HWND button(int id, const wchar_t *text, int kind, int x, int y, int w, int h)
+{
+    HWND b = add(L"BUTTON", text, BS_OWNERDRAW | WS_TABSTOP, x, y, w, h, id);
+    SetPropW(b, L"kind", (HANDLE)(INT_PTR)kind);
+    return b;
+}
+
+static HWND toggle(int id, const wchar_t *text, int x, int y, int w)
+{
+    return button(id, text, K_TOGGLE, x, y, w, 26);
+}
+
+static bool tg_get(HWND b)
+{
+    return GetPropW(b, L"on") != NULL;
+}
+
+static void tg_set(HWND b, bool on)
+{
+    if (on) {
+        SetPropW(b, L"on", (HANDLE)1);
+    } else {
+        RemovePropW(b, L"on");
+    }
+    InvalidateRect(b, NULL, FALSE);
+}
+
+/* Owner-drawn buttons: pills (K_BUTTON), the PTT (yellow, red while sending) and toggle switches. */
+static bool draw_item(const DRAWITEMSTRUCT *d)
+{
+    if (d->CtlType != ODT_BUTTON) {
+        return false;
+    }
+    HWND b = d->hwndItem;
+    int kind = (int)(INT_PTR)GetPropW(b, L"kind");
+    RECT r = d->rcItem;
+    HDC dc = d->hDC;
+    FillRect(dc, &r, brush(get_color(b, L"bg", C_BG)));
+    bool en = IsWindowEnabled(b), down = (d->itemState & ODS_SELECTED) != 0;
+    bool focus = (d->itemState & ODS_FOCUS) && !(d->itemState & ODS_NOFOCUSRECT);
+    wchar_t t[120];
+    GetWindowTextW(b, t, 120);
+    SelectObject(dc, (HFONT)SendMessageW(b, WM_GETFONT, 0, 0));
+    SetBkMode(dc, TRANSPARENT);
+    if (kind == K_TOGGLE) {
+        bool on = tg_get(b);
+        int th = S(18), tw = S(34), ty = (r.top + r.bottom - th) / 2;
+        RECT track = { r.left, ty, r.left + tw, ty + th };
+        fill_round(dc, track, th / 2, !en ? C_FIELD_OFF : (on ? C_ON : C_FIELD));
+        int k = th - S(6), kx = on ? track.right - S(3) - k : track.left + S(3);
+        RECT knob = { kx, ty + S(3), kx + k, ty + S(3) + k };
+        fill_round(dc, knob, k / 2, !en ? C_MUTED : (on ? C_CARD : C_LABEL));
+        RECT tr = r;
+        tr.left += tw + S(10);
+        SetTextColor(dc, en ? (focus ? C_ON : C_TEXT) : C_MUTED);
+        DrawTextW(dc, t, -1, &tr, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+        return true;
+    }
+    COLORREF fill, fg;
+    if (kind == K_PTT) {
+        bool tx = GetPropW(b, L"tx") != NULL;
+        fill = !en ? C_FIELD : (tx ? C_TX : (down ? C_PTT_DOWN : C_PTT));
+        fg = !en ? C_MUTED : (tx ? C_TX_TEXT : C_PTT_TEXT);
+    } else {
+        fill = down ? C_BTN_DOWN : C_BTN;
+        fg = en ? (focus ? C_ON : C_BTN_TEXT) : C_MUTED;
+    }
+    fill_round(dc, r, (r.bottom - r.top) / 2, fill);
+    SetTextColor(dc, fg);
+    DrawTextW(dc, t, -1, &r, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
+    return true;
+}
+
+static COLORREF status_color(void);
+
+/* Text colours and backgrounds of statics, edits and lists (they ask their parent with WM_CTLCOLOR*). */
+static LRESULT ctl_color(UINT msg, HDC dc, HWND c)
+{
+    wchar_t cls[16];
+    GetClassNameW(c, cls, 16);
+    if (msg == WM_CTLCOLORLISTBOX) {
+        COLORREF bg = get_color(c, L"bg", C_FIELD);
+        if (!GetPropW(c, L"bg")) {
+            bg = C_FIELD;                        /* a drop-down's list */
+        }
+        SetTextColor(dc, C_TEXT);
+        SetBkColor(dc, bg);
+        return (LRESULT)brush(bg);
+    }
+    if (!_wcsicmp(cls, L"Edit")) {
+        HWND owner = GetPropW(c, L"field") ? c : GetParent(c);   /* the edit inside a COM drop-down */
+        bool en = IsWindowEnabled(owner);
+        COLORREF bg = en ? C_FIELD : C_FIELD_OFF;
+        SetTextColor(dc, en ? C_TEXT : C_MUTED);
+        SetBkColor(dc, bg);
+        return (LRESULT)brush(bg);
+    }
+    COLORREF bg = get_color(c, L"bg", C_BG), fg = get_color(c, L"fg", C_TEXT);
+    if (s_wnd && c == ctl(ID_STATUS)) {
+        fg = status_color();
+    }
+    SetTextColor(dc, IsWindowEnabled(c) ? fg : C_MUTED);
+    SetBkColor(dc, bg);
+    return (LRESULT)brush(bg);
+}
+
+typedef struct {
+    RECT cards[8];                           /* logical */
+    const wchar_t *titles[8];
+    int n;
+} card_set_t;
+
+/* Background, cards and the rounded boxes behind the input fields of a window. */
+static void paint_surface(HWND h, HDC dc, const card_set_t *cs)
+{
+    RECT rc;
+    GetClientRect(h, &rc);
+    FillRect(dc, &rc, brush(C_BG));
+    for (int i = 0; cs && i < cs->n; ++i) {
+        RECT r = rect_s(cs->cards[i].left, cs->cards[i].top, cs->cards[i].right - cs->cards[i].left,
+                        cs->cards[i].bottom - cs->cards[i].top);
+        fill_round(dc, r, S(14), C_CARD);
+        if (cs->titles[i]) {
+            text_at(dc, s_small, C_LABEL, cs->cards[i].left + 16, cs->cards[i].top + 10, 300, 18, cs->titles[i], 0);
+        }
+    }
+    for (HWND c = GetWindow(h, GW_CHILD); c; c = GetWindow(c, GW_HWNDNEXT)) {
+        if (!GetPropW(c, L"field") || !IsWindowVisible(c)) {
+            continue;
+        }
+        RECT r;
+        GetWindowRect(c, &r);
+        MapWindowPoints(NULL, h, (POINT *)&r, 2);
+        InflateRect(&r, S(9), S(7));
+        fill_round(dc, r, S(8), IsWindowEnabled(c) ? C_FIELD : C_FIELD_OFF);
+    }
+}
+
+/* WM_PAINT through a memory bitmap (no flicker); extra() draws the window's own parts. */
+static void paint_buffered(HWND h, const card_set_t *cs, void (*extra)(HDC dc))
+{
+    PAINTSTRUCT ps;
+    HDC dc = BeginPaint(h, &ps);
+    RECT rc;
+    GetClientRect(h, &rc);
+    HDC mem = CreateCompatibleDC(dc);
+    HBITMAP bmp = CreateCompatibleBitmap(dc, rc.right, rc.bottom);
+    HGDIOBJ old = SelectObject(mem, bmp);
+    paint_surface(h, mem, cs);
+    if (extra) {
+        extra(mem);
+    }
+    BitBlt(dc, 0, 0, rc.right, rc.bottom, mem, 0, 0, SRCCOPY);
+    SelectObject(mem, old);
+    DeleteObject(bmp);
+    DeleteDC(mem);
+    EndPaint(h, &ps);
+}
+
+/* Messages every themed window handles the same way; true if handled (*res is the result). */
+static bool theme_message(HWND h, UINT msg, WPARAM wp, LPARAM lp, LRESULT *res)
+{
+    switch (msg) {
+    case WM_ERASEBKGND:
+        *res = 1;
+        return true;
+    case WM_DRAWITEM:
+        *res = draw_item((const DRAWITEMSTRUCT *)lp);
+        return true;
+    case WM_CTLCOLORSTATIC:
+    case WM_CTLCOLOREDIT:
+    case WM_CTLCOLORLISTBOX:
+        *res = ctl_color(msg, (HDC)wp, (HWND)lp);
+        return true;
+    case WM_COMMAND:
+        if ((HIWORD(wp) == BN_CLICKED || HIWORD(wp) == BN_DOUBLECLICKED) && lp &&
+            (INT_PTR)GetPropW((HWND)lp, L"kind") == K_TOGGLE) {
+            tg_set((HWND)lp, !tg_get((HWND)lp));
+        }
+        return false;                         /* the window still acts on the command */
+    }
+    return false;
+}
+
+static HWND make_window(const wchar_t *cls, WNDPROC proc, const wchar_t *title, DWORD style, int w, int h,
+                        HWND owner, int x, int y)
+{
+    static wchar_t done[4][32];
+    bool known = false;
+    for (int i = 0; i < 4; ++i) {
+        known = known || !wcscmp(done[i], cls);
+    }
+    if (!known) {
+        WNDCLASSW wc = { 0 };
+        wc.lpfnWndProc = proc;
+        wc.hInstance = GetModuleHandleW(NULL);
+        wc.hCursor = LoadCursor(NULL, IDC_ARROW);
+        wc.hbrBackground = brush(C_BG);
+        wc.lpszClassName = cls;
+        wc.hIcon = LoadIconW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(1));
+        RegisterClassW(&wc);
+        for (int i = 0; i < 4; ++i) {
+            if (!done[i][0]) {
+                wcscpy(done[i], cls);
+                break;
+            }
+        }
+    }
+    RECT r = { 0, 0, S(w), S(h) };
+    AdjustWindowRect(&r, style, FALSE);
+    HWND wnd = CreateWindowW(cls, title, style | WS_CLIPCHILDREN, x, y, r.right - r.left, r.bottom - r.top, owner, NULL,
+                             GetModuleHandleW(NULL), NULL);
+    dark_title(wnd);
+    return wnd;
+}
+
+/* Next to the main window if there is room, else on the other side, else inside the work area. */
+static void place_beside(HWND w)
+{
+    RECT mr, wr, work;
+    GetWindowRect(s_wnd, &mr);
+    GetWindowRect(w, &wr);
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+    int ww = wr.right - wr.left, wh = wr.bottom - wr.top;
+    int x = mr.right + ww <= work.right ? mr.right : (mr.left - ww >= work.left ? mr.left - ww : work.right - ww);
+    int y = mr.top + wh <= work.bottom ? mr.top : work.bottom - wh;
+    SetWindowPos(w, NULL, x < work.left ? work.left : x, y < work.top ? work.top : y, 0, 0,
+                 SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
 /* ------------------------------------------------------------------ COM ports */
-/* Fills a COM port drop-down with the ports present now, "COM15  USB Serial Port" (the device's own name). The
- * text typed or picked is kept; only the first word (COM15) is used. */
 #define MAX_PORTS 64
 
 /* The ports present now, as "COM15  USB Serial Port", in COM-number order; returns how many. */
@@ -113,36 +601,36 @@ static int list_ports(wchar_t items[MAX_PORTS][300])
     return n;
 }
 
-/* Puts the present ports in a COM drop-down. It is rebuilt only when the set of ports changed: rebuilding a list that
- * is just being opened could leave it empty. The text typed or picked is kept; only its first word (COM15) is used. */
-static void fill_ports(HWND combo)
+/* The COM field: typed, or picked from a menu of the ports present now (「一覧」). Only the first word (COM15) is used. */
+static void port_box(int id, int x, int y, int w)
+{
+    field(id, x, y, w - 62, 300, false, false);
+    button(ID_COMPICK, L"一覧", K_BUTTON, x + w - 54, y + 1, 54, 30);
+}
+
+static void pick_port(void)
 {
     static wchar_t items[MAX_PORTS][300];
     int n = list_ports(items);
-    bool same = (int)SendMessageW(combo, CB_GETCOUNT, 0, 0) == n;
-    for (int i = 0; same && i < n; ++i) {
-        wchar_t cur[300];
-        SendMessageW(combo, CB_GETLBTEXT, i, (LPARAM)cur);
-        same = wcscmp(cur, items[i]) == 0;
-    }
-    if (same) {
-        return;
-    }
-    wchar_t keep[300];
-    GetWindowTextW(combo, keep, 300);
-    SendMessageW(combo, CB_RESETCONTENT, 0, 0);
+    HMENU m = CreatePopupMenu();
     for (int i = 0; i < n; ++i) {
-        SendMessageW(combo, CB_ADDSTRING, 0, (LPARAM)items[i]);
+        AppendMenuW(m, MF_STRING, 1 + i, items[i]);
     }
-    SetWindowTextW(combo, keep);
-}
-
-
-static void port_box(int id, int x, int y, int w)
-{
-    HWND c = add(L"COMBOBOX", L"", CBS_DROPDOWN | CBS_AUTOHSCROLL | WS_TABSTOP | WS_VSCROLL, x, y, w, 220, id);
-    SendMessageW(c, CB_SETDROPPEDWIDTH, S(360), 0);
-    fill_ports(c);
+    if (!n) {
+        AppendMenuW(m, MF_STRING | MF_GRAYED, 0, L"COM ポートが見つかりません");
+    }
+    AppendMenuW(m, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(m, MF_STRING, 999, L"なし（空にする）");
+    RECT r;
+    GetWindowRect(ctl(ID_COMPICK), &r);
+    SetForegroundWindow(s_set_wnd);              /* a menu of a window that is not in front closes at once */
+    int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, r.left, r.bottom + S(4), 0, s_set_wnd, NULL);
+    DestroyMenu(m);
+    if (cmd == 999) {
+        SetWindowTextW(ctl(ID_COMPORT), L"");
+    } else if (cmd > 0 && cmd <= n) {
+        SetWindowTextW(ctl(ID_COMPORT), items[cmd - 1]);
+    }
 }
 
 /* One COM field serves every mode: in RS-MS3W mode it is our end of the com0com pair (COM21), in the other modes
@@ -174,14 +662,25 @@ static void ini_put(const wchar_t *key, int id)
     WritePrivateProfileStringW(L"station", key, v, s_ini);
 }
 
+static void ini_put_int(const wchar_t *key, int v)
+{
+    wchar_t b[16];
+    swprintf(b, 16, L"%d", v);
+    WritePrivateProfileStringW(L"station", key, b, s_ini);
+}
+
 static void load_settings(void)
 {
     GetPrivateProfileStringW(L"station", L"com_port", L"COM21", s_port_rs, 300, s_ini);
     GetPrivateProfileStringW(L"station", L"radio_port", L"", s_port_radio, 300, s_ini);
-    ini_get(L"tune", L"", ID_TUNE);
-    SendMessageW(ctl(ID_RPLAY), BM_SETCHECK, GetPrivateProfileIntW(L"station", L"radio_play", 1, s_ini), 0);
-    SendMessageW(ctl(ID_RMON), BM_SETCHECK, GetPrivateProfileIntW(L"station", L"radio_monitor", 0, s_ini), 0);
-    SendMessageW(ctl(ID_RNET), BM_SETCHECK, GetPrivateProfileIntW(L"station", L"radio_net", 1, s_ini), 0);
+    {
+        wchar_t w[256];
+        GetPrivateProfileStringW(L"station", L"tune", L"", w, 256, s_ini);
+        WideCharToMultiByte(CP_ACP, 0, w, -1, s_tune, sizeof(s_tune), NULL, NULL);
+    }
+    tg_set(ctl(ID_RPLAY), GetPrivateProfileIntW(L"station", L"radio_play", 1, s_ini) != 0);
+    tg_set(ctl(ID_RMON), GetPrivateProfileIntW(L"station", L"radio_monitor", 0, s_ini) != 0);
+    tg_set(ctl(ID_RNET), GetPrivateProfileIntW(L"station", L"radio_net", 1, s_ini) != 0);
     ini_get(L"reflector", L"XLX745", ID_NAME);
     ini_get(L"host", L"131.129.105.238", ID_HOST);
     ini_get(L"module", L"P", ID_MODULE);
@@ -192,11 +691,13 @@ static void load_settings(void)
     ini_get(L"tx_gain_db", L"0", ID_TXGAIN);
     ini_get(L"rx_gain_db", L"0", ID_RXGAIN);
     ini_get(L"jitter_ms", L"300", ID_JITTER);
+    ini_get(L"encoder_addr", L"192.168.0.100", ID_CODERADDR);
+    SendMessageW(ctl(ID_CODER), CB_SETCURSEL, GetPrivateProfileIntW(L"station", L"encoder", 0, s_ini) != 0, 0);
     SendMessageW(ctl(ID_PROTO), CB_SETCURSEL, GetPrivateProfileIntW(L"station", L"protocol", 0, s_ini), 0);
     SendMessageW(ctl(ID_MODE), CB_SETCURSEL, GetPrivateProfileIntW(L"station", L"mode", 0, s_ini), 0);
     SendMessageW(ctl(ID_MIC), CB_SETCURSEL, GetPrivateProfileIntW(L"station", L"mic", -1, s_ini) + 1, 0);
     SendMessageW(ctl(ID_SPK), CB_SETCURSEL, GetPrivateProfileIntW(L"station", L"speaker", -1, s_ini) + 1, 0);
-    SendMessageW(ctl(ID_SAVEWAV), BM_SETCHECK, GetPrivateProfileIntW(L"station", L"save_wav", 0, s_ini), 0);
+    tg_set(ctl(ID_SAVEWAV), GetPrivateProfileIntW(L"station", L"save_wav", 0, s_ini) != 0);
 }
 
 static void save_settings(void)
@@ -204,16 +705,9 @@ static void save_settings(void)
     sync_port_field();
     WritePrivateProfileStringW(L"station", L"com_port", s_port_rs, s_ini);
     WritePrivateProfileStringW(L"station", L"radio_port", s_port_radio, s_ini);
-    ini_put(L"tune", ID_TUNE);
-    {
-        wchar_t b[8];
-        swprintf(b, 8, L"%d", (int)SendMessageW(ctl(ID_RPLAY), BM_GETCHECK, 0, 0));
-        WritePrivateProfileStringW(L"station", L"radio_play", b, s_ini);
-        swprintf(b, 8, L"%d", (int)SendMessageW(ctl(ID_RMON), BM_GETCHECK, 0, 0));
-        WritePrivateProfileStringW(L"station", L"radio_monitor", b, s_ini);
-        swprintf(b, 8, L"%d", (int)SendMessageW(ctl(ID_RNET), BM_GETCHECK, 0, 0));
-        WritePrivateProfileStringW(L"station", L"radio_net", b, s_ini);
-    }
+    ini_put_int(L"radio_play", tg_get(ctl(ID_RPLAY)));
+    ini_put_int(L"radio_monitor", tg_get(ctl(ID_RMON)));
+    ini_put_int(L"radio_net", tg_get(ctl(ID_RNET)));
     ini_put(L"reflector", ID_NAME);
     ini_put(L"host", ID_HOST);
     ini_put(L"module", ID_MODULE);
@@ -224,17 +718,13 @@ static void save_settings(void)
     ini_put(L"tx_gain_db", ID_TXGAIN);
     ini_put(L"rx_gain_db", ID_RXGAIN);
     ini_put(L"jitter_ms", ID_JITTER);
-    wchar_t v[16];
-    swprintf(v, 16, L"%d", (int)SendMessageW(ctl(ID_PROTO), CB_GETCURSEL, 0, 0));
-    WritePrivateProfileStringW(L"station", L"protocol", v, s_ini);
-    swprintf(v, 16, L"%d", (int)SendMessageW(ctl(ID_MODE), CB_GETCURSEL, 0, 0));
-    WritePrivateProfileStringW(L"station", L"mode", v, s_ini);
-    swprintf(v, 16, L"%d", (int)SendMessageW(ctl(ID_MIC), CB_GETCURSEL, 0, 0) - 1);
-    WritePrivateProfileStringW(L"station", L"mic", v, s_ini);
-    swprintf(v, 16, L"%d", (int)SendMessageW(ctl(ID_SPK), CB_GETCURSEL, 0, 0) - 1);
-    WritePrivateProfileStringW(L"station", L"speaker", v, s_ini);
-    swprintf(v, 16, L"%d", (int)SendMessageW(ctl(ID_SAVEWAV), BM_GETCHECK, 0, 0));
-    WritePrivateProfileStringW(L"station", L"save_wav", v, s_ini);
+    ini_put(L"encoder_addr", ID_CODERADDR);
+    ini_put_int(L"encoder", SendMessageW(ctl(ID_CODER), CB_GETCURSEL, 0, 0) == 1);
+    ini_put_int(L"protocol", (int)SendMessageW(ctl(ID_PROTO), CB_GETCURSEL, 0, 0));
+    ini_put_int(L"mode", (int)SendMessageW(ctl(ID_MODE), CB_GETCURSEL, 0, 0));
+    ini_put_int(L"mic", (int)SendMessageW(ctl(ID_MIC), CB_GETCURSEL, 0, 0) - 1);
+    ini_put_int(L"speaker", (int)SendMessageW(ctl(ID_SPK), CB_GETCURSEL, 0, 0) - 1);
+    ini_put_int(L"save_wav", tg_get(ctl(ID_SAVEWAV)));
 }
 
 static void get_a(int id, char *out, int size)
@@ -263,17 +753,22 @@ static void get_port(int id, char *out, int size)
     }
 }
 
-/* ------------------------------------------------------------------ log, status */
-static void append_log(const char *line)
+/* ------------------------------------------------------------------ log */
+static void append_logw(const wchar_t *w)
 {
-    wchar_t w[600];
-    MultiByteToWideChar(CP_ACP, 0, line, -1, w, 600);
     HWND lb = ctl(ID_LOG);
     if (SendMessageW(lb, LB_GETCOUNT, 0, 0) > 500) {
         SendMessageW(lb, LB_DELETESTRING, 0, 0);
     }
     LRESULT i = SendMessageW(lb, LB_ADDSTRING, 0, (LPARAM)w);
     SendMessageW(lb, LB_SETTOPINDEX, i, 0);
+}
+
+static void append_log(const char *line)   /* the engine's lines (ANSI) */
+{
+    wchar_t w[600];
+    MultiByteToWideChar(CP_ACP, 0, line, -1, w, 600);
+    append_logw(w);
 }
 
 static void engine_log(const char *line)    /* engine thread: hand the line to the window thread */
@@ -286,106 +781,247 @@ static void engine_log(const char *line)    /* engine thread: hand the line to t
     }
 }
 
+/* ------------------------------------------------------------------ main window: layout and summary */
+/* Logical layout (96 dpi units). */
+#define MAIN_W   640
+#define MAIN_H   660
+static const RECT CARD_R[4] = { { 12, 88, 314, 154 }, { 326, 88, 628, 154 }, { 12, 162, 314, 228 },
+                                { 326, 162, 628, 228 } };
+static const RECT PTT_CARD = { 12, 240, 628, 364 }, HEARD_CARD = { 12, 376, 628, 492 }, LOG_CARD = { 12, 504, 628, 648 };
+static const RECT METER_R = { 214, 306, 616, 344 };
+
+typedef struct {
+    wchar_t title[80], sub[160];
+    wchar_t val[4][96], note[4][160];
+} summary_t;
+static summary_t s_sum;
+static int s_mic_pos, s_rx_pos;            /* meters, 0..60 (dB above -60 dBFS) */
+
+static void make_summary(summary_t *s)
+{
+    memset(s, 0, sizeof(*s));
+    LRESULT mi = SendMessageW(ctl(ID_MODE), CB_GETCURSEL, 0, 0);
+    wchar_t name[32], host[128], mod[8], call[16], sfx[8], ur[16], port[300], addr[80], proto[16];
+    GetWindowTextW(ctl(ID_NAME), name, 32);
+    GetWindowTextW(ctl(ID_HOST), host, 128);
+    GetWindowTextW(ctl(ID_MODULE), mod, 8);
+    GetWindowTextW(ctl(ID_MYCALL), call, 16);
+    GetWindowTextW(ctl(ID_SUFFIX), sfx, 8);
+    GetWindowTextW(ctl(ID_UR), ur, 16);
+    GetWindowTextW(ctl(ID_COMPORT), port, 300);
+    GetWindowTextW(ctl(ID_CODERADDR), addr, 80);
+    GetWindowTextW(ctl(ID_PROTO), proto, 16);
+    wchar_t *sp = wcschr(port, L' ');
+    if (sp) {
+        *sp = 0;                                 /* "COM15  USB Serial Port" -> "COM15" */
+    }
+    if (mi == 1) {
+        swprintf(s->title, 80, L"RS-MS3W  %ls", ur[0] ? ur : L"CQCQCQ");
+        swprintf(s->sub, 160, L"JARL 網・ターミナルモード  ·  %ls", port[0] ? port : L"COM なし");
+        swprintf(s->val[0], 96, L"RS-MS3W（JARL 網）");
+        swprintf(s->note[0], 160, L"%ls 経由", port[0] ? port : L"COM なし");
+    } else if (mi == 2) {
+        swprintf(s->title, 80, L"ローカル");
+        swprintf(s->sub, 160, L"ネットなし・無線機とだけ  ·  %ls", port[0] ? port : L"無線機なし");
+        swprintf(s->val[0], 96, L"ローカル");
+        swprintf(s->note[0], 160, L"ネットなし。無線機とだけ");
+    } else {
+        swprintf(s->title, 80, L"%ls %ls", name[0] ? name : L"（リフレクター）", mod);
+        swprintf(s->sub, 160, L"リフレクター  ·  %ls  ·  %ls", proto, host[0] ? host : L"ホスト未設定");
+        swprintf(s->val[0], 96, L"リフレクター  ·  %ls", proto);
+        swprintf(s->note[0], 160, L"%ls", host[0] ? host : L"ホスト未設定");
+    }
+    swprintf(s->val[1], 96, L"%ls%ls%ls", call[0] ? call : L"（未設定）", sfx[0] ? L" / " : L"", sfx);
+    swprintf(s->note[1], 160, L"UR %ls", ur[0] ? ur : L"CQCQCQ");
+    if (mi == 1) {
+        swprintf(s->val[2], 96, L"RS-MS3W が相手");
+        swprintf(s->note[2], 160, L"この PC が無線機の役");
+    } else if (!port[0]) {
+        swprintf(s->val[2], 96, L"使わない");
+        swprintf(s->note[2], 160, L"COM ポートを選ぶとつなぐ");
+    } else {
+        swprintf(s->val[2], 96, L"%ls", port);
+        if (mi == 2) {
+            swprintf(s->note[2], 160, L"送受信とも無線機と");
+        } else {
+            swprintf(s->note[2], 160, L"%ls%ls%ls", tg_get(ctl(ID_RPLAY)) ? L"受信を鳴らす  " : L"",
+                     tg_get(ctl(ID_RMON)) ? L"自分の送信も  " : L"", tg_get(ctl(ID_RNET)) ? L"送信をリフレクターへ" : L"");
+        }
+    }
+    if (SendMessageW(ctl(ID_CODER), CB_GETCURSEL, 0, 0) == 1) {
+        swprintf(s->val[3], 96, L"ESP32  ·  %ls", addr[0] ? addr : L"アドレス未設定");
+    } else {
+        swprintf(s->val[3], 96, L"内蔵（この PC）");
+    }
+    swprintf(s->note[3], 160, L"調整  %hs", s_tune[0] ? s_tune : "既定のまま");
+}
+
+static void main_extra(HDC dc)
+{
+    static const wchar_t *const LAB[4] = { L"接続のしかた", L"自局", L"無線機", L"符号化" };
+    text_at(dc, s_small, C_LABEL, 20, 14, 300, 16, L"dstar_pc", 0);
+    text_at(dc, s_title, C_TEXT, 20, 30, 380, 30, s_sum.title, 0);
+    text_at(dc, s_small, C_MUTED, 20, 62, 380, 16, s_sum.sub, 0);
+    for (int i = 0; i < 4; ++i) {
+        const RECT *c = &CARD_R[i];
+        RECT r = rect_s(c->left, c->top, c->right - c->left, c->bottom - c->top);
+        fill_round(dc, r, S(14), C_CARD);
+        int tw = i == 3 ? 196 : 270;
+        text_at(dc, s_small, C_LABEL, c->left + 14, c->top + 9, tw, 16, LAB[i], 0);
+        text_at(dc, s_val, C_TEXT, c->left + 14, c->top + 25, tw, 20, s_sum.val[i], 0);
+        text_at(dc, s_small, C_MUTED, c->left + 14, c->top + 46, tw, 16, s_sum.note[i], 0);
+    }
+    const RECT *cards[3] = { &PTT_CARD, &HEARD_CARD, &LOG_CARD };
+    for (int i = 0; i < 3; ++i) {
+        RECT r = rect_s(cards[i]->left, cards[i]->top, cards[i]->right - cards[i]->left, cards[i]->bottom - cards[i]->top);
+        fill_round(dc, r, S(14), C_CARD);
+    }
+    text_at(dc, s_small, C_LABEL, HEARD_CARD.left + 16, HEARD_CARD.top + 9, 200, 16, L"ラストハード", 0);
+    text_at(dc, s_small, C_LABEL, LOG_CARD.left + 16, LOG_CARD.top + 9, 200, 16, L"ログ", 0);
+    /* meters: thin rounded bars */
+    const wchar_t *ml[2] = { L"マイク", L"受信" };
+    int pos[2] = { s_mic_pos, s_rx_pos };
+    COLORREF col[2] = { C_ON, C_RX };
+    for (int i = 0; i < 2; ++i) {
+        int y = METER_R.top + i * 18;
+        text_at(dc, s_small, C_LABEL, METER_R.left, y, 44, 16, ml[i], 0);
+        RECT track = rect_s(METER_R.left + 48, y + 6, METER_R.right - METER_R.left - 48, 6);
+        fill_round(dc, track, S(3), C_LINE);
+        RECT bar = track;
+        bar.right = bar.left + (track.right - track.left) * pos[i] / 60;
+        if (bar.right - bar.left >= S(6)) {
+            fill_round(dc, bar, S(3), col[i]);
+        }
+    }
+}
+
+/* ------------------------------------------------------------------ status */
+static COLORREF status_color(void)
+{
+    engine_status_t st;
+    engine_get_status(&st);
+    return st.tx ? C_TX_LABEL : (st.rx ? C_RX_LABEL : C_TEXT);
+}
+
 static int bar_pos(float dbfs)
 {
     int v = (int)(dbfs + 60.0f);             /* -60..0 dBFS -> 0..60 */
     return v < 0 ? 0 : (v > 60 ? 60 : v);
 }
 
+static void set_text_if(HWND c, const wchar_t *t)
+{
+    wchar_t old[300];
+    GetWindowTextW(c, old, 300);
+    if (wcscmp(old, t) != 0) {
+        SetWindowTextW(c, t);
+        InvalidateRect(c, NULL, FALSE);
+    }
+}
+
 static void update_status(void)
 {
     engine_status_t st;
     engine_get_status(&st);
-    wchar_t s[200];
-    char name[16], mod[4];
-    get_a(ID_NAME, name, sizeof(name));
-    get_a(ID_MODULE, mod, sizeof(mod));
+    wchar_t s[300];
     if (!engine_running()) {
-        swprintf(s, 200, L"未接続");
+        swprintf(s, 300, L"未接続");
         if (s_connected) {
             s_connected = false;
-            SetWindowTextW(ctl(ID_CONNECT), L"接続");
         }
     } else if (st.tx) {
-        swprintf(s, 200, L"● 送信中  %.1f 秒", st.tx_seconds);
+        swprintf(s, 300, L"送信中  %.1f 秒", st.tx_seconds);
     } else if (st.rx) {
-        swprintf(s, 200, L"受信中  %hs", st.rx_call);
+        swprintf(s, 300, L"受信中  %hs", st.rx_call);
     } else if (st.link == LINK_UP) {
-        if (SendMessageW(ctl(ID_MODE), CB_GETCURSEL, 0, 0) == 1) {
-            char port[16];
-            get_port(ID_COMPORT, port, sizeof(port));
-            swprintf(s, 200, L"接続中  RS-MS3W（%hs）", port);
-        } else if (SendMessageW(ctl(ID_MODE), CB_GETCURSEL, 0, 0) == 2) {
-            swprintf(s, 200, L"ローカル  無線機とだけ");
-        } else {
-            swprintf(s, 200, L"接続中  %hs %hs", name, mod);
-        }
+        LRESULT mi = SendMessageW(ctl(ID_MODE), CB_GETCURSEL, 0, 0);
+        swprintf(s, 300, mi == 2 ? L"ローカル  待ち受け中" : L"接続中  待ち受け中");
     } else if (st.link == LINK_REFUSED) {
-        swprintf(s, 200, L"接続を断られました（コールサインかモジュールを確認）");
+        swprintf(s, 300, L"接続を断られました（コールサインかモジュールを確認）");
     } else {
-        swprintf(s, 200, L"接続しています …");
+        swprintf(s, 300, L"接続しています …");
     }
-    wchar_t old[200];
-    GetWindowTextW(ctl(ID_STATUS), old, 200);
-    if (wcscmp(old, s) != 0) {
-        SetWindowTextW(ctl(ID_STATUS), s);
+    set_text_if(ctl(ID_STATUS), s);
+    set_text_if(ctl(ID_CONNECT), s_connected ? L"切断" : L"接続");
+
+    HWND ptt = ctl(ID_PTT);
+    bool tx_shown = GetPropW(ptt, L"tx") != NULL;
+    if (tx_shown != st.tx) {
+        if (st.tx) {
+            SetPropW(ptt, L"tx", (HANDLE)1);
+        } else {
+            RemovePropW(ptt, L"tx");
+        }
+        InvalidateRect(ptt, NULL, FALSE);
+        InvalidateRect(ctl(ID_STATUS), NULL, FALSE);
     }
-    EnableWindow(ctl(ID_PTT), st.link == LINK_UP);
-    SetWindowTextW(ctl(ID_PTT), st.tx ? L"送信をやめる (F2)" : L"送信 PTT (F2)");
-    SendMessageW(ctl(ID_MICBAR), PBM_SETPOS, bar_pos(st.mic_dbfs), 0);
-    SendMessageW(ctl(ID_RXBAR), PBM_SETPOS, st.rx ? bar_pos(st.rx_dbfs) : 0, 0);
+    if ((IsWindowEnabled(ptt) != 0) != (st.link == LINK_UP)) {
+        EnableWindow(ptt, st.link == LINK_UP);
+    }
+    set_text_if(ptt, st.tx ? L"止める" : L"送信");
+
+    int mp = bar_pos(st.mic_dbfs), rp = st.rx ? bar_pos(st.rx_dbfs) : 0;
+    if (mp != s_mic_pos || rp != s_rx_pos) {
+        s_mic_pos = mp;
+        s_rx_pos = rp;
+        RECT r = rect_s(METER_R.left, METER_R.top, METER_R.right - METER_R.left, METER_R.bottom - METER_R.top);
+        InvalidateRect(s_wnd, &r, FALSE);
+    }
+
+    if (st.rx) {
+        swprintf(s, 300, L"%hs   UR %hs   RPT1 %hs   %hs", st.rx_call, st.rx_ur, st.rx_rpt1, st.rx_msg);
+    } else if (st.link == LINK_UP && !st.tx) {
+        swprintf(s, 300, L"送信ボタンか F2 キーで送信");
+    } else {
+        s[0] = 0;
+    }
+    set_text_if(ctl(ID_RXINFO), s);
     {
         char rport[16];
         rport[0] = 0;
         if (SendMessageW(ctl(ID_MODE), CB_GETCURSEL, 0, 0) != 1) {
             get_port(ID_COMPORT, rport, sizeof(rport));
         }
-        wchar_t r[160];
+        wchar_t r[200];
         switch (engine_running() ? st.radio : RADIO_NONE) {
-        case RADIO_WAITING: swprintf(r, 160, L"無線機（%hs）：応答を待っています（ターミナルモードにし、RS-MS3W は閉じる）", rport); break;
-        case RADIO_UP:      swprintf(r, 160, L"無線機（%hs）：接続", rport); break;
-        case RADIO_TX:      swprintf(r, 160, L"無線機（%hs）：● 無線機が送信中  %hs  %.1f 秒（本物の AMBE）", rport,
-                                     st.radio_call, st.radio_seconds); break;
-        default:            swprintf(r, 160, rport[0] ? L"無線機（%hs）：未接続" : L"無線機：使わない", rport); break;
+        case RADIO_WAITING: swprintf(r, 200, L"無線機 %hs：応答を待っています（ターミナルモードにし、RS-MS3W は閉じる）", rport); break;
+        case RADIO_UP:      swprintf(r, 200, L"無線機 %hs：接続", rport); break;
+        case RADIO_TX:      swprintf(r, 200, L"無線機 %hs：送信中  %hs  %.1f 秒（本物の AMBE）", rport, st.radio_call,
+                                     st.radio_seconds); break;
+        default:            swprintf(r, 200, rport[0] ? L"無線機 %hs：未接続" : L"無線機：使わない", rport); break;
         }
-        wchar_t o[160];
-        GetWindowTextW(ctl(ID_RADIOSTAT), o, 160);
-        if (wcscmp(o, r) != 0) {
-            SetWindowTextW(ctl(ID_RADIOSTAT), r);
-        }
-    }
-
-    if (st.rx) {
-        swprintf(s, 200, L"%hs   UR %hs   RPT1 %hs   %hs", st.rx_call, st.rx_ur, st.rx_rpt1, st.rx_msg);
-    } else {
-        s[0] = 0;
-    }
-    GetWindowTextW(ctl(ID_RXINFO), old, 200);
-    if (wcscmp(old, s) != 0) {
-        SetWindowTextW(ctl(ID_RXINFO), s);
+        set_text_if(ctl(ID_RADIOSTAT), r);
     }
     if (st.heard_n != s_heard_shown || (st.heard_n && strcmp(st.heard[0].time, s_heard_top) != 0)) {
         HWND lb = ctl(ID_HEARD);
         SendMessageW(lb, LB_RESETCONTENT, 0, 0);
         for (int i = 0; i < st.heard_n; ++i) {
             const heard_t *h = &st.heard[i];
-            swprintf(s, 200, L"%hs  %-12hs  %5.1f 秒   UR %-8hs  RPT1 %hs", h->time, h->call, h->seconds, h->ur, h->rpt1);
+            swprintf(s, 300, L"%hs    %-10hs   %5.1f 秒    UR %-8hs    RPT1 %hs", h->time, h->call, h->seconds, h->ur, h->rpt1);
             SendMessageW(lb, LB_ADDSTRING, 0, (LPARAM)s);
         }
         s_heard_shown = st.heard_n;
         snprintf(s_heard_top, sizeof(s_heard_top), "%s", st.heard_n ? st.heard[0].time : "");
     }
+    summary_t sum;
+    make_summary(&sum);
+    if (memcmp(&sum, &s_sum, sizeof(sum)) != 0) {
+        s_sum = sum;
+        RECT r = rect_s(0, 0, MAIN_W, CARD_R[3].bottom + 2);
+        InvalidateRect(s_wnd, &r, FALSE);
+    }
 }
 
 /* ------------------------------------------------------------------ actions */
 static void normalize_ur(char *ur);
+static void settings_open(void);
 
 static void do_connect(void)
 {
     if (s_connected) {
         engine_stop();
         s_connected = false;
-        SetWindowTextW(ctl(ID_CONNECT), L"接続");
+        update_status();
         return;
     }
     engine_cfg_t c;
@@ -402,10 +1038,20 @@ static void do_connect(void)
     if (mi != 1) {
         get_port(ID_COMPORT, c.radio_port, sizeof(c.radio_port));     /* the radio (ID-31 ...) */
     }
-    get_a(ID_TUNE, c.tune, sizeof(c.tune));
-    c.radio_play_rx = SendMessageW(ctl(ID_RPLAY), BM_GETCHECK, 0, 0) != 0;
-    c.radio_monitor_tx = SendMessageW(ctl(ID_RMON), BM_GETCHECK, 0, 0) != 0;
-    c.radio_to_net = SendMessageW(ctl(ID_RNET), BM_GETCHECK, 0, 0) != 0;
+    snprintf(c.tune, sizeof(c.tune), "%s", s_tune);
+    if (SendMessageW(ctl(ID_CODER), CB_GETCURSEL, 0, 0) == 1) {     /* encoding on the ESP32 */
+        get_a(ID_CODERADDR, c.vocoder, sizeof(c.vocoder));
+        if (!c.vocoder[0]) {
+            MessageBoxW(s_wnd, L"符号化を ESP32 にするときは、そのアドレス（例 192.168.0.100、COM5）を入れてください。",
+                        L"dstar_pc", MB_OK | MB_ICONINFORMATION);
+            settings_open();
+            SetFocus(ctl(ID_CODERADDR));
+            return;
+        }
+    }
+    c.radio_play_rx = tg_get(ctl(ID_RPLAY));
+    c.radio_monitor_tx = tg_get(ctl(ID_RMON));
+    c.radio_to_net = tg_get(ctl(ID_RNET));
     if (mi == 1) {
         get_port(ID_COMPORT, c.com_port, sizeof(c.com_port));         /* our end of the com0com pair */
     }
@@ -424,7 +1070,7 @@ static void do_connect(void)
     c.rx_gain_db = (float)atof(v);
     get_a(ID_JITTER, v, sizeof(v));
     c.jitter_ms = (unsigned)atoi(v) ? (unsigned)atoi(v) : 300;
-    if (SendMessageW(ctl(ID_SAVEWAV), BM_GETCHECK, 0, 0)) {
+    if (tg_get(ctl(ID_SAVEWAV))) {
         /* recordings\ next to the program */
         wchar_t dir[MAX_PATH];
         wcscpy(dir, s_ini);
@@ -434,17 +1080,21 @@ static void do_connect(void)
         WideCharToMultiByte(CP_ACP, 0, dir, -1, c.wav_dir, sizeof(c.wav_dir), NULL, NULL);
     }
     if (!c.refl.mycall[0]) {
-        MessageBoxW(s_wnd, L"「自局」にコールサインを入れてください。", L"dstar_pc", MB_ICONINFORMATION);
+        MessageBoxW(s_wnd, L"設定の「自局」にコールサインを入れてください。", L"dstar_pc", MB_ICONINFORMATION);
+        settings_open();
+        SetFocus(ctl(ID_MYCALL));
         return;
     }
     if (c.mode == MODE_LOCAL && !c.radio_port[0]) {
-        MessageBoxW(s_wnd, L"ローカルでは「無線機 COM」で、無線機（ID-31）のポートを選んでください（例 COM15  USB Serial Port）。",
+        MessageBoxW(s_wnd, L"ローカルでは、設定の「COM ポート」で無線機（ID-31）のポートを選んでください（例 COM15  USB Serial Port）。",
                     L"dstar_pc", MB_ICONINFORMATION);
+        settings_open();
         return;
     }
     if (c.mode == MODE_RSMS3W && !c.com_port[0]) {
-        MessageBoxW(s_wnd, L"RS-MS3W では「COM ポート」で、com0com の組の RS-MS3W とは反対側を選んでください（例 COM21）。",
+        MessageBoxW(s_wnd, L"RS-MS3W では、設定の「COM ポート」で、com0com の組の RS-MS3W とは反対側を選んでください（例 COM21）。",
                     L"dstar_pc", MB_ICONINFORMATION);
+        settings_open();
         return;
     }
     if (c.mode == MODE_RSMS3W && c.ur[0] != '/') {
@@ -457,14 +1107,15 @@ static void do_connect(void)
         }
     }
     if (c.mode == MODE_REFLECTOR && (!c.host[0] || !c.refl.reflector[0] || !c.refl.module || !c.refl.mycall[0])) {
-        MessageBoxW(s_wnd, L"リフレクター、ホスト、モジュール、自局のコールサインを入れてください。", L"dstar_pc",
+        MessageBoxW(s_wnd, L"設定で、リフレクター、ホスト、モジュール、自局のコールサインを入れてください。", L"dstar_pc",
                     MB_ICONINFORMATION);
+        settings_open();
         return;
     }
     save_settings();
     if (engine_start(&c, engine_log)) {
         s_connected = true;
-        SetWindowTextW(ctl(ID_CONNECT), L"切断");
+        update_status();
     } else {
         MessageBoxW(s_wnd, L"開始できませんでした（コーデックかネットワーク）。", L"dstar_pc", MB_ICONERROR);
     }
@@ -484,10 +1135,13 @@ static void update_mode_fields(void)
         SetWindowTextW(ctl(ID_COMPORT), rs ? s_port_rs : s_port_radio);
         s_mode_shown = mi;
     }
-    SetWindowTextW(ctl(ID_COMHINT), rs ? L"com0com の組の側" : (refl ? L"無線機（空＝なし）" : L"無線機"));
+    SetWindowTextW(ctl(ID_COMHINT), rs ? L"com0com の反対側" :
+                                         (refl ? L"無線機（空＝なし）" : L"無線機（ID-31 など）"));
     EnableWindow(ctl(ID_RPLAY), refl);
     EnableWindow(ctl(ID_RMON), refl);
     EnableWindow(ctl(ID_RNET), refl);
+    EnableWindow(ctl(ID_CODERADDR), SendMessageW(ctl(ID_CODER), CB_GETCURSEL, 0, 0) == 1);
+    InvalidateRect(s_set_wnd, NULL, FALSE);        /* field boxes follow enabled / disabled */
 }
 
 /* UR for a repeater is "/" + callsign + the module in the 8th character: "/JP4YEF A" or "/JR3VH B" -> "/JP4YEFA",
@@ -547,45 +1201,390 @@ static void toggle_ptt(void)
     engine_set_ptt(true);
 }
 
-/* ------------------------------------------------------------------ window */
-static void create_controls(void)
+/* ------------------------------------------------------------------ encoder tuning window */
+/* One row per DV3000 F2 tuning id (main/dv3000_protocol.c handle_control). Defaults are the values the encoder
+ * starts with (dv3000_protocol_init, mbelib-neo ambe3600x2400_enc.c). Changes take effect only with 確定: then
+ * the values differing from the defaults are kept in s_tune (dstar_pc.ini "tune", same form as dstar_cli --tune)
+ * and, while connected, all values are sent to the encoder at once. */
+typedef struct {
+    int id;
+    bool toggle;
+    int def, min, max;
+    const wchar_t *name, *hint;
+} tune_param_t;
+
+static const tune_param_t TUNE[] = {
+    { 0 },  /* heading */
+    { 7, false, 6, -20, 30, L"符号化の前の音量", L"dB（大きいと割れる）" },
+    { 20, true, 1, 0, 1, L"自動イコライザー", L"" },
+    { 21, false, 8, 0, 20, L"イコライザーの最大補正", L"dB" },
+    { 22, false, 100, 0, 100, L"イコライザーの目標", L"0 自分の声…100 他局" },
+    { 4, false, 0, 0, 20, L"高音の強調", L"dB" },
+    { 9, false, 100, 1, 100, L"エンコーダーの AGC", L"×0.01（100＝なし）" },
+    { 0 },
+    { 8, false, 20, 10, 100, L"ゲートが開く強さ", L"×0.1（20＝+6 dB）" },
+    { 10, false, 10, 0, 100, L"ゲートの余韻", L"×20 ms" },
+    { 11, true, 1, 0, 1, L"ゲートが閉じたら無音を送る", L"" },
+    { 5, true, 1, 0, 1, L"雑音除去を周波数方向にならす", L"" },
+    { -1, false, 0, 0, 0, NULL, NULL },  /* heading of the right column */
+    { 6, false, 50, 0, 100, L"スペクトルを時間方向にならす", L"×0.01" },
+    { 1, true, 1, 0, 1, L"倍音の振幅をメインローブで求める", L"" },
+    { 19, true, 1, 0, 1, L"ピッチを雑音除去の前に探す", L"" },
+    { 2, false, 50, 0, 100, L"有声の判定（上）", L"×0.01" },
+    { 3, false, 30, 0, 100, L"有声の判定（下）", L"×0.01" },
+    { 13, false, 2, 0, 7, L"有声にする帯域（上）", L"500 Hz 単位" },
+    { 14, false, 1, 0, 7, L"有声にする帯域（下）", L"500 Hz 単位" },
+    { 15, true, 1, 0, 1, L"それより上の帯域は無声にする", L"" },
+    { 16, false, 95, 0, 100, L"オクターブ補正の比", L"×0.01（0 しない）" },
+    { 18, false, 50, 0, 100, L"オクターブ補正をする強さ", L"×0.01" },
+    { 17, false, 35, 0, 100, L"これより弱いと無声", L"×0.01" },
+    { 23, false, 65, 0, 100, L"小さい音はこれより弱いと無声", L"×0.01（語尾の息）" },
+    { 24, false, 15, 3, 40, L"「小さい音」＝最大より", L"dB 下" },
+};
+#define TUNE_N        ((int)(sizeof(TUNE) / sizeof(TUNE[0])))
+#define TUNE_CTL      2000             /* control ids: TUNE_CTL + row */
+#define ID_TUNE_RESET 1990
+#define TUNE_ROW      34
+static const wchar_t *const TUNE_HEADINGS[] = { L"音の大きさ・音色", L"雑音・無音（ゲート）", L"エンコーダー" };
+
+static HWND s_tune_wnd;
+static card_set_t s_tune_cards;
+
+/* s_tune -> one value per row (defaults for the rest) */
+static void tune_values(int v[TUNE_N])
 {
-    int y = 10;
-    label(L"接続のしかた", 0, y, 80);
-    HWND md = add(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, 85, y, 330, 200, ID_MODE);
+    for (int i = 0; i < TUNE_N; ++i) {
+        v[i] = TUNE[i].def;
+    }
+    const char *p = s_tune;
+    int id, value, used;
+    while (*p) {
+        while (*p == ' ' || *p == ',' || *p == ';') {
+            ++p;
+        }
+        if (sscanf(p, "%d = %d%n", &id, &value, &used) != 2) {
+            break;
+        }
+        for (int i = 0; i < TUNE_N; ++i) {
+            if (TUNE[i].id == id && id > 0) {
+                v[i] = value;
+            }
+        }
+        p += used;
+    }
+}
+
+static void tune_summary(void)
+{
+    update_status();                           /* the 符号化 card shows the tuning */
+}
+
+static void tune_show(const int v[TUNE_N])
+{
+    for (int i = 0; i < TUNE_N; ++i) {
+        HWND c = GetDlgItem(s_tune_wnd, TUNE_CTL + i);
+        if (TUNE[i].id <= 0 || !c) {
+            continue;
+        }
+        if (TUNE[i].toggle) {
+            tg_set(c, v[i] != 0);
+        } else {
+            wchar_t b[16];
+            swprintf(b, 16, L"%d", v[i]);
+            SetWindowTextW(c, b);
+        }
+    }
+}
+
+/* The window's values -> v; false (and the field focused) if one is not a number in its range. */
+static bool tune_read(int v[TUNE_N], bool complain)
+{
+    for (int i = 0; i < TUNE_N; ++i) {
+        v[i] = TUNE[i].def;
+        HWND c = GetDlgItem(s_tune_wnd, TUNE_CTL + i);
+        if (TUNE[i].id <= 0 || !c) {
+            continue;
+        }
+        if (TUNE[i].toggle) {
+            v[i] = tg_get(c);
+            continue;
+        }
+        wchar_t b[32], *end;
+        GetWindowTextW(c, b, 32);
+        long n = wcstol(b, &end, 10);
+        while (*end == L' ') {
+            ++end;
+        }
+        if (end == b || *end || n < TUNE[i].min || n > TUNE[i].max) {
+            if (complain) {
+                wchar_t m[200];
+                swprintf(m, 200, L"「%ls」は %d から %d の整数で入れてください。", TUNE[i].name, TUNE[i].min, TUNE[i].max);
+                MessageBoxW(s_tune_wnd, m, L"音質の調整", MB_OK | MB_ICONWARNING);
+                SetFocus(c);
+                SendMessageW(c, EM_SETSEL, 0, -1);
+            }
+            return false;
+        }
+        v[i] = (int)n;
+    }
+    return true;
+}
+
+static void tune_confirm(void)
+{
+    int v[TUNE_N];
+    if (!tune_read(v, true)) {
+        return;
+    }
+    char diff[256] = "", all[512] = "";
+    for (int i = 0; i < TUNE_N; ++i) {
+        if (TUNE[i].id <= 0) {
+            continue;
+        }
+        char one[24];
+        snprintf(one, sizeof(one), "%d=%d", TUNE[i].id, v[i]);
+        if (v[i] != TUNE[i].def) {
+            if (diff[0]) {
+                strcat(diff, ",");
+            }
+            strcat(diff, one);
+        }
+        if (all[0]) {
+            strcat(all, ",");
+        }
+        strcat(all, one);
+    }
+    strcpy(s_tune, diff);
+    wchar_t w[256];
+    MultiByteToWideChar(CP_ACP, 0, s_tune, -1, w, 256);
+    WritePrivateProfileStringW(L"station", L"tune", w, s_ini);   /* kept at once, not only when the window closes */
+    tune_summary();
+    wchar_t line[400];
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    swprintf(line, 400, L"%02u:%02u:%02u  調整を確定：%ls（%ls）", st.wHour % 24u, st.wMinute % 60u, st.wSecond % 60u,
+             s_tune[0] ? w : L"既定のまま", engine_running() ? L"次の送信から使います" : L"次の接続から使います");
+    append_logw(line);
+    if (engine_running()) {
+        engine_set_tune(all);                  /* every value: going back to a default works too */
+    }
+}
+
+static LRESULT CALLBACK tune_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
+{
+    LRESULT res;
+    if (theme_message(h, msg, wp, lp, &res)) {
+        return res;
+    }
+    switch (msg) {
+    case WM_PAINT:
+        paint_buffered(h, &s_tune_cards, NULL);
+        return 0;
+    case WM_COMMAND:
+        if (LOWORD(wp) == IDOK) {
+            tune_confirm();
+        } else if (LOWORD(wp) == ID_TUNE_RESET) {
+            int v[TUNE_N];
+            for (int i = 0; i < TUNE_N; ++i) {
+                v[i] = TUNE[i].def;
+            }
+            tune_show(v);                      /* shown only: 確定 applies it */
+        } else if (LOWORD(wp) == IDCANCEL) {
+            SendMessageW(h, WM_CLOSE, 0, 0);
+        }
+        return 0;
+    case WM_CLOSE: {
+        int now[TUNE_N], was[TUNE_N];
+        tune_values(was);
+        if (!tune_read(now, false) || memcmp(now, was, sizeof(now)) != 0) {
+            if (MessageBoxW(h, L"確定していない変更があります。捨てて閉じますか？", L"音質の調整",
+                            MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES) {
+                return 0;
+            }
+        }
+        DestroyWindow(h);
+        s_tune_wnd = NULL;
+        return 0;
+    }
+    }
+    return DefWindowProcW(h, msg, wp, lp);
+}
+
+static void tune_open(void)
+{
+    if (s_tune_wnd) {
+        SetForegroundWindow(s_tune_wnd);
+        return;
+    }
+    /* two columns (one would be taller than a 1080-line screen at 150 %); the right one starts at the { -1 } row */
+    int col_h[2] = { 0, 0 }, col = 0;
+    for (int i = 0; i < TUNE_N; ++i) {
+        col += TUNE[i].id < 0;
+        col_h[col] += TUNE[i].id > 0 ? TUNE_ROW : 44;
+    }
+    int bottom = 12 + (col_h[0] > col_h[1] ? col_h[0] : col_h[1]) + 12;
+    s_tune_wnd = make_window(L"dstar_pc_tune", tune_proc, L"音質の調整（送信の符号化）",
+                             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, 1000, bottom + 76, s_wnd, CW_USEDEFAULT, 0);
+    place_beside(s_tune_wnd);
+    s_parent = s_tune_wnd;
+    s_tune_cards.n = 0;
+    int y = 12, head = 0, cx = 0, card_top = 12;
+    for (int i = 0; i <= TUNE_N; ++i) {
+        bool new_card = i == TUNE_N || TUNE[i].id <= 0;
+        if (new_card && i > 0) {               /* close the card above */
+            RECT r = { cx + 12, card_top, cx + 492, y + 6 };
+            s_tune_cards.cards[s_tune_cards.n] = r;
+            s_tune_cards.titles[s_tune_cards.n++] = TUNE_HEADINGS[head - 1];
+            y += 14;
+        }
+        if (i == TUNE_N) {
+            break;
+        }
+        const tune_param_t *p = &TUNE[i];
+        if (p->id <= 0) {
+            if (p->id < 0) {
+                cx = 500;
+                y = 12;
+            }
+            card_top = y;
+            head++;
+            y += 32;
+            continue;
+        }
+        s_cur_bg = C_CARD;
+        wchar_t def[80];
+        if (p->toggle) {
+            toggle(TUNE_CTL + i, p->name, cx + 28, y + 2, 270);
+            swprintf(def, 80, L"既定 %ls　[%d]", p->def ? L"入" : L"切", p->id);
+        } else {
+            add(L"STATIC", p->name, SS_LEFT | SS_NOPREFIX, cx + 28, y + 7, 200, 18, -1);
+            field(TUNE_CTL + i, cx + 228, y, 60, 5, false, true);
+            swprintf(def, 80, L"%ls　既定 %d　[%d]", p->hint, p->def, p->id);
+        }
+        note(def, cx + 298, y + 8, 186, 18, -1);
+        y += TUNE_ROW;
+    }
+    s_cur_bg = C_BG;
+    note(L"確定すると、接続中なら次の送信から（送信中ならその場で）使います。[ ] の数字は dstar_cli --tune の id。",
+         16, bottom + 4, 960, 18, -1);
+    button(IDOK, L"確定", K_BUTTON, 12, bottom + 30, 130, 36);
+    button(ID_TUNE_RESET, L"既定の値を入れる", K_BUTTON, 152, bottom + 30, 170, 36);
+    button(IDCANCEL, L"閉じる", K_BUTTON, 858, bottom + 30, 130, 36);
+    s_parent = s_wnd;
+    int v[TUNE_N];
+    tune_values(v);
+    tune_show(v);
+    ShowWindow(s_tune_wnd, SW_SHOW);
+}
+
+/* ------------------------------------------------------------------ settings window */
+static card_set_t s_set_cards;
+
+static int card(int x, int y, int h, const wchar_t *title)     /* returns the first row's y */
+{
+    RECT r = { x, y, x + 480, y + h };
+    s_set_cards.cards[s_set_cards.n] = r;
+    s_set_cards.titles[s_set_cards.n++] = title;
+    s_cur_bg = C_CARD;
+    return y + 34;
+}
+
+static void handle_command(WPARAM wp, LPARAM lp);
+
+static LRESULT CALLBACK settings_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
+{
+    LRESULT res;
+    if (theme_message(h, msg, wp, lp, &res)) {
+        return res;
+    }
+    switch (msg) {
+    case WM_PAINT:
+        paint_buffered(h, &s_set_cards, NULL);
+        return 0;
+    case WM_COMMAND:
+        if (LOWORD(wp) == ID_SETCLOSE || LOWORD(wp) == IDCANCEL) {
+            SendMessageW(h, WM_CLOSE, 0, 0);
+        } else {
+            handle_command(wp, lp);
+        }
+        return 0;
+    case WM_CLOSE:
+        save_settings();
+        ShowWindow(h, SW_HIDE);
+        update_status();
+        return 0;
+    }
+    return DefWindowProcW(h, msg, wp, lp);
+}
+
+static void settings_open(void)
+{
+    if (!IsWindowVisible(s_set_wnd)) {
+        place_beside(s_set_wnd);
+        ShowWindow(s_set_wnd, SW_SHOW);
+    }
+    SetForegroundWindow(s_set_wnd);
+}
+
+/* All the fields live here (created hidden at start, so connect and save read them whether it is open or not). */
+static void create_settings(void)
+{
+    s_set_wnd = make_window(L"dstar_pc_settings", settings_proc, L"dstar_pc - 設定",
+                            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, 996, 548, s_wnd, CW_USEDEFAULT, 0);
+    s_parent = s_set_wnd;
+    s_set_cards.n = 0;
+
+    /* left column */
+    int y = card(12, 12, 200, L"接続");
+    label(L"接続のしかた", 28, y, 90);
+    HWND md = combo(ID_MODE, 122, y, 354, CBS_DROPDOWNLIST);
     SendMessageW(md, CB_ADDSTRING, 0, (LPARAM)L"リフレクター（XRF・XLX・DCS）");
     SendMessageW(md, CB_ADDSTRING, 0, (LPARAM)L"RS-MS3W（JARL 網・ターミナルモード、UR で宛先）");
     SendMessageW(md, CB_ADDSTRING, 0, (LPARAM)L"ローカル（ネットなし。無線機とだけ）");
-    label(L"COM ポート", 415, y, 70);
-    port_box(ID_COMPORT, 490, y, 80);
-    add(L"STATIC", L"", SS_LEFT, 575, y + 3, 105, 18, ID_COMHINT);
-    y += 32;
-    label(L"リフレクター", 0, y, 80);
-    edit(ID_NAME, 85, y, 80, 8, true);
-    label(L"ホスト", 165, y, 45);
-    edit(ID_HOST, 215, y, 160, 120, false);
-    label(L"モジュール", 375, y, 65);
-    edit(ID_MODULE, 445, y, 28, 1, true);
-    HWND p = add(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, 480, y, 90, 200, ID_PROTO);
+    y += 40;
+    label(L"COM ポート", 28, y, 90);
+    port_box(ID_COMPORT, 122, y, 210);
+    note(L"", 342, y + 8, 136, 18, ID_COMHINT);
+    y += 40;
+    label(L"リフレクター", 28, y, 90);
+    field(ID_NAME, 122, y, 84, 8, true, false);
+    label(L"ホスト", 216, y, 40);
+    field(ID_HOST, 258, y, 218, 120, false, false);
+    y += 40;
+    label(L"モジュール", 28, y, 90);
+    field(ID_MODULE, 122, y, 44, 1, true, false);
+    HWND p = combo(ID_PROTO, 176, y, 110, CBS_DROPDOWNLIST);
     SendMessageW(p, CB_ADDSTRING, 0, (LPARAM)L"DExtra");
     SendMessageW(p, CB_ADDSTRING, 0, (LPARAM)L"DCS");
-    add(L"BUTTON", L"接続", BS_PUSHBUTTON | WS_TABSTOP, 580, y - 1, 90, 25, ID_CONNECT);
 
-    y += 32;
-    label(L"自局", 0, y, 80);
-    edit(ID_MYCALL, 85, y, 80, 8, true);
-    label(L"サフィックス", 165, y, 75);
-    edit(ID_SUFFIX, 245, y, 50, 4, true);
-    label(L"UR", 295, y, 30);
-    edit(ID_UR, 330, y, 80, 9, true);           /* 9: "/JP4YEF A" is accepted and made "/JP4YEFA" */
-    label(L"メッセージ", 410, y, 65);
-    edit(ID_MSG, 480, y, 190, 20, false);
+    y = card(12, 224, 120, L"自局");
+    label(L"コールサイン", 28, y, 90);
+    field(ID_MYCALL, 122, y, 96, 8, true, false);
+    label(L"サフィックス", 228, y, 72);
+    field(ID_SUFFIX, 300, y, 64, 4, true, false);
+    label(L"UR", 376, y, 24);
+    field(ID_UR, 400, y, 76, 9, true, false);  /* 9: "/JP4YEF A" is accepted and made "/JP4YEFA" */
+    y += 40;
+    label(L"メッセージ", 28, y, 90);
+    field(ID_MSG, 122, y, 354, 20, false, false);
 
-    y += 32;
-    label(L"マイク", 0, y, 80);
-    HWND m = add(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL, 85, y, 250, 200, ID_MIC);
-    label(L"スピーカー", 335, y, 75);
-    HWND sp = add(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL, 415, y, 255, 200, ID_SPK);
+    y = card(12, 356, 120, L"符号化");
+    label(L"方式", 28, y, 90);
+    HWND cd = combo(ID_CODER, 122, y, 220, CBS_DROPDOWNLIST);
+    SendMessageW(cd, CB_ADDSTRING, 0, (LPARAM)L"内蔵（この PC）");
+    SendMessageW(cd, CB_ADDSTRING, 0, (LPARAM)L"ESP32 など（DV3000）");
+    y += 40;
+    label(L"アドレス", 28, y, 90);
+    field(ID_CODERADDR, 122, y, 170, 60, false, false);
+    note(L"IP なら Wi-Fi（UDP 2460）、COM5 なら USB。調整の値もそちらへ", 302, y + 1, 176, 32, -1);
+
+    /* right column */
+    y = card(504, 12, 200, L"音声");
+    label(L"マイク", 520, y, 90);
+    HWND m = combo(ID_MIC, 614, y, 354, CBS_DROPDOWNLIST);
+    y += 40;
+    label(L"スピーカー", 520, y, 90);
+    HWND sp = combo(ID_SPK, 614, y, 354, CBS_DROPDOWNLIST);
     SendMessageW(m, CB_ADDSTRING, 0, (LPARAM)L"Windows の既定");
     SendMessageW(sp, CB_ADDSTRING, 0, (LPARAM)L"Windows の既定");
     char name[64];
@@ -602,63 +1601,101 @@ static void create_controls(void)
             SendMessageW(sp, CB_ADDSTRING, 0, (LPARAM)caps.szPname);
         }
     }
+    y += 40;
+    label(L"送信の音量 dB", 520, y, 90);
+    field(ID_TXGAIN, 614, y, 60, 5, false, true);
+    label(L"受信の音量 dB", 690, y, 90);
+    field(ID_RXGAIN, 784, y, 60, 5, false, true);
+    y += 40;
+    label(L"バッファー ms", 520, y, 90);
+    field(ID_JITTER, 614, y, 60, 5, false, true);
+    toggle(ID_SAVEWAV, L"交信を WAV で保存（recordings）", 690, y + 2, 282);
 
-    y += 32;
-    label(L"送信の音量 dB", 0, y, 80);
-    edit(ID_TXGAIN, 85, y, 40, 5, false);
-    label(L"受信の音量 dB", 130, y, 85);
-    edit(ID_RXGAIN, 220, y, 40, 5, false);
-    label(L"バッファー ms", 265, y, 80);
-    edit(ID_JITTER, 350, y, 45, 5, false);
-    add(L"BUTTON", L"受信した交信を WAV で保存（recordings）", BS_AUTOCHECKBOX | WS_TABSTOP, 410, y, 260, 22, ID_SAVEWAV);
+    y = card(504, 224, 142, L"無線機（リフレクターのとき）");
+    toggle(ID_RPLAY, L"受信を無線機で鳴らす", 520, y, 440);
+    toggle(ID_RMON, L"自分の送信も無線機へ", 520, y + 34, 440);
+    toggle(ID_RNET, L"無線機の送信をリフレクターへ", 520, y + 68, 440);
 
-    y += 32;
-    label(L"無線機", 0, y, 80);
-    add(L"BUTTON", L"受信を無線機で鳴らす", BS_AUTOCHECKBOX | WS_TABSTOP, 85, y, 160, 22, ID_RPLAY);
-    add(L"BUTTON", L"自分の送信も無線機へ", BS_AUTOCHECKBOX | WS_TABSTOP, 250, y, 160, 22, ID_RMON);
-    add(L"BUTTON", L"無線機の送信をリフレクターへ", BS_AUTOCHECKBOX | WS_TABSTOP, 415, y, 255, 22, ID_RNET);
+    s_cur_bg = C_BG;
+    note(L"変更は、次の「接続」から使います（閉じると保存）。", 504, 386, 480, 18, -1);
+    button(ID_SETCLOSE, L"閉じる", K_BUTTON, 854, 498, 130, 36);
+    s_parent = s_wnd;
+}
 
-    y += 32;
-    label(L"調整（F2）", 0, y, 80);
-    edit(ID_TUNE, 85, y, 300, 150, false);
-    add(L"STATIC", L"例 7=6,20=1（id=値。空なら既定）", SS_LEFT, 392, y + 3, 280, 18, -1);
+/* ------------------------------------------------------------------ main window */
+static void create_main(void)
+{
+    s_parent = s_wnd;
+    s_cur_bg = C_BG;
+    button(ID_SETBTN, L"設定", K_BUTTON, 412, 22, 100, 36);
+    button(ID_CONNECT, L"接続", K_BUTTON, 522, 22, 106, 36);
 
-    y += 38;
-    HWND ptt = add(L"BUTTON", L"送信 PTT (F2)", BS_PUSHBUTTON | WS_TABSTOP, 10, y, 200, 56, ID_PTT);
-    SendMessageW(ptt, WM_SETFONT, (WPARAM)s_big, TRUE);
-    HWND st = add(L"STATIC", L"未接続", SS_LEFT, 225, y, 445, 26, ID_STATUS);
+    s_cur_bg = C_CARD;
+    button(ID_TUNEBTN, L"調整", K_BUTTON, CARD_R[3].right - 84, CARD_R[3].top + 18, 70, 30);
+    HWND ptt = button(ID_PTT, L"送信", K_PTT, 28, 258, 170, 88);
+    SendMessageW(ptt, WM_SETFONT, (WPARAM)s_ptt, TRUE);
+    HWND st = add(L"STATIC", L"未接続", SS_LEFT | SS_NOPREFIX | SS_ENDELLIPSIS, 214, 254, 402, 28, ID_STATUS);
     SendMessageW(st, WM_SETFONT, (WPARAM)s_big, TRUE);
-    add(L"STATIC", L"", SS_LEFT | SS_ENDELLIPSIS, 225, y + 32, 445, 20, ID_RXINFO);
+    note(L"", 214, 284, 402, 18, ID_RXINFO);
+    note(L"", 214, 344, 402, 18, ID_RADIOSTAT);
+    set_color(ctl(ID_RADIOSTAT), L"fg", C_LABEL);
 
-    y += 66;
-    label(L"マイク", 0, y, 50);
-    HWND b1 = add(PROGRESS_CLASSW, L"", PBS_SMOOTH, 55, y + 2, 270, 16, ID_MICBAR);
-    label(L"受信", 330, y, 50);
-    HWND b2 = add(PROGRESS_CLASSW, L"", PBS_SMOOTH, 385, y + 2, 285, 16, ID_RXBAR);
-    SendMessageW(b1, PBM_SETRANGE, 0, MAKELPARAM(0, 60));
-    SendMessageW(b2, PBM_SETRANGE, 0, MAKELPARAM(0, 60));
-    y += 22;
-    add(L"STATIC", L"", SS_LEFT | SS_ENDELLIPSIS, 10, y, 660, 18, ID_RADIOSTAT);
+    HWND hd = add(L"LISTBOX", L"", WS_VSCROLL | LBS_NOINTEGRALHEIGHT | LBS_NOSEL, HEARD_CARD.left + 12,
+                  HEARD_CARD.top + 30, HEARD_CARD.right - HEARD_CARD.left - 20, HEARD_CARD.bottom - HEARD_CARD.top - 38,
+                  ID_HEARD);
+    HWND lg = add(L"LISTBOX", L"", WS_VSCROLL | WS_HSCROLL | LBS_NOINTEGRALHEIGHT | LBS_NOSEL, LOG_CARD.left + 12,
+                  LOG_CARD.top + 30, LOG_CARD.right - LOG_CARD.left - 20, LOG_CARD.bottom - LOG_CARD.top - 38, ID_LOG);
+    SendMessageW(lg, LB_SETHORIZONTALEXTENT, S(1200), 0);
+    dark_control(hd, L"DarkMode_Explorer");
+    dark_control(lg, L"DarkMode_Explorer");
+    s_cur_bg = C_BG;
+}
 
-    y += 26;
-    add(L"STATIC", L"ラストハード", SS_LEFT, 10, y, 200, 18, -1);
-    add(L"LISTBOX", L"", WS_BORDER | WS_VSCROLL | LBS_NOINTEGRALHEIGHT | LBS_NOSEL, 10, y + 20, 660, 120, ID_HEARD);
-    y += 146;
-    add(L"STATIC", L"ログ", SS_LEFT, 10, y, 200, 18, -1);
-    add(L"LISTBOX", L"", WS_BORDER | WS_VSCROLL | WS_HSCROLL | LBS_NOINTEGRALHEIGHT | LBS_NOSEL, 10, y + 20, 660, 150,
-        ID_LOG);
-    SendMessageW(ctl(ID_LOG), LB_SETHORIZONTALEXTENT, S(1200), 0);
+static void handle_command(WPARAM wp, LPARAM lp)
+{
+    switch (LOWORD(wp)) {
+    case ID_CONNECT:
+        do_connect();
+        break;
+    case ID_SETBTN:
+        settings_open();
+        break;
+    case ID_TUNEBTN:
+        tune_open();
+        break;
+    case ID_PTT:
+        toggle_ptt();
+        break;
+    case ID_COMPICK:
+        pick_port();                           /* the ports present now (a cable plugged in since is listed) */
+        break;
+    case ID_MODE:
+    case ID_CODER:
+        if (HIWORD(wp) == CBN_SELCHANGE) {
+            update_mode_fields();
+        }
+        break;
+    }
 }
 
 static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 {
+    LRESULT res;
+    if (theme_message(h, msg, wp, lp, &res)) {
+        return res;
+    }
     switch (msg) {
     case WM_CREATE:
         s_wnd = h;
-        create_controls();
+        create_main();
+        create_settings();
         load_settings();
         update_mode_fields();
+        update_status();
         SetTimer(h, ID_TIMER, 100, NULL);
+        return 0;
+    case WM_PAINT:
+        paint_buffered(h, NULL, main_extra);
         return 0;
     case WM_TIMER:
         update_status();
@@ -667,27 +1704,20 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         append_log((const char *)lp);
         free((void *)lp);
         return 0;
-    case WM_COMMAND:
-        if (LOWORD(wp) == ID_CONNECT) {
-            do_connect();
-        } else if (LOWORD(wp) == ID_PTT) {
-            toggle_ptt();
-        } else if (LOWORD(wp) == ID_COMPORT && HIWORD(wp) == CBN_DROPDOWN) {
-            fill_ports((HWND)lp);                  /* a cable plugged in since: list it */
-        } else if (LOWORD(wp) == ID_MODE && HIWORD(wp) == CBN_SELCHANGE) {
-            update_mode_fields();
+    case WM_LBUTTONUP: {                       /* a summary card opens the settings */
+        POINT pt = { (short)LOWORD(lp), (short)HIWORD(lp) };
+        for (int i = 0; i < 4; ++i) {
+            RECT r = rect_s(CARD_R[i].left, CARD_R[i].top, CARD_R[i].right - CARD_R[i].left,
+                            CARD_R[i].bottom - CARD_R[i].top);
+            if (PtInRect(&r, pt)) {
+                settings_open();
+            }
         }
         return 0;
-    case WM_CTLCOLORSTATIC:
-        if ((HWND)lp == ctl(ID_STATUS)) {
-            engine_status_t st;
-            engine_get_status(&st);
-            HDC dc = (HDC)wp;
-            SetTextColor(dc, st.tx ? RGB(200, 0, 0) : (st.rx ? RGB(0, 120, 0) : GetSysColor(COLOR_WINDOWTEXT)));
-            SetBkMode(dc, TRANSPARENT);
-            return (LRESULT)GetSysColorBrush(COLOR_BTNFACE);
-        }
-        break;
+    }
+    case WM_COMMAND:
+        handle_command(wp, lp);
+        return 0;
     case WM_CLOSE:
         if (engine_running()) {
             engine_stop();
@@ -702,6 +1732,15 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     return DefWindowProcW(h, msg, wp, lp);
 }
 
+static HFONT make_font(const LOGFONTW *base, int px, int weight)
+{
+    LOGFONTW f = *base;
+    f.lfHeight = -S(px);
+    f.lfWeight = weight;
+    f.lfQuality = CLEARTYPE_QUALITY;
+    return CreateFontIndirectW(&f);
+}
+
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
 {
     (void)prev;
@@ -714,39 +1753,39 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
     wchar_t *dot = wcsrchr(s_ini, L'.');
     wcscpy(dot ? dot : s_ini + wcslen(s_ini), L".ini");
 
-    INITCOMMONCONTROLSEX icc = { sizeof(icc), ICC_PROGRESS_CLASS | ICC_STANDARD_CLASSES };
+    INITCOMMONCONTROLSEX icc = { sizeof(icc), ICC_STANDARD_CLASSES };
     InitCommonControlsEx(&icc);
+    dark_init();
+    gdiplus_init();
     NONCLIENTMETRICSW ncm;
     memset(&ncm, 0, sizeof(ncm));
     ncm.cbSize = sizeof(ncm);
     SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0);
-    s_font = CreateFontIndirectW(&ncm.lfMessageFont);
-    LOGFONTW big = ncm.lfMessageFont;
-    big.lfHeight = -S(16);
-    big.lfWeight = FW_BOLD;
-    s_big = CreateFontIndirectW(&big);
+    s_font = make_font(&ncm.lfMessageFont, 13, FW_NORMAL);
+    s_small = make_font(&ncm.lfMessageFont, 12, FW_NORMAL);
+    s_val = make_font(&ncm.lfMessageFont, 15, FW_MEDIUM);
+    s_title = make_font(&ncm.lfMessageFont, 22, FW_SEMIBOLD);
+    s_big = make_font(&ncm.lfMessageFont, 17, FW_SEMIBOLD);
+    s_ptt = make_font(&ncm.lfMessageFont, 22, FW_SEMIBOLD);
 
-    WNDCLASSW wc = { 0 };
-    wc.lpfnWndProc = wndproc;
-    wc.hInstance = inst;
-    wc.hCursor = LoadCursor(NULL, IDC_ARROW);
-    wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
-    wc.lpszClassName = L"dstar_pc";
-    wc.hIcon = LoadIcon(NULL, IDI_APPLICATION);
-    RegisterClassW(&wc);
-    RECT r = { 0, 0, S(680), S(718) };
-    AdjustWindowRect(&r, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, FALSE);
-    CreateWindowW(L"dstar_pc", L"dstar_pc - D-STAR（ソフトウェア AMBE）", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU |
-                  WS_MINIMIZEBOX | WS_VISIBLE, CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left, r.bottom - r.top,
-                  NULL, NULL, inst, NULL);
+    HWND w = make_window(L"dstar_pc", wndproc, L"dstar_pc - D-STAR（ソフトウェア AMBE）",
+                         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, MAIN_W, MAIN_H, NULL,
+                         CW_USEDEFAULT, CW_USEDEFAULT);
+    ShowWindow(w, show);
 
     MSG m;
     while (GetMessageW(&m, NULL, 0, 0) > 0) {
         if (m.message == WM_KEYDOWN && m.wParam == VK_F2 && !(m.lParam & (1 << 30))) {
-            toggle_ptt();                         /* F2 anywhere in the window (key repeat ignored) */
+            toggle_ptt();                         /* F2 anywhere in the program (key repeat ignored) */
             continue;
         }
-        if (IsDialogMessageW(s_wnd, &m)) {        /* Tab between the fields */
+        if (s_tune_wnd && IsDialogMessageW(s_tune_wnd, &m)) {   /* Tab, Enter = 確定, Esc = 閉じる */
+            continue;
+        }
+        if (s_set_wnd && IsWindowVisible(s_set_wnd) && IsDialogMessageW(s_set_wnd, &m)) {
+            continue;
+        }
+        if (IsDialogMessageW(s_wnd, &m)) {        /* Tab between the controls */
             continue;
         }
         TranslateMessage(&m);

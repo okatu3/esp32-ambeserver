@@ -120,6 +120,10 @@ float mbe_ambe2400_enc_octave_min = 0.50f; /* with the pitch searched before NR 
  * loose per-band peak test (which voiced loud fricatives / creaky frames at a random pitch: a buzzy "kero").
  * 0 = upstream. */
 float mbe_ambe2400_enc_uv_below = 0.35f;
+/* ESP32 port: quiet frames (energy below quiet_rel x the recent maximum, 0.03 = -15 dB) are coded unvoiced when
+ * their voicing strength is below quiet_uv. Upstream 0.03 / 0.65. A real AMBE chip codes the breathy ends of
+ * words as unvoiced; with 0.65 they stayed voiced (strength 0.65-0.9) and ended as a short buzz. */
+float mbe_ambe2400_enc_quiet_uv = 0.65f, mbe_ambe2400_enc_quiet_rel = 0.03f;
 /* ESP32 port: temporal smoothing weight of the log spectral amplitudes between consecutive voiced frames
  * (0 = upstream). Noise makes the per-harmonic amplitude estimate jitter from frame to frame, heard as a
  * warble; see ambe2400_enc_smooth. 0.5 cancelled the excess spectral flux on noisy PC-microphone speech
@@ -545,7 +549,8 @@ ambe2400_enc_voicing(mbe_ambe2400_encoder* enc, struct ambe2400_enc_frame* q) {
 
         float rel = frame_e / (enc->max_energy + 1e-12f);
 
-        if ((rel < 0.03f && q->strength < 0.65f) || q->strength < mbe_ambe2400_enc_uv_below) {
+        if ((rel < mbe_ambe2400_enc_quiet_rel && q->strength < mbe_ambe2400_enc_quiet_uv) ||
+            q->strength < mbe_ambe2400_enc_uv_below) {
             for (int l = 1; l <= q->L; l++) {
                 q->Vl_ana[l] = 0;
             }

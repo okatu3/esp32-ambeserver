@@ -56,6 +56,7 @@ extern int mbe_ambe2400_enc_mag_mode;
 extern float mbe_ambe2400_enc_v_hi, mbe_ambe2400_enc_v_lo;
 extern int mbe_ambe2400_enc_vcut_hi, mbe_ambe2400_enc_vcut_lo, mbe_ambe2400_enc_vcut_force;
 extern float mbe_ambe2400_enc_octave_ratio, mbe_ambe2400_enc_octave_min, mbe_ambe2400_enc_uv_below;
+extern float mbe_ambe2400_enc_quiet_uv, mbe_ambe2400_enc_quiet_rel;
 extern const short* mbe_ambe2400_enc_pitch_pcm;
 #endif
 
@@ -307,6 +308,10 @@ static void handle_control(const uint8_t *p, size_t n)
             case 20: s_eq_enable = (v != 0); nr_set_auto_eq(s_eq_enable, s_eq_limit); break;
             case 21: s_eq_limit = (float)v; nr_set_auto_eq(s_eq_enable, s_eq_limit); break;
             case 22: nr_set_eq_blend((float)v / 100.0f); break;   /* EQ target: 0 natural .. 100 others */
+            case 23: mbe_ambe2400_enc_quiet_uv = (float)v / 100.0f; break;   /* quiet frames unvoiced below x100 */
+            case 24: mbe_ambe2400_enc_quiet_rel = powf(10.0f, -(float)v / 10.0f); break;   /* "quiet" = dB below max */
+            case 25: if (v > GATE_MIN_RMS) s_floor = (float)v; break;   /* gate noise floor (RMS) after PKT_RESET:
+                                                                         * dv3000_protocol_seed_noise over the network */
             default: break;
             }
             static const uint8_t ok = 0x00;
@@ -562,6 +567,55 @@ void dv3000_protocol_init(dv3000_tx_fn tx_fn)
     /* Defaults chosen in listening tests (computed exactly like the F2 command does). */
     s_shelf_gain = 0.0f;   /* fixed +6 dB high shelf replaced by the automatic equaliser (noise_reduce.c) */
     s_pre_gain = powf(10.0f, 6.0f / 20.0f);   /* +6 dB: +12 dB over-drove the encoder (Peanut test: 0 > +6 > +12 dB for quality, +6 dB matches other stations in loudness) */
+}
+
+float dv3000_protocol_noise_floor(const int16_t *pcm, size_t frames)
+{
+#if CONFIG_AMBE_NOISE_GATE
+    /* the gate's own measure: frame RMS after the input gain and the high-pass (own filter state, so the
+     * stream's filter is untouched); the median ignores a word or a click in the pre-roll */
+    float rms[64], x1 = 0.0f, x2 = 0.0f, y1 = 0.0f, y2 = 0.0f;
+    size_t n = 0;
+    for (size_t f = 0; f < frames && n < 64; ++f) {
+        float e = 0.0f;
+        for (int i = 0; i < AUDIO_SAMPLES; ++i) {
+            float x = (float)scale_sample(pcm[f * AUDIO_SAMPLES + i], s_in_gain);
+            float y = s_hpf_on ? HPF_B0 * x + HPF_B1 * x1 + HPF_B2 * x2 - HPF_A1 * y1 - HPF_A2 * y2 : x;
+            x2 = x1;
+            x1 = x;
+            y2 = y1;
+            y1 = y;
+            e += y * y;
+        }
+        if (f >= 2) {                       /* the filter settles during the first frames */
+            rms[n++] = sqrtf(e / (float)AUDIO_SAMPLES);
+        }
+    }
+    if (n == 0) {
+        return 0.0f;
+    }
+    for (size_t i = 1; i < n; ++i) {        /* insertion sort, n <= 64 */
+        float v = rms[i];
+        size_t j = i;
+        for (; j > 0 && rms[j - 1] > v; --j) {
+            rms[j] = rms[j - 1];
+        }
+        rms[j] = v;
+    }
+    return rms[n / 2];
+#else
+    (void)pcm;
+    (void)frames;
+    return 0.0f;
+#endif
+}
+
+void dv3000_protocol_seed_noise(const int16_t *pcm, size_t frames)
+{
+    float floor = dv3000_protocol_noise_floor(pcm, frames);
+    if (floor > GATE_MIN_RMS) {
+        s_floor = floor;
+    }
 }
 
 void dv3000_protocol_reset_stream(void)
