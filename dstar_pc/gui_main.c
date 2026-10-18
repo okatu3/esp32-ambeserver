@@ -903,10 +903,19 @@ static COLORREF status_color(void)
     return st.tx ? C_TX_LABEL : (st.rx ? C_RX_LABEL : C_TEXT);
 }
 
+/* Meter scale: speech only. Below -42 dBFS (breath, keys, the room) stays at 0; -42..-6 dBFS fills the bar. */
+#define METER_FLOOR_DB (-42.0f)
+#define METER_TOP_DB   (-6.0f)
+
 static int bar_pos(float dbfs)
 {
-    int v = (int)(dbfs + 60.0f);             /* -60..0 dBFS -> 0..60 */
+    int v = (int)((dbfs - METER_FLOOR_DB) * 60.0f / (METER_TOP_DB - METER_FLOOR_DB));
     return v < 0 ? 0 : (v > 60 ? 60 : v);
+}
+
+static int meter_fall(int shown, int now)        /* rise at once, fall gently (no flicker between syllables) */
+{
+    return now >= shown ? now : (shown - now > 6 ? shown - 6 : now);
 }
 
 static void set_text_if(HWND c, const wchar_t *t)
@@ -960,7 +969,8 @@ static void update_status(void)
     }
     set_text_if(ptt, st.tx ? L"止める" : L"送信");
 
-    int mp = bar_pos(st.mic_dbfs), rp = st.rx ? bar_pos(st.rx_dbfs) : 0;
+    int mp = meter_fall(s_mic_pos, st.tx ? bar_pos(st.mic_dbfs) : 0);   /* only what is sent / heard */
+    int rp = meter_fall(s_rx_pos, st.rx ? bar_pos(st.rx_dbfs) : 0);
     if (mp != s_mic_pos || rp != s_rx_pos) {
         s_mic_pos = mp;
         s_rx_pos = rp;
