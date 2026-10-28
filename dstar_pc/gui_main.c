@@ -24,7 +24,7 @@ enum {
     ID_NAME = 100, ID_HOST, ID_MODULE, ID_PROTO, ID_CONNECT, ID_MYCALL, ID_SUFFIX, ID_UR, ID_MSG, ID_MIC, ID_SPK,
     ID_TXGAIN, ID_RXGAIN, ID_JITTER, ID_PTT, ID_STATUS, ID_RXINFO, ID_HEARD, ID_LOG,
     ID_SAVEWAV, ID_MODE, ID_COMPORT, ID_RPLAY, ID_RMON, ID_RNET, ID_RADIOSTAT, ID_COMHINT, ID_TUNEBTN, ID_CODER,
-    ID_CODERADDR, ID_SETBTN, ID_SETCLOSE, ID_COMPICK, ID_REFLPICK, ID_REFLHINT, ID_TIMER = 1
+    ID_CODERADDR, ID_SETBTN, ID_SETCLOSE, ID_COMPICK, ID_REFLPICK, ID_REFLHINT, ID_URKIND, ID_TIMER = 1
 };
 #define WM_APP_LOG (WM_APP + 1)
 #define WM_APP_HOSTS (WM_APP + 2)   /* the list download finished (wp = files fetched) */
@@ -37,6 +37,7 @@ static bool s_connected, s_tx_warned;
 static int s_heard_shown = -1;
 static char s_heard_top[32];
 static char s_tune[256];           /* encoder tuning that differs from the defaults (tuning window) */
+static bool s_loading;             /* settings being filled in: no auto-fill, hints or completion */
 
 static int S(int v)
 {
@@ -299,6 +300,9 @@ static LRESULT CALLBACK combo_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_
         if ((GetWindowLongW(h, GWL_STYLE) & 3) == CBS_DROPDOWNLIST) {
             wchar_t t[300];
             GetWindowTextW(h, t, 300);
+            if (!t[0] && GetPropW(h, L"ph")) {
+                wcscpy(t, (const wchar_t *)GetPropW(h, L"ph"));   /* e.g. the fixed UR outside RS-MS3W mode */
+            }
             RECT tr = rc;
             tr.left += S(10);
             tr.right -= S(30);
@@ -375,7 +379,8 @@ static bool draw_item(const DRAWITEMSTRUCT *d)
         SendMessageW(d->hwndItem, LB_GETTEXT, d->itemID, (LPARAM)t);
         SelectObject(dc, (HFONT)SendMessageW(d->hwndItem, WM_GETFONT, 0, 0));
         SetBkMode(dc, TRANSPARENT);
-        static const int COL[3] = { 14, 112, 330 };
+        static const int COL_REFL[3] = { 14, 112, 330 }, COL_RPT[3] = { 14, 100, 396 };
+        const int *COL = GetPropW(d->hwndItem, L"wide2") ? COL_RPT : COL_REFL;
         wchar_t *s = t;
         for (int c = 0; c < 3 && s; ++c) {
             wchar_t *tab = wcschr(s, L'\t');
@@ -667,8 +672,8 @@ static void pick_port(void)
     AppendMenuW(m, MF_STRING, 999, L"なし（空にする）");
     RECT r;
     GetWindowRect(ctl(ID_COMPICK), &r);
-    SetForegroundWindow(s_set_wnd);              /* a menu of a window that is not in front closes at once */
-    int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, r.left, r.bottom + S(4), 0, s_set_wnd, NULL);
+    SetForegroundWindow(s_wnd);                  /* a menu of a window that is not in front closes at once */
+    int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, r.left, r.bottom + S(4), 0, s_wnd, NULL);
     DestroyMenu(m);
     if (cmd == 999) {
         SetWindowTextW(ctl(ID_COMPORT), L"");
@@ -681,10 +686,18 @@ static void pick_port(void)
  * the real radio (COM15; empty in reflector mode = no radio). Each mode's last choice is kept and shown again. */
 static wchar_t s_port_rs[300], s_port_radio[300];
 static LRESULT s_mode_shown = -1;
+/* UR: only RS-MS3W (JARL network, terminal mode) chooses a destination - a repeater ("/JP4YEFA", gate crossing) or a
+ * station (its callsign, callsign routing: the network finds the repeater or terminal it last used). Terminal mode has
+ * no local (山かけ) QSO, so CQCQCQ does not exist there. Reflector and local mode always send CQCQCQ. */
+static wchar_t s_ur_rs[32];
+static int s_ur_kind;                          /* 0 = repeater, 1 = station */
 
 static void sync_port_field(void)               /* the field's text -> the variable of the mode it shows */
 {
     if (s_mode_shown == 1) {
+        GetWindowTextW(ctl(ID_UR), s_ur_rs, 32);
+        LRESULT k = SendMessageW(ctl(ID_URKIND), CB_GETCURSEL, 0, 0);
+        s_ur_kind = k == 1 ? 1 : 0;
         GetWindowTextW(ctl(ID_COMPORT), s_port_rs, 300);
     } else if (s_mode_shown >= 0) {
         GetWindowTextW(ctl(ID_COMPORT), s_port_radio, 300);
@@ -730,7 +743,11 @@ static void load_settings(void)
     ini_get(L"module", L"P", ID_MODULE);
     ini_get(L"mycall", L"", ID_MYCALL);
     ini_get(L"suffix", L"", ID_SUFFIX);
-    ini_get(L"ur", L"CQCQCQ", ID_UR);
+    GetPrivateProfileStringW(L"station", L"ur", L"", s_ur_rs, 32, s_ini);
+    if (!_wcsicmp(s_ur_rs, L"CQCQCQ")) {
+        s_ur_rs[0] = 0;                        /* (no CQCQCQ in terminal mode) */
+    }
+    s_ur_kind = GetPrivateProfileIntW(L"station", L"ur_kind", s_ur_rs[0] && s_ur_rs[0] != L'/' ? 1 : 0, s_ini) == 1;
     ini_get(L"message", L"", ID_MSG);
     ini_get(L"tx_gain_db", L"0", ID_TXGAIN);
     ini_get(L"rx_gain_db", L"0", ID_RXGAIN);
@@ -757,7 +774,8 @@ static void save_settings(void)
     ini_put(L"module", ID_MODULE);
     ini_put(L"mycall", ID_MYCALL);
     ini_put(L"suffix", ID_SUFFIX);
-    ini_put(L"ur", ID_UR);
+    WritePrivateProfileStringW(L"station", L"ur", s_ur_rs, s_ini);   /* (sync_port_field took the field) */
+    ini_put_int(L"ur_kind", s_ur_kind);
     ini_put(L"message", ID_MSG);
     ini_put(L"tx_gain_db", ID_TXGAIN);
     ini_put(L"rx_gain_db", ID_RXGAIN);
@@ -826,26 +844,36 @@ static void engine_log(const char *line)    /* engine thread: hand the line to t
 }
 
 /* ------------------------------------------------------------------ main window: layout and summary */
-/* Logical layout (96 dpi units). */
-#define MAIN_W   640
-#define MAIN_H   660
-static const RECT CARD_R[4] = { { 12, 88, 314, 154 }, { 326, 88, 628, 154 }, { 12, 162, 314, 228 },
-                                { 326, 162, 628, 228 } };
-static const RECT PTT_CARD = { 12, 240, 628, 364 }, HEARD_CARD = { 12, 376, 628, 492 }, LOG_CARD = { 12, 504, 628, 648 };
-static const RECT METER_R = { 214, 306, 616, 344 };
+/* Logical layout (96 dpi units), two columns so it fits a 1080-line screen at 150 %:
+ * left = the connection fields used most (as in the earlier window) and the PTT, right = station summary
+ * (callsign, radio, encoder; click = 設定), last heard, log. */
+#define MAIN_W   956
+#define MAIN_H   520
+static const RECT QUICK_R = { 12, 88, 472, 348 }, PTT_R = { 12, 360, 472, 508 };
+static const RECT INFO_R = { 484, 88, 944, 196 }, HEARD_R = { 484, 208, 944, 340 }, LOG_R = { 484, 352, 944, 508 };
+static const RECT METER_R = { 226, 424, 460, 460 };
+static card_set_t s_main_cards = {
+    { { 12, 88, 472, 348 }, { 12, 360, 472, 508 }, { 484, 88, 944, 196 }, { 484, 208, 944, 340 }, { 484, 352, 944, 508 } },
+    { L"接続", NULL, NULL, L"ラストハード", L"ログ" }, 5 };
 
 typedef struct {
     wchar_t title[80], sub[160];
-    wchar_t val[4][96], note[4][160];
+    wchar_t row[3][220];
 } summary_t;
 static summary_t s_sum;
-static int s_mic_pos, s_rx_pos;            /* meters, 0..60 (dB above -60 dBFS) */
+static int s_mic_pos, s_rx_pos;            /* meters, 0..60 */
+
+/* What the running connection is (set by 接続): the status and title show this, not the fields edited since. */
+static struct {
+    LRESULT mode;
+    char name[16], mod[4], port[16], ur[16], proto[8];
+} s_live;
 
 static void make_summary(summary_t *s)
 {
     memset(s, 0, sizeof(*s));
     LRESULT mi = SendMessageW(ctl(ID_MODE), CB_GETCURSEL, 0, 0);
-    wchar_t name[32], host[128], mod[8], call[16], sfx[8], ur[16], port[300], addr[80], proto[16];
+    wchar_t name[32], host[128], mod[8], call[16], sfx[8], ur[16], port[300], addr[80], proto[16], msg[32];
     GetWindowTextW(ctl(ID_NAME), name, 32);
     GetWindowTextW(ctl(ID_HOST), host, 128);
     GetWindowTextW(ctl(ID_MODULE), mod, 8);
@@ -855,73 +883,60 @@ static void make_summary(summary_t *s)
     GetWindowTextW(ctl(ID_COMPORT), port, 300);
     GetWindowTextW(ctl(ID_CODERADDR), addr, 80);
     GetWindowTextW(ctl(ID_PROTO), proto, 16);
+    GetWindowTextW(ctl(ID_MSG), msg, 32);
     wchar_t *sp = wcschr(port, L' ');
     if (sp) {
         *sp = 0;                                 /* "COM15  USB Serial Port" -> "COM15" */
     }
-    if (mi == 1) {
+    if (s_connected) {                           /* the running connection */
+        if (s_live.mode == 1) {
+            swprintf(s->title, 80, L"RS-MS3W  %hs", s_live.ur[0] ? s_live.ur : "CQCQCQ");
+            swprintf(s->sub, 160, L"接続中  ·  JARL 網・ターミナルモード  ·  %hs", s_live.port);
+        } else if (s_live.mode == 2) {
+            swprintf(s->title, 80, L"ローカル");
+            swprintf(s->sub, 160, L"接続中  ·  ネットなし、無線機とだけ  ·  %hs", s_live.port);
+        } else {
+            swprintf(s->title, 80, L"%hs %hs", s_live.name, s_live.mod);
+            swprintf(s->sub, 160, L"接続中  ·  リフレクター  ·  %hs", s_live.proto);
+        }
+    } else if (mi == 1) {
         swprintf(s->title, 80, L"RS-MS3W  %ls", ur[0] ? ur : L"CQCQCQ");
-        swprintf(s->sub, 160, L"JARL 網・ターミナルモード  ·  %ls", port[0] ? port : L"COM なし");
-        swprintf(s->val[0], 96, L"RS-MS3W（JARL 網）");
-        swprintf(s->note[0], 160, L"%ls 経由", port[0] ? port : L"COM なし");
+        swprintf(s->sub, 160, L"未接続  ·  JARL 網・ターミナルモード  ·  %ls", port[0] ? port : L"COM なし");
     } else if (mi == 2) {
         swprintf(s->title, 80, L"ローカル");
-        swprintf(s->sub, 160, L"ネットなし・無線機とだけ  ·  %ls", port[0] ? port : L"無線機なし");
-        swprintf(s->val[0], 96, L"ローカル");
-        swprintf(s->note[0], 160, L"ネットなし。無線機とだけ");
+        swprintf(s->sub, 160, L"未接続  ·  ネットなし、無線機とだけ  ·  %ls", port[0] ? port : L"無線機なし");
     } else {
         swprintf(s->title, 80, L"%ls %ls", name[0] ? name : L"（リフレクター）", mod);
-        swprintf(s->sub, 160, L"リフレクター  ·  %ls  ·  %ls", proto, host[0] ? host : L"ホスト未設定");
-        swprintf(s->val[0], 96, L"リフレクター  ·  %ls", proto);
-        swprintf(s->note[0], 160, L"%ls", host[0] ? host : L"ホスト未設定");
+        swprintf(s->sub, 160, L"未接続  ·  リフレクター  ·  %ls  ·  %ls", proto, host[0] ? host : L"ホスト未設定");
     }
-    swprintf(s->val[1], 96, L"%ls%ls%ls", call[0] ? call : L"（未設定）", sfx[0] ? L" / " : L"", sfx);
-    swprintf(s->note[1], 160, L"UR %ls", ur[0] ? ur : L"CQCQCQ");
+    swprintf(s->row[0], 220, L"%ls%ls%ls%ls%ls", call[0] ? call : L"（コールサイン未設定）", sfx[0] ? L" / " : L"", sfx,
+             msg[0] ? L"   ·   " : L"", msg);
     if (mi == 1) {
-        swprintf(s->val[2], 96, L"RS-MS3W が相手");
-        swprintf(s->note[2], 160, L"この PC が無線機の役");
+        swprintf(s->row[1], 220, L"RS-MS3W が相手（この PC が無線機の役）");
     } else if (!port[0]) {
-        swprintf(s->val[2], 96, L"使わない");
-        swprintf(s->note[2], 160, L"COM ポートを選ぶとつなぐ");
+        swprintf(s->row[1], 220, L"使わない");
+    } else if (mi == 2) {
+        swprintf(s->row[1], 220, L"%ls  ·  送受信とも無線機と", port);
     } else {
-        swprintf(s->val[2], 96, L"%ls", port);
-        if (mi == 2) {
-            swprintf(s->note[2], 160, L"送受信とも無線機と");
-        } else {
-            swprintf(s->note[2], 160, L"%ls%ls%ls", tg_get(ctl(ID_RPLAY)) ? L"受信を鳴らす  " : L"",
-                     tg_get(ctl(ID_RMON)) ? L"自分の送信も  " : L"", tg_get(ctl(ID_RNET)) ? L"送信をリフレクターへ" : L"");
-        }
+        swprintf(s->row[1], 220, L"%ls  ·  %ls%ls%ls", port, tg_get(ctl(ID_RPLAY)) ? L"受信を鳴らす  " : L"",
+                 tg_get(ctl(ID_RMON)) ? L"自分の送信も  " : L"", tg_get(ctl(ID_RNET)) ? L"送信をリフレクターへ" : L"");
     }
-    if (SendMessageW(ctl(ID_CODER), CB_GETCURSEL, 0, 0) == 1) {
-        swprintf(s->val[3], 96, L"ESP32  ·  %ls", addr[0] ? addr : L"アドレス未設定");
-    } else {
-        swprintf(s->val[3], 96, L"内蔵（この PC）");
-    }
-    swprintf(s->note[3], 160, L"調整  %hs", s_tune[0] ? s_tune : "既定のまま");
+    swprintf(s->row[2], 220, L"%ls  ·  調整：%ls%hs",
+             SendMessageW(ctl(ID_CODER), CB_GETCURSEL, 0, 0) == 1 ? addr : L"内蔵（この PC）",
+             s_tune[0] ? L"既定から変更 " : L"既定のまま", s_tune);   /* (s_tune is ASCII) */
 }
 
 static void main_extra(HDC dc)
 {
-    static const wchar_t *const LAB[4] = { L"接続のしかた", L"自局", L"無線機", L"符号化" };
+    static const wchar_t *const LAB[3] = { L"自局", L"無線機", L"符号化" };
     text_at(dc, s_small, C_LABEL, 20, 14, 300, 16, L"dstar_pc", 0);
-    text_at(dc, s_title, C_TEXT, 20, 30, 380, 30, s_sum.title, 0);
-    text_at(dc, s_small, C_MUTED, 20, 62, 380, 16, s_sum.sub, 0);
-    for (int i = 0; i < 4; ++i) {
-        const RECT *c = &CARD_R[i];
-        RECT r = rect_s(c->left, c->top, c->right - c->left, c->bottom - c->top);
-        fill_round(dc, r, S(14), C_CARD);
-        int tw = i == 3 ? 196 : 270;
-        text_at(dc, s_small, C_LABEL, c->left + 14, c->top + 9, tw, 16, LAB[i], 0);
-        text_at(dc, s_val, C_TEXT, c->left + 14, c->top + 25, tw, 20, s_sum.val[i], 0);
-        text_at(dc, s_small, C_MUTED, c->left + 14, c->top + 46, tw, 16, s_sum.note[i], 0);
-    }
-    const RECT *cards[3] = { &PTT_CARD, &HEARD_CARD, &LOG_CARD };
+    text_at(dc, s_title, C_TEXT, 20, 30, 440, 30, s_sum.title, 0);
+    text_at(dc, s_small, C_MUTED, 20, 62, 680, 16, s_sum.sub, 0);
     for (int i = 0; i < 3; ++i) {
-        RECT r = rect_s(cards[i]->left, cards[i]->top, cards[i]->right - cards[i]->left, cards[i]->bottom - cards[i]->top);
-        fill_round(dc, r, S(14), C_CARD);
+        int y = INFO_R.top + 12 + i * 32;
+        text_at(dc, s_small, C_LABEL, INFO_R.left + 16, y + 3, 60, 18, LAB[i], 0);
+        text_at(dc, s_font, C_TEXT, INFO_R.left + 80, y, i == 2 ? 286 : 364, 22, s_sum.row[i], DT_VCENTER);
     }
-    text_at(dc, s_small, C_LABEL, HEARD_CARD.left + 16, HEARD_CARD.top + 9, 200, 16, L"ラストハード", 0);
-    text_at(dc, s_small, C_LABEL, LOG_CARD.left + 16, LOG_CARD.top + 9, 200, 16, L"ログ", 0);
     /* meters: thin rounded bars */
     const wchar_t *ml[2] = { L"マイク", L"受信" };
     int pos[2] = { s_mic_pos, s_rx_pos };
@@ -947,13 +962,19 @@ static COLORREF status_color(void)
     return st.tx ? C_TX_LABEL : (st.rx ? C_RX_LABEL : C_TEXT);
 }
 
-/* Meter scale: speech only. Below -42 dBFS (breath, keys, the room) stays at 0; -42..-6 dBFS fills the bar. */
+/* Mic meter scale: speech only. Below -42 dBFS (breath, keys, the room) stays at 0; -42..-6 dBFS fills the bar. */
 #define METER_FLOOR_DB (-42.0f)
 #define METER_TOP_DB   (-6.0f)
 
 static int bar_pos(float dbfs)
 {
     int v = (int)((dbfs - METER_FLOOR_DB) * 60.0f / (METER_TOP_DB - METER_FLOOR_DB));
+    return v < 0 ? 0 : (v > 60 ? 60 : v);
+}
+
+static int rx_bar_pos(float dbfs)                 /* receive meter: the earlier scale, -60..0 dBFS */
+{
+    int v = (int)(dbfs + 60.0f);
     return v < 0 ? 0 : (v > 60 ? 60 : v);
 }
 
@@ -983,12 +1004,17 @@ static void update_status(void)
             s_connected = false;
         }
     } else if (st.tx) {
-        swprintf(s, 300, L"送信中  %.1f 秒", st.tx_seconds);
+        swprintf(s, 300, L"● 送信中  %.1f 秒", st.tx_seconds);
     } else if (st.rx) {
         swprintf(s, 300, L"受信中  %hs", st.rx_call);
     } else if (st.link == LINK_UP) {
-        LRESULT mi = SendMessageW(ctl(ID_MODE), CB_GETCURSEL, 0, 0);
-        swprintf(s, 300, mi == 2 ? L"ローカル  待ち受け中" : L"接続中  待ち受け中");
+        if (s_live.mode == 1) {
+            swprintf(s, 300, L"接続中  RS-MS3W（%hs）", s_live.port);
+        } else if (s_live.mode == 2) {
+            swprintf(s, 300, L"ローカル  無線機とだけ");
+        } else {
+            swprintf(s, 300, L"接続中  %hs %hs", s_live.name, s_live.mod);
+        }
     } else if (st.link == LINK_REFUSED) {
         swprintf(s, 300, L"接続を断られました（コールサインかモジュールを確認）");
     } else {
@@ -1011,10 +1037,10 @@ static void update_status(void)
     if ((IsWindowEnabled(ptt) != 0) != (st.link == LINK_UP)) {
         EnableWindow(ptt, st.link == LINK_UP);
     }
-    set_text_if(ptt, st.tx ? L"止める" : L"送信");
+    set_text_if(ptt, st.tx ? L"送信をやめる (F2)" : L"送信 PTT (F2)");
 
     int mp = meter_fall(s_mic_pos, st.tx ? bar_pos(st.mic_dbfs) : 0);   /* only what is sent / heard */
-    int rp = meter_fall(s_rx_pos, st.rx ? bar_pos(st.rx_dbfs) : 0);
+    int rp = meter_fall(s_rx_pos, st.rx ? rx_bar_pos(st.rx_dbfs) : 0);
     if (mp != s_mic_pos || rp != s_rx_pos) {
         s_mic_pos = mp;
         s_rx_pos = rp;
@@ -1024,8 +1050,6 @@ static void update_status(void)
 
     if (st.rx) {
         swprintf(s, 300, L"%hs   UR %hs   RPT1 %hs   %hs", st.rx_call, st.rx_ur, st.rx_rpt1, st.rx_msg);
-    } else if (st.link == LINK_UP && !st.tx) {
-        swprintf(s, 300, L"送信ボタンか F2 キーで送信");
     } else {
         s[0] = 0;
     }
@@ -1033,16 +1057,20 @@ static void update_status(void)
     {
         char rport[16];
         rport[0] = 0;
-        if (SendMessageW(ctl(ID_MODE), CB_GETCURSEL, 0, 0) != 1) {
-            get_port(ID_COMPORT, rport, sizeof(rport));
+        if (s_connected ? s_live.mode != 1 : SendMessageW(ctl(ID_MODE), CB_GETCURSEL, 0, 0) != 1) {
+            if (s_connected) {
+                snprintf(rport, sizeof(rport), "%s", s_live.port);
+            } else {
+                get_port(ID_COMPORT, rport, sizeof(rport));
+            }
         }
         wchar_t r[200];
         switch (engine_running() ? st.radio : RADIO_NONE) {
-        case RADIO_WAITING: swprintf(r, 200, L"無線機 %hs：応答を待っています（ターミナルモードにし、RS-MS3W は閉じる）", rport); break;
-        case RADIO_UP:      swprintf(r, 200, L"無線機 %hs：接続", rport); break;
-        case RADIO_TX:      swprintf(r, 200, L"無線機 %hs：送信中  %hs  %.1f 秒（本物の AMBE）", rport, st.radio_call,
-                                     st.radio_seconds); break;
-        default:            swprintf(r, 200, rport[0] ? L"無線機 %hs：未接続" : L"無線機：使わない", rport); break;
+        case RADIO_WAITING: swprintf(r, 200, L"無線機（%hs）：応答を待っています（ターミナルモードにし、RS-MS3W は閉じる）", rport); break;
+        case RADIO_UP:      swprintf(r, 200, L"無線機（%hs）：接続", rport); break;
+        case RADIO_TX:      swprintf(r, 200, L"無線機（%hs）：● 無線機が送信中  %hs  %.1f 秒（本物の AMBE）", rport,
+                                     st.radio_call, st.radio_seconds); break;
+        default:            swprintf(r, 200, rport[0] ? L"無線機（%hs）：未接続" : L"無線機：使わない", rport); break;
         }
         set_text_if(ctl(ID_RADIOSTAT), r);
     }
@@ -1051,7 +1079,7 @@ static void update_status(void)
         SendMessageW(lb, LB_RESETCONTENT, 0, 0);
         for (int i = 0; i < st.heard_n; ++i) {
             const heard_t *h = &st.heard[i];
-            swprintf(s, 300, L"%hs    %-10hs   %5.1f 秒    UR %-8hs    RPT1 %hs", h->time, h->call, h->seconds, h->ur, h->rpt1);
+            swprintf(s, 300, L"%hs  %-12hs  %5.1f 秒   UR %-8hs  RPT1 %hs", h->time, h->call, h->seconds, h->ur, h->rpt1);
             SendMessageW(lb, LB_ADDSTRING, 0, (LPARAM)s);
         }
         s_heard_shown = st.heard_n;
@@ -1061,13 +1089,18 @@ static void update_status(void)
     make_summary(&sum);
     if (memcmp(&sum, &s_sum, sizeof(sum)) != 0) {
         s_sum = sum;
-        RECT r = rect_s(0, 0, MAIN_W, CARD_R[3].bottom + 2);
+        RECT r = rect_s(0, 0, 720, 84), info = rect_s(INFO_R.left, INFO_R.top, INFO_R.right - INFO_R.left,
+                                                    INFO_R.bottom - INFO_R.top);
         InvalidateRect(s_wnd, &r, FALSE);
+        InvalidateRect(s_wnd, &info, FALSE);
     }
 }
 
 /* ------------------------------------------------------------------ actions */
 static void normalize_ur(char *ur);
+static void refl_autofill(bool fill);
+static void rpt_hint(bool complete);
+static bool ur_from_fields(char *out, size_t size);
 static void settings_open(void);
 
 static void do_connect(void)
@@ -1110,10 +1143,10 @@ static void do_connect(void)
         get_port(ID_COMPORT, c.com_port, sizeof(c.com_port));         /* our end of the com0com pair */
     }
     get_a(ID_SUFFIX, c.suffix, sizeof(c.suffix));
-    char ur[16];
-    get_a(ID_UR, ur, sizeof(ur));
-    normalize_ur(ur);
-    snprintf(c.ur, sizeof(c.ur), "%.8s", ur);
+    snprintf(c.ur, sizeof(c.ur), "CQCQCQ");    /* reflector, local */
+    if (mi == 1 && !ur_from_fields(c.ur, sizeof(c.ur))) {   /* RS-MS3W: the destination (CQCQCQ otherwise) */
+        return;
+    }
     get_a(ID_MSG, c.message, sizeof(c.message));
     c.mic_device = (int)SendMessageW(ctl(ID_MIC), CB_GETCURSEL, 0, 0) - 1;
     c.spk_device = (int)SendMessageW(ctl(ID_SPK), CB_GETCURSEL, 0, 0) - 1;
@@ -1140,33 +1173,30 @@ static void do_connect(void)
         return;
     }
     if (c.mode == MODE_LOCAL && !c.radio_port[0]) {
-        MessageBoxW(s_wnd, L"ローカルでは、設定の「COM ポート」で無線機（ID-31）のポートを選んでください（例 COM15  USB Serial Port）。",
+        MessageBoxW(s_wnd, L"ローカルでは「COM ポート」で、無線機（ID-31）のポートを選んでください（例 COM15  USB Serial Port）。",
                     L"dstar_pc", MB_ICONINFORMATION);
-        settings_open();
+        SetFocus(ctl(ID_COMPORT));
         return;
     }
     if (c.mode == MODE_RSMS3W && !c.com_port[0]) {
-        MessageBoxW(s_wnd, L"RS-MS3W では、設定の「COM ポート」で、com0com の組の RS-MS3W とは反対側を選んでください（例 COM21）。",
+        MessageBoxW(s_wnd, L"RS-MS3W では「COM ポート」で、com0com の組の RS-MS3W とは反対側を選んでください（例 COM21）。",
                     L"dstar_pc", MB_ICONINFORMATION);
-        settings_open();
+        SetFocus(ctl(ID_COMPORT));
         return;
     }
-    if (c.mode == MODE_RSMS3W && c.ur[0] != '/') {
-        wchar_t q[300];
-        swprintf(q, 300, L"UR が「%hs」です。\n\nレピーターへ出るときは、UR に「/JP4YEFA」の形（/ ＋ コールサイン ＋ 8 文字目にモジュール）"
-                         L"で宛先を入れます。CQCQCQ のままでは行き先がなく、RS-MS3W は「Failed to Connect Network」になります。"
-                         L"\n\nこのまま接続しますか？", c.ur);
-        if (MessageBoxW(s_wnd, q, L"dstar_pc", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES) {
-            return;
-        }
-    }
     if (c.mode == MODE_REFLECTOR && (!c.host[0] || !c.refl.reflector[0] || !c.refl.module || !c.refl.mycall[0])) {
-        MessageBoxW(s_wnd, L"設定で、リフレクター、ホスト、モジュール、自局のコールサインを入れてください。", L"dstar_pc",
+        MessageBoxW(s_wnd, L"リフレクター、ホスト、モジュール、自局のコールサインを入れてください。", L"dstar_pc",
                     MB_ICONINFORMATION);
-        settings_open();
+        SetFocus(ctl(!c.refl.reflector[0] ? ID_NAME : (!c.host[0] ? ID_HOST : ID_MODULE)));
         return;
     }
     save_settings();
+    s_live.mode = mi;
+    snprintf(s_live.name, sizeof(s_live.name), "%s", c.refl.reflector);
+    snprintf(s_live.mod, sizeof(s_live.mod), "%c", c.refl.module ? c.refl.module : ' ');
+    snprintf(s_live.port, sizeof(s_live.port), "%s", mi == 1 ? c.com_port : c.radio_port);
+    snprintf(s_live.ur, sizeof(s_live.ur), "%s", c.ur);
+    snprintf(s_live.proto, sizeof(s_live.proto), "%s", c.refl.proto == REFL_DCS ? "DCS" : "DExtra");
     if (engine_start(&c, engine_log)) {
         s_connected = true;
         update_status();
@@ -1184,18 +1214,36 @@ static void update_mode_fields(void)
     EnableWindow(ctl(ID_HOST), refl);
     EnableWindow(ctl(ID_MODULE), refl);
     EnableWindow(ctl(ID_PROTO), refl);
-    if (s_mode_shown != mi) {                      /* show this mode's port */
+    if (s_mode_shown != mi) {                      /* show this mode's port and UR */
+        bool was_loading = s_loading;
+        s_loading = true;                          /* (no hints / completion while switching) */
         sync_port_field();
         SetWindowTextW(ctl(ID_COMPORT), rs ? s_port_rs : s_port_radio);
+        SetWindowTextW(ctl(ID_UR), rs ? s_ur_rs : L"CQCQCQ");
+        SendMessageW(ctl(ID_URKIND), CB_SETCURSEL, rs ? (WPARAM)s_ur_kind : (WPARAM)-1, 0);
         s_mode_shown = mi;
+        s_loading = was_loading;
     }
-    SetWindowTextW(ctl(ID_COMHINT), rs ? L"com0com の反対側" :
-                                         (refl ? L"無線機（空＝なし）" : L"無線機（ID-31 など）"));
+    EnableWindow(ctl(ID_UR), rs);
+    EnableWindow(ctl(ID_URKIND), rs);
+    SetWindowTextW(ctl(ID_COMHINT), rs ? L"com0com の組の側" : (refl ? L"無線機（空＝なし）" : L"無線機"));
     EnableWindow(ctl(ID_RPLAY), refl);
     EnableWindow(ctl(ID_RMON), refl);
     EnableWindow(ctl(ID_RNET), refl);
     EnableWindow(ctl(ID_CODERADDR), SendMessageW(ctl(ID_CODER), CB_GETCURSEL, 0, 0) == 1);
+    /* 一覧: reflectors (Pi-Star) in reflector mode, JARL repeaters as the UR destination in RS-MS3W mode */
+    SetWindowTextW(ctl(ID_REFLPICK), rs ? L"宛先を一覧から" : L"一覧から選ぶ");
+    EnableWindow(ctl(ID_REFLPICK), refl || (rs && SendMessageW(ctl(ID_URKIND), CB_GETCURSEL, 0, 0) != 1));
+    InvalidateRect(ctl(ID_REFLPICK), NULL, FALSE);
+    if (rs) {
+        rpt_hint(false);
+    } else if (refl) {
+        refl_autofill(false);
+    } else {
+        SetWindowTextW(ctl(ID_REFLHINT), L"");
+    }
     InvalidateRect(s_set_wnd, NULL, FALSE);        /* field boxes follow enabled / disabled */
+    InvalidateRect(s_wnd, NULL, FALSE);
 }
 
 /* UR for a repeater is "/" + callsign + the module in the 8th character: "/JP4YEF A" or "/JR3VH B" -> "/JP4YEFA",
@@ -1237,6 +1285,25 @@ static void toggle_ptt(void)
     }
     if (st.link != LINK_UP) {
         return;
+    }
+    if (s_live.mode == 1 && SendMessageW(ctl(ID_MODE), CB_GETCURSEL, 0, 0) == 1) {
+        /* RS-MS3W: the destination now in the fields, from this transmission on (no reconnecting) */
+        char ur[16], now[16], was[16];
+        if (!ur_from_fields(ur, sizeof(ur))) {
+            return;
+        }
+        snprintf(now, sizeof(now), "%-8.8s", ur);
+        snprintf(was, sizeof(was), "%-8.8s", s_live.ur);
+        if (strcmp(now, was) != 0) {
+            engine_set_ur(ur);
+            snprintf(s_live.ur, sizeof(s_live.ur), "%s", ur);
+            wchar_t line[200];
+            SYSTEMTIME tm;
+            GetLocalTime(&tm);
+            swprintf(line, 200, L"%02u:%02u:%02u  宛先を変更：UR=%hs（この送信から）", tm.wHour % 24u, tm.wMinute % 60u,
+                     tm.wSecond % 60u, ur);
+            append_logw(line);
+        }
     }
     if (!s_tx_warned) {
         int r = MessageBoxW(s_wnd,
@@ -1625,7 +1692,6 @@ static const wchar_t *refl_protos(const refl_entry_t *e)
 }
 
 /* The reflector name in the settings -> its host and protocol from the list (fill = false: the hint only). */
-static bool s_loading;
 
 static void refl_autofill(bool fill)
 {
@@ -1646,7 +1712,13 @@ static void refl_autofill(bool fill)
             }
             InvalidateRect(ctl(ID_PROTO), NULL, FALSE);
         }
-        swprintf(hint, 200, L"一覧より：%hs  %hs（%ls）", e->name, e->host, refl_protos(e));
+        char host[64];
+        get_a(ID_HOST, host, sizeof(host));
+        if (!fill && host[0] && _stricmp(host, e->host)) {
+            swprintf(hint, 200, L"一覧では %hs（%ls）。いまのホストのまま使います", e->host, refl_protos(e));
+        } else {
+            swprintf(hint, 200, L"一覧より：%hs  %hs（%ls）", e->name, e->host, refl_protos(e));
+        }
     } else if (name[0] && !s_refl_n) {
         wcscpy(hint, L"一覧がありません。「一覧から選ぶ」→「一覧を更新」");
     } else if (name[0]) {
@@ -1749,12 +1821,225 @@ static void refl_update_start(void)
     }
 }
 
+/* ------------------------------------------------------------------ JARL repeaters (RS-MS3W destinations) */
+/* hosts\JARL_Repeaters.txt, made by make_jarl_list.py from JARL's D-STAR repeater list (callsign, module, area,
+ * location, voice frequency, network mark). In RS-MS3W mode the destination is UR "/" + callsign + module. */
+typedef struct {
+    char call[8], mod;
+    wchar_t place[64], freq[24];
+    bool net;
+} rpt_entry_t;
+static rpt_entry_t *s_rpt;
+static int s_rpt_n, s_rpt_cap;
+static wchar_t s_rpt_date[16];
+
+static void rpt_load(void)
+{
+    s_rpt_n = 0;
+    wchar_t path[MAX_PATH];
+    hosts_path(path, L"JARL_Repeaters.txt");
+    FILE *f = _wfopen(path, L"rb");
+    if (!f) {
+        return;
+    }
+    char line[512];
+    while (fgets(line, sizeof(line), f)) {
+        line[strcspn(line, "\r\n")] = 0;
+        if (line[0] == '#') {
+            const char *d = strstr(line, "(20");
+            if (d) {
+                MultiByteToWideChar(CP_UTF8, 0, d + 1, 10, s_rpt_date, 15);
+            }
+            continue;
+        }
+        char *col[6] = { 0 };
+        int n = 0;
+        for (char *s = line; n < 6 && s; ++n) {
+            col[n] = s;
+            s = strchr(s, '\t');
+            if (s) {
+                *s++ = 0;
+            }
+        }
+        if (n < 5 || !col[0][0] || !col[1][0]) {
+            continue;
+        }
+        if (s_rpt_n == s_rpt_cap) {
+            s_rpt_cap = s_rpt_cap ? s_rpt_cap * 2 : 512;
+            s_rpt = realloc(s_rpt, (size_t)s_rpt_cap * sizeof(*s_rpt));
+        }
+        rpt_entry_t *e = &s_rpt[s_rpt_n++];
+        memset(e, 0, sizeof(*e));
+        snprintf(e->call, sizeof(e->call), "%.7s", col[0]);
+        e->mod = col[1][0];
+        MultiByteToWideChar(CP_UTF8, 0, col[3], -1, e->place, 64);
+        MultiByteToWideChar(CP_UTF8, 0, col[4], -1, e->freq, 24);
+        e->net = n > 5 && col[5][0];
+    }
+    fclose(f);
+}
+
+static const rpt_entry_t *rpt_find(const char *call, char mod)
+{
+    for (int i = 0; i < s_rpt_n; ++i) {
+        if (!_stricmp(s_rpt[i].call, call) && (!mod || s_rpt[i].mod == mod)) {
+            return &s_rpt[i];
+        }
+    }
+    return NULL;
+}
+
+/* UR text -> repeater callsign and module ("/JP4YEFA", "/JR3VH B", "JP4YEF" -> module 0). */
+static void ur_split(const char *ur, char *call, size_t size, char *mod)
+{
+    char s[16];
+    int n = 0;
+    for (const char *c = ur; *c && n < 15; ++c) {
+        if (*c != '/' && *c != ' ') {
+            s[n++] = (char)toupper((unsigned char)*c);
+        }
+    }
+    s[n] = 0;
+    *mod = 0;
+    if (n >= 2 && strchr("ABCDE", s[n - 1])) {
+        char c = s[n - 1];
+        s[n - 1] = 0;
+        if (rpt_find(s, 0)) {                    /* "JP4YEFA" = JP4YEF + A only if JP4YEF is a repeater */
+            *mod = c;
+        } else {
+            s[n - 1] = c;
+        }
+    }
+    snprintf(call, size, "%s", s);
+}
+
+/* RS-MS3W mode: what the UR destination is (complete = on leaving the field, add the module of a one-module repeater). */
+static void rpt_hint(bool complete)
+{
+    char ur[16], call[16], mod;
+    get_a(ID_UR, ur, sizeof(ur));
+    if (SendMessageW(ctl(ID_URKIND), CB_GETCURSEL, 0, 0) == 1) {      /* a station (callsign routing) */
+        char c[16] = "";
+        sscanf(ur, "%15s", c);
+        wchar_t h[220];
+        if (!c[0]) {
+            wcscpy(h, L"相手局のコールサイン（例 JG4VMJ）。相手が最後に使ったレピーター・ターミナルへ");
+        } else if (c[0] == '/') {
+            wcscpy(h, L"個人局は「/」なしでコールサインだけ（レピーター宛てなら種類を「レピーター」に）");
+        } else if (!_stricmp(c, "CQCQCQ")) {
+            wcscpy(h, L"ターミナルモードに山かけ（CQCQCQ）はありません。CQ はレピーター宛てで");
+        } else if (rpt_find(c, 0)) {
+            swprintf(h, 220, L"%hs はレピーターです。宛先にするなら種類を「レピーター」に", c);
+        } else {
+            swprintf(h, 220, L"コールサイン指定呼出：%hs が最後に使ったレピーター・ターミナルへ", c);
+        }
+        SetWindowTextW(ctl(ID_REFLHINT), h);
+        InvalidateRect(ctl(ID_REFLHINT), NULL, FALSE);
+        return;
+    }
+    ur_split(ur, call, sizeof(call), &mod);
+    wchar_t hint[220] = L"";
+    char mods[8] = "";
+    for (int i = 0; call[0] && i < s_rpt_n && strlen(mods) < 6; ++i) {
+        if (!_stricmp(s_rpt[i].call, call) && !strchr(mods, s_rpt[i].mod)) {
+            size_t k = strlen(mods);
+            mods[k] = s_rpt[i].mod;
+            mods[k + 1] = 0;
+        }
+    }
+    if (!_stricmp(call, "CQCQCQ")) {
+        wcscpy(hint, L"ターミナルモードに山かけ（CQCQCQ）はありません。CQ もレピーター宛て（例 /JP4YEFA）");
+    } else if (!call[0]) {
+        wcscpy(hint, L"「宛先を一覧から」で JARL のレピーターを選べます（/JP4YEFA の形）");
+    } else if (!mods[0]) {
+        swprintf(hint, 220, L"JARL の一覧にない宛先です（一覧 %ls 現在）", s_rpt_date);
+    } else {
+        if (!mod && complete && strlen(mods) == 1) {     /* "JP4YEF" -> "/JP4YEFA" */
+            char full[16];
+            snprintf(full, sizeof(full), "/%-6.6s%c", call, mods[0]);
+            wchar_t w[16];
+            MultiByteToWideChar(CP_ACP, 0, full, -1, w, 16);
+            SetWindowTextW(ctl(ID_UR), w);
+            mod = mods[0];
+        }
+        const rpt_entry_t *e = mod ? rpt_find(call, mod) : NULL;
+        if (e) {
+            swprintf(hint, 220, L"一覧より：%hs %c  %ls  %ls%ls", e->call, e->mod, e->place, e->freq,
+                     e->net ? L" ◎" : L"");                /* ◎ = connected to the network (JARL's mark) */
+        } else if (mod) {
+            swprintf(hint, 220, L"%hs に %c はありません（%hs）", call, mod, mods);
+        } else {
+            swprintf(hint, 220, L"%hs のモジュールを付けてください（%hs）。例 /%hs%c", call, mods, call, mods[0]);
+        }
+    }
+    SetWindowTextW(ctl(ID_REFLHINT), hint);
+    InvalidateRect(ctl(ID_REFLHINT), NULL, FALSE);
+}
+
+/* RS-MS3W: the UR the fields give -> out (8 characters); false (the reason shown) if it cannot be sent. A repeater
+ * destination that is not in JARL's list is asked about once: a station's callsign typed as "/JO4NIKA" makes the
+ * network answer "Failed to Connect Network" / [relay unavailable]. */
+static char s_ur_accepted[16];
+
+static bool ur_from_fields(char *out, size_t size)
+{
+    rpt_hint(true);                            /* "JP4YEF" -> "/JP4YEFA" for a one-module repeater */
+    char ur[32];
+    get_a(ID_UR, ur, sizeof(ur));
+    const wchar_t *bad = NULL;
+    if (SendMessageW(ctl(ID_URKIND), CB_GETCURSEL, 0, 0) == 1) {     /* a station: its callsign, left-aligned */
+        char call[16] = "", id = 0;
+        sscanf(ur, "%15s %c", call, &id);
+        if (!call[0] || call[0] == '/' || !_stricmp(call, "CQCQCQ") || strlen(call) < 3 || strlen(call) > 7) {
+            bad = L"「個人局」では、UR（宛先）に相手局のコールサインを入れてください（例 JG4VMJ）。";
+        } else if (id) {
+            snprintf(out, size, "%-7.7s%c", call, id);   /* "JG4VMJ B": identifier in the 8th character */
+        } else {
+            snprintf(out, size, "%.8s", call);
+        }
+    } else {                                   /* a repeater: "/" + callsign + module in the 8th character */
+        normalize_ur(ur);
+        if (ur[0] != '/' || strlen(ur) != 8 || ur[7] == ' ') {
+            bad = L"「レピーター」では、UR（宛先）を「/JP4YEFA」の形（/ ＋ レピーター ＋ 8 文字目にモジュール）にしてください。"
+                  L"「宛先を一覧から」で選べます。\n\nターミナルモードは常にゲート越えで、山かけ（CQCQCQ）はありません。"
+                  L"CQ を出すときも、出したいレピーターを宛先にします。";
+        } else {
+            char call[8];
+            snprintf(call, sizeof(call), "%.6s", ur + 1);
+            for (int i = (int)strlen(call) - 1; i >= 0 && call[i] == ' '; --i) {
+                call[i] = 0;
+            }
+            if (!rpt_find(call, ur[7]) && _stricmp(ur, s_ur_accepted) != 0) {
+                wchar_t q[700];
+                swprintf(q, 700, L"宛先「%hs」（%hs の %c）は、JARL の D-STAR レピーター一覧（%ls 現在）にありません。\n\n"
+                                 L"「/」で始まる UR は、レピーターへのゲート越えです。%hs が個人局なら、種類を"
+                                 L"「個人局（コールサイン指定）」にして「%hs」とだけ入れてください。レピーターでない宛先は、"
+                                 L"RS-MS3W が「Failed to Connect Network」になります。\n\nこのままレピーターとして使いますか？",
+                         ur, call, ur[7], s_rpt_date, call, call);
+                if (MessageBoxW(s_wnd, q, L"dstar_pc - 宛先の確認", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES) {
+                    SetFocus(ctl(ID_URKIND));
+                    return false;
+                }
+                snprintf(s_ur_accepted, sizeof(s_ur_accepted), "%s", ur);   /* asked once per destination */
+            }
+            snprintf(out, size, "%.8s", ur);
+        }
+    }
+    if (bad) {
+        MessageBoxW(s_wnd, bad, L"dstar_pc", MB_ICONINFORMATION);
+        SetFocus(ctl(ID_UR));
+        return false;
+    }
+    return true;
+}
+
 /* ------------------------------------------------------------------ reflector picker window */
 #define ID_PICKSEARCH 3000
 #define ID_PICKLIST   3001
 #define ID_PICKINFO   3002
 #define ID_PICKUPDATE 3003
 static HWND s_pick_wnd;
+static int s_pick_kind;                    /* 0 = reflectors (Pi-Star), 1 = JARL repeaters (RS-MS3W destination) */
 
 static void pick_info(void)
 {
@@ -1766,6 +2051,12 @@ static void pick_info(void)
         FILETIME lt;
         FileTimeToLocalFileTime(&a.ftLastWriteTime, &lt);
         FileTimeToSystemTime(&lt, &st);
+    }
+    if (s_pick_kind == 1) {
+        swprintf(s, 200, L"%d 件（JARL の D-STAR レピーター一覧、%ls 現在）。コールサインか地名で絞り込み、ダブルクリックか「選ぶ」",
+                 s_rpt_n, s_rpt_date);
+        SetWindowTextW(GetDlgItem(s_pick_wnd, ID_PICKINFO), s);
+        return;
     }
     swprintf(s, 200, L"%d 件（Pi-Star の一覧）。名前か番号で絞り込み、ダブルクリックか「選ぶ」", s_refl_n);
     if (st.wYear) {
@@ -1787,7 +2078,17 @@ static void pick_fill(void)
     HWND lb = GetDlgItem(s_pick_wnd, ID_PICKLIST);
     SendMessageW(lb, WM_SETREDRAW, FALSE, 0);
     SendMessageW(lb, LB_RESETCONTENT, 0, 0);
-    for (int i = 0; i < s_refl_n; ++i) {
+    for (int i = 0; s_pick_kind == 1 && i < s_rpt_n; ++i) {   /* repeaters: callsign or place */
+        const rpt_entry_t *e = &s_rpt[i];
+        if (q[0] && !strstr(e->call, qa) && !wcsstr(e->place, q)) {
+            continue;
+        }
+        wchar_t row[200];
+        swprintf(row, 200, L"%hs %c\t%ls\t%ls%ls", e->call, e->mod, e->place, e->freq, e->net ? L" ◎" : L"");
+        LRESULT at = SendMessageW(lb, LB_ADDSTRING, 0, (LPARAM)row);
+        SendMessageW(lb, LB_SETITEMDATA, at, i);
+    }
+    for (int i = 0; s_pick_kind == 0 && i < s_refl_n; ++i) {
         const refl_entry_t *e = &s_refl[i];
         if (qa[0] && !strstr(e->name, qa) && !strstr(e->host, qa)) {
             continue;
@@ -1807,6 +2108,18 @@ static void pick_choose(void)
     HWND lb = GetDlgItem(s_pick_wnd, ID_PICKLIST);
     LRESULT sel = SendMessageW(lb, LB_GETCURSEL, 0, 0);
     if (sel == LB_ERR) {
+        return;
+    }
+    if (s_pick_kind == 1) {                        /* RS-MS3W: UR = "/" + callsign + module in the 8th character */
+        const rpt_entry_t *r = &s_rpt[SendMessageW(lb, LB_GETITEMDATA, sel, 0)];
+        char full[16];
+        snprintf(full, sizeof(full), "/%-6.6s%c", r->call, r->mod);
+        wchar_t w[16];
+        MultiByteToWideChar(CP_ACP, 0, full, -1, w, 16);
+        SetWindowTextW(ctl(ID_UR), w);
+        rpt_hint(false);
+        SendMessageW(s_pick_wnd, WM_CLOSE, 0, 0);
+        SetFocus(ctl(ID_UR));
         return;
     }
     const refl_entry_t *e = &s_refl[SendMessageW(lb, LB_GETITEMDATA, sel, 0)];
@@ -1853,16 +2166,22 @@ static LRESULT CALLBACK pick_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     return DefWindowProcW(h, msg, wp, lp);
 }
 
-static void pick_open(void)
+static void pick_open(int kind)
 {
-    if (s_pick_wnd) {
+    if (s_pick_wnd && s_pick_kind == kind) {
         SetForegroundWindow(s_pick_wnd);
         return;
     }
-    s_pick_wnd = make_window(L"dstar_pc_pick", pick_proc, L"リフレクターを選ぶ", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
-                             560, 560, s_set_wnd, CW_USEDEFAULT, 0);
+    if (s_pick_wnd) {
+        DestroyWindow(s_pick_wnd);
+        s_pick_wnd = NULL;
+    }
+    s_pick_kind = kind;
+    s_pick_wnd = make_window(L"dstar_pc_pick", pick_proc,
+                             kind == 1 ? L"宛先のレピーターを選ぶ（RS-MS3W）" : L"リフレクターを選ぶ",
+                             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, 560, 560, s_wnd, CW_USEDEFAULT, 0);
     RECT sr;
-    GetWindowRect(s_set_wnd, &sr);
+    GetWindowRect(s_wnd, &sr);
     SetWindowPos(s_pick_wnd, NULL, sr.left + S(40), sr.top + S(40), 0, 0, SWP_NOSIZE | SWP_NOZORDER);
     HWND keep = s_parent;
     s_parent = s_pick_wnd;
@@ -1872,6 +2191,9 @@ static void pick_open(void)
     HWND lb = add(L"LISTBOX", L"", WS_VSCROLL | WS_TABSTOP | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS, 16, 56,
                   528, 386, ID_PICKLIST);
     set_color(lb, L"bg", C_CARD);
+    if (kind == 1) {
+        SetPropW(lb, L"wide2", (HANDLE)1);         /* a long place in the 2nd column */
+    }
     dark_control(lb, L"DarkMode_Explorer");
     note(L"", 16, 452, 528, 36, ID_PICKINFO);
     button(IDOK, L"選ぶ", K_BUTTON, 16, 506, 120, 36);
@@ -1879,12 +2201,23 @@ static void pick_open(void)
     button(IDCANCEL, L"閉じる", K_BUTTON, 424, 506, 120, 36);
     s_parent = keep;
     s_cur_bg = C_BG;
-    char name[16];
-    get_a(ID_NAME, name, sizeof(name));
+    if (kind == 1) {
+        ShowWindow(GetDlgItem(s_pick_wnd, ID_PICKUPDATE), SW_HIDE);   /* (made by make_jarl_list.py, not downloaded) */
+    }
+    char name[16], mod = 0;
+    if (kind == 1) {
+        char ur[16];
+        get_a(ID_UR, ur, sizeof(ur));
+        ur_split(ur, name, sizeof(name), &mod);
+    } else {
+        get_a(ID_NAME, name, sizeof(name));
+    }
     pick_fill();
     pick_info();
     for (int i = 0; name[0] && i < SendMessageW(lb, LB_GETCOUNT, 0, 0); ++i) {   /* start at the current one */
-        if (&s_refl[SendMessageW(lb, LB_GETITEMDATA, i, 0)] == refl_find(name)) {
+        LRESULT k = SendMessageW(lb, LB_GETITEMDATA, i, 0);
+        if (kind == 1 ? (!_stricmp(s_rpt[k].call, name) && (!mod || s_rpt[k].mod == mod))
+                      : &s_refl[k] == refl_find(name)) {
             SendMessageW(lb, LB_SETCURSEL, i, 0);
             break;
         }
@@ -1942,52 +2275,25 @@ static void settings_open(void)
     SetForegroundWindow(s_set_wnd);
 }
 
-/* All the fields live here (created hidden at start, so connect and save read them whether it is open or not). */
+/* The fields not on the main window (created hidden at start, so connect and save read them whether it is open). */
 static void create_settings(void)
 {
     s_set_wnd = make_window(L"dstar_pc_settings", settings_proc, L"dstar_pc - 設定",
-                            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, 996, 528, s_wnd, CW_USEDEFAULT, 0);
+                            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, 996, 430, s_wnd, CW_USEDEFAULT, 0);
     s_parent = s_set_wnd;
     s_set_cards.n = 0;
 
     /* left column */
-    int y = card(12, 12, 240, L"接続");
-    label(L"接続のしかた", 28, y, 90);
-    HWND md = combo(ID_MODE, 122, y, 354, CBS_DROPDOWNLIST);
-    SendMessageW(md, CB_ADDSTRING, 0, (LPARAM)L"リフレクター（XRF・XLX・DCS）");
-    SendMessageW(md, CB_ADDSTRING, 0, (LPARAM)L"RS-MS3W（JARL 網・ターミナルモード、UR で宛先）");
-    SendMessageW(md, CB_ADDSTRING, 0, (LPARAM)L"ローカル（ネットなし。無線機とだけ）");
-    y += 40;
-    label(L"COM ポート", 28, y, 90);
-    port_box(ID_COMPORT, 122, y, 210);
-    note(L"", 342, y + 8, 136, 18, ID_COMHINT);
-    y += 40;
-    label(L"リフレクター", 28, y, 90);
-    field(ID_NAME, 122, y, 84, 8, true, false);
-    label(L"ホスト", 216, y, 40);
-    field(ID_HOST, 258, y, 218, 120, false, false);
-    y += 40;
-    label(L"モジュール", 28, y, 90);
-    field(ID_MODULE, 122, y, 44, 1, true, false);
-    HWND p = combo(ID_PROTO, 176, y, 110, CBS_DROPDOWNLIST);
-    SendMessageW(p, CB_ADDSTRING, 0, (LPARAM)L"DExtra");
-    SendMessageW(p, CB_ADDSTRING, 0, (LPARAM)L"DCS");
-    button(ID_REFLPICK, L"一覧から選ぶ", K_BUTTON, 300, y + 1, 176, 30);
-    y += 40;
-    note(L"", 122, y + 2, 354, 18, ID_REFLHINT);
-
-    y = card(12, 264, 120, L"自局");
+    int y = card(12, 12, 120, L"自局");
     label(L"コールサイン", 28, y, 90);
-    field(ID_MYCALL, 122, y, 96, 8, true, false);
-    label(L"サフィックス", 228, y, 72);
-    field(ID_SUFFIX, 300, y, 64, 4, true, false);
-    label(L"UR", 376, y, 24);
-    field(ID_UR, 400, y, 76, 9, true, false);  /* 9: "/JP4YEF A" is accepted and made "/JP4YEFA" */
+    field(ID_MYCALL, 122, y, 110, 8, true, false);
+    label(L"サフィックス", 250, y, 76);
+    field(ID_SUFFIX, 328, y, 70, 4, true, false);
     y += 40;
     label(L"メッセージ", 28, y, 90);
     field(ID_MSG, 122, y, 354, 20, false, false);
 
-    y = card(12, 396, 120, L"符号化");
+    y = card(12, 144, 120, L"符号化");
     label(L"方式", 28, y, 90);
     HWND cd = combo(ID_CODER, 122, y, 220, CBS_DROPDOWNLIST);
     SendMessageW(cd, CB_ADDSTRING, 0, (LPARAM)L"内蔵（この PC）");
@@ -2036,8 +2342,9 @@ static void create_settings(void)
     toggle(ID_RNET, L"無線機の送信をリフレクターへ", 520, y + 68, 440);
 
     s_cur_bg = C_BG;
-    note(L"変更は、次の「接続」から使います（閉じると保存）。", 504, 386, 480, 18, -1);
-    button(ID_SETCLOSE, L"閉じる", K_BUTTON, 854, 480, 130, 36);
+    note(L"接続のしかた・COM ポート・リフレクター・UR は主画面で。変更は次の「接続」から使います（閉じると保存）。", 16, 388,
+         820, 18, -1);
+    button(ID_SETCLOSE, L"閉じる", K_BUTTON, 854, 380, 130, 36);
     s_parent = s_wnd;
 }
 
@@ -2046,24 +2353,57 @@ static void create_main(void)
 {
     s_parent = s_wnd;
     s_cur_bg = C_BG;
-    button(ID_SETBTN, L"設定", K_BUTTON, 412, 22, 100, 36);
-    button(ID_CONNECT, L"接続", K_BUTTON, 522, 22, 106, 36);
+    button(ID_SETBTN, L"設定", K_BUTTON, 720, 22, 100, 36);
+    button(ID_CONNECT, L"接続", K_BUTTON, 830, 22, 114, 36);
 
+    /* left: the connection, as in the earlier window */
     s_cur_bg = C_CARD;
-    button(ID_TUNEBTN, L"調整", K_BUTTON, CARD_R[3].right - 84, CARD_R[3].top + 18, 70, 30);
-    HWND ptt = button(ID_PTT, L"送信", K_PTT, 28, 258, 170, 88);
-    SendMessageW(ptt, WM_SETFONT, (WPARAM)s_ptt, TRUE);
-    HWND st = add(L"STATIC", L"未接続", SS_LEFT | SS_NOPREFIX | SS_ENDELLIPSIS, 214, 254, 402, 28, ID_STATUS);
+    int y = QUICK_R.top + 34;
+    label(L"接続のしかた", 28, y, 84);
+    HWND md = combo(ID_MODE, 114, y, 342, CBS_DROPDOWNLIST);
+    SendMessageW(md, CB_ADDSTRING, 0, (LPARAM)L"リフレクター（XRF・XLX・DCS）");
+    SendMessageW(md, CB_ADDSTRING, 0, (LPARAM)L"RS-MS3W（JARL 網・ターミナルモード、UR で宛先）");
+    SendMessageW(md, CB_ADDSTRING, 0, (LPARAM)L"ローカル（ネットなし。無線機とだけ）");
+    y += 40;
+    label(L"COM ポート", 28, y, 84);
+    port_box(ID_COMPORT, 114, y, 214);
+    note(L"", 338, y + 8, 120, 18, ID_COMHINT);
+    y += 40;
+    label(L"リフレクター", 28, y, 84);
+    field(ID_NAME, 114, y, 96, 8, true, false);
+    label(L"モジュール", 220, y, 62);
+    field(ID_MODULE, 284, y, 40, 1, true, false);
+    HWND p = combo(ID_PROTO, 332, y, 124, CBS_DROPDOWNLIST);
+    SendMessageW(p, CB_ADDSTRING, 0, (LPARAM)L"DExtra");
+    SendMessageW(p, CB_ADDSTRING, 0, (LPARAM)L"DCS");
+    y += 40;
+    label(L"ホスト", 28, y, 84);
+    field(ID_HOST, 114, y, 200, 120, false, false);
+    button(ID_REFLPICK, L"一覧から選ぶ", K_BUTTON, 322, y + 1, 134, 30);
+    y += 40;
+    label(L"UR（宛先）", 28, y, 84);
+    HWND uk = combo(ID_URKIND, 114, y, 196, CBS_DROPDOWNLIST);
+    SendMessageW(uk, CB_ADDSTRING, 0, (LPARAM)L"レピーター（ゲート越え）");
+    SendMessageW(uk, CB_ADDSTRING, 0, (LPARAM)L"個人局（コールサイン指定）");
+    SetPropW(uk, L"ph", (HANDLE)L"山かけ・リフレクター");
+    field(ID_UR, 318, y, 138, 9, true, false);    /* 9: "/JP4YEF A" is accepted and made "/JP4YEFA" */
+    y += 36;
+    note(L"", 28, y, 428, 18, ID_REFLHINT);
+
+    HWND ptt = button(ID_PTT, L"送信 PTT (F2)", K_PTT, 28, PTT_R.top + 18, 184, 92);
+    SendMessageW(ptt, WM_SETFONT, (WPARAM)s_val, TRUE);
+    HWND st = add(L"STATIC", L"未接続", SS_LEFT | SS_NOPREFIX | SS_ENDELLIPSIS, 226, PTT_R.top + 14, 234, 28, ID_STATUS);
     SendMessageW(st, WM_SETFONT, (WPARAM)s_big, TRUE);
-    note(L"", 214, 284, 402, 18, ID_RXINFO);
-    note(L"", 214, 344, 402, 18, ID_RADIOSTAT);
+    note(L"", 226, PTT_R.top + 42, 234, 18, ID_RXINFO);
+    note(L"", 28, PTT_R.top + 120, 432, 18, ID_RADIOSTAT);
     set_color(ctl(ID_RADIOSTAT), L"fg", C_LABEL);
 
-    HWND hd = add(L"LISTBOX", L"", WS_VSCROLL | LBS_NOINTEGRALHEIGHT | LBS_NOSEL, HEARD_CARD.left + 12,
-                  HEARD_CARD.top + 30, HEARD_CARD.right - HEARD_CARD.left - 20, HEARD_CARD.bottom - HEARD_CARD.top - 38,
-                  ID_HEARD);
-    HWND lg = add(L"LISTBOX", L"", WS_VSCROLL | WS_HSCROLL | LBS_NOINTEGRALHEIGHT | LBS_NOSEL, LOG_CARD.left + 12,
-                  LOG_CARD.top + 30, LOG_CARD.right - LOG_CARD.left - 20, LOG_CARD.bottom - LOG_CARD.top - 38, ID_LOG);
+    /* right: summary (click = 設定), last heard, log */
+    button(ID_TUNEBTN, L"調整", K_BUTTON, INFO_R.right - 82, INFO_R.top + 72, 70, 28);
+    HWND hd = add(L"LISTBOX", L"", WS_VSCROLL | LBS_NOINTEGRALHEIGHT | LBS_NOSEL, HEARD_R.left + 12, HEARD_R.top + 30,
+                  HEARD_R.right - HEARD_R.left - 20, HEARD_R.bottom - HEARD_R.top - 38, ID_HEARD);
+    HWND lg = add(L"LISTBOX", L"", WS_VSCROLL | WS_HSCROLL | LBS_NOINTEGRALHEIGHT | LBS_NOSEL, LOG_R.left + 12,
+                  LOG_R.top + 30, LOG_R.right - LOG_R.left - 20, LOG_R.bottom - LOG_R.top - 38, ID_LOG);
     SendMessageW(lg, LB_SETHORIZONTALEXTENT, S(1200), 0);
     dark_control(hd, L"DarkMode_Explorer");
     dark_control(lg, L"DarkMode_Explorer");
@@ -2086,7 +2426,20 @@ static void handle_command(WPARAM wp, LPARAM lp)
         toggle_ptt();
         break;
     case ID_REFLPICK:
-        pick_open();
+        pick_open(SendMessageW(ctl(ID_MODE), CB_GETCURSEL, 0, 0) == 1 ? 1 : 0);
+        break;
+    case ID_URKIND:
+        if (HIWORD(wp) == CBN_SELCHANGE) {
+            s_ur_kind = SendMessageW(ctl(ID_URKIND), CB_GETCURSEL, 0, 0) == 1;
+            update_mode_fields();              /* 「宛先を一覧から」 is for repeaters */
+            SetFocus(ctl(ID_UR));
+        }
+        break;
+    case ID_UR:
+        if (SendMessageW(ctl(ID_MODE), CB_GETCURSEL, 0, 0) == 1 && !s_loading &&
+            (HIWORD(wp) == EN_CHANGE || HIWORD(wp) == EN_KILLFOCUS)) {
+            rpt_hint(HIWORD(wp) == EN_KILLFOCUS);  /* leaving the field completes "JP4YEF" -> "/JP4YEFA" */
+        }
         break;
     case ID_NAME:
         if (HIWORD(wp) == EN_CHANGE && !s_loading) {
@@ -2117,6 +2470,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         create_main();
         create_settings();
         refl_load();
+        rpt_load();
         s_loading = true;
         load_settings();
         s_loading = false;
@@ -2126,7 +2480,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         SetTimer(h, ID_TIMER, 100, NULL);
         return 0;
     case WM_PAINT:
-        paint_buffered(h, NULL, main_extra);
+        paint_buffered(h, &s_main_cards, main_extra);
         return 0;
     case WM_TIMER:
         update_status();
@@ -2160,14 +2514,11 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         MessageBoxW(owner, m, L"リフレクターの一覧", wp == 3 ? MB_ICONINFORMATION : MB_ICONWARNING);
         return 0;
     }
-    case WM_LBUTTONUP: {                       /* a summary card opens the settings */
+    case WM_LBUTTONUP: {                       /* the summary card opens the settings */
         POINT pt = { (short)LOWORD(lp), (short)HIWORD(lp) };
-        for (int i = 0; i < 4; ++i) {
-            RECT r = rect_s(CARD_R[i].left, CARD_R[i].top, CARD_R[i].right - CARD_R[i].left,
-                            CARD_R[i].bottom - CARD_R[i].top);
-            if (PtInRect(&r, pt)) {
-                settings_open();
-            }
+        RECT r = rect_s(INFO_R.left, INFO_R.top, INFO_R.right - INFO_R.left, INFO_R.bottom - INFO_R.top);
+        if (PtInRect(&r, pt)) {
+            settings_open();
         }
         return 0;
     }

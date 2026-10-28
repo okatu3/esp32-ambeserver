@@ -31,6 +31,7 @@ static engine_log_fn s_log;
 static HANDLE s_thread;
 static volatile LONG s_stop, s_ptt, s_running;
 static CRITICAL_SECTION s_cs;
+static char s_ur_new[9];           /* UR changed in the window, taken at the next transmission (under s_cs) */
 static char s_tune_new[512];       /* tuning confirmed in the window, applied by the thread (under s_cs) */
 static engine_status_t s_st;
 static LARGE_INTEGER s_freq;
@@ -327,6 +328,12 @@ static void tx_start(double t)
     if (R.active) {                               /* we take over: stop playing the call being heard */
         rx_finish(" (cut by our transmission)");
     }
+    EnterCriticalSection(&s_cs);
+    if (s_ur_new[0]) {                            /* the destination was changed while connected */
+        memcpy(s_cfg.ur, s_ur_new, sizeof(s_cfg.ur));
+        s_ur_new[0] = 0;
+    }
+    LeaveCriticalSection(&s_cs);
     T.active = true;
     T.sid = (uint16_t)(rand() ^ (rand() << 8));
     T.seq = 0;
@@ -567,6 +574,9 @@ static void radio_voice(void *ctx, const uint8_t frame[DSTAR_FRAME_LEN], unsigne
             fclose(RT.ambe);
         }
         wav_close(&RT.wav);
+        if (RT.decode && s_spk) {
+            audio_end_of_call(s_spk);       /* play out what is buffered, like the end of a received call */
+        }
         logf_("    end of the radio's transmission: %.1f s, %u frames (genuine AMBE%s)", RT.frames * 0.02, RT.frames,
               s_cfg.wav_dir[0] ? ", saved" : "");
         EnterCriticalSection(&s_cs);
@@ -579,10 +589,18 @@ static void radio_voice(void *ctx, const uint8_t frame[DSTAR_FRAME_LEN], unsigne
     if (RT.ambe) {
         fwrite(frame, 1, 9, RT.ambe);
     }
-    if (RT.decode && RT.wav.f) {
+    if (RT.decode) {
+        /* Played as well as saved: the radio's AMBE comes from a real DVSI chip, so this is how our decoder's
+         * quality is judged on genuine frames. */
         int16_t pcm[160];
         vocoder_decode(frame, pcm);
-        wav_write(&RT.wav, pcm, 160);
+        if (RT.wav.f) {
+            wav_write(&RT.wav, pcm, 160);
+        }
+        if (s_spk) {
+            apply_gain(pcm, 160, s_cfg.rx_gain_db);
+            audio_push(s_spk, pcm);
+        }
     }
     EnterCriticalSection(&s_cs);
     s_st.radio_seconds = RT.frames * 0.02f;
@@ -671,6 +689,7 @@ static DWORD WINAPI run(LPVOID arg)
     s_link = LINK_OFF;
     EnterCriticalSection(&s_cs);
     s_tune_new[0] = 0;                           /* s_cfg.tune already holds the confirmed values */
+    s_ur_new[0] = 0;                             /* (and s_cfg.ur the destination) */
     LeaveCriticalSection(&s_cs);
     bool coder_ok = vocoder_connect(s_cfg.vocoder, s_log);   /* (logs the error itself) */
     vocoder_tune(s_cfg.tune, s_log);
@@ -986,6 +1005,14 @@ bool engine_running(void)
 void engine_set_ptt(bool on)
 {
     InterlockedExchange(&s_ptt, on ? 1 : 0);
+}
+
+void engine_set_ur(const char *ur)
+{
+    init_once();
+    EnterCriticalSection(&s_cs);
+    snprintf(s_ur_new, sizeof(s_ur_new), "%-8.8s", ur && ur[0] ? ur : "CQCQCQ");
+    LeaveCriticalSection(&s_cs);
 }
 
 void engine_set_tune(const char *spec)

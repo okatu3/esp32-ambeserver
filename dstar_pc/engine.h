@@ -67,5 +67,6 @@ bool engine_start(const engine_cfg_t *c, engine_log_fn log);   /* connects; fals
 void engine_stop(void);                                         /* ends a transmission, unlinks, waits */
 bool engine_running(void);
 void engine_set_ptt(bool on);
+void engine_set_ur(const char *ur);                             /* UR for the next transmission (running only) */
 void engine_set_tune(const char *spec);                         /* applies "id=value,..." between frames (running only) */
 void engine_get_status(engine_status_t *s);
