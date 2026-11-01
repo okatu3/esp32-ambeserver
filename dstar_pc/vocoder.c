@@ -12,6 +12,8 @@
 #include "esp_timer.h"
 #include "serial_win.h"
 
+extern int mbe_ambe2400_chip_model;   /* mbelib-neo ambe3600x2400.c: F2 id 26 */
+
 /* main/dv3000_protocol.c times its processing with the ESP-IDF timer (microseconds). */
 int64_t esp_timer_get_time(void)
 {
@@ -300,6 +302,9 @@ void vocoder_tune(const char *spec, void (*log)(const char *line))
         if (sscanf(p, "%d = %d%n", &id, &value, &used) == 2 && id > 0 && id < 256) {
             uint8_t pkt[8] = { 0x61, 0x00, 0x04, 0x00, 0xF2, (uint8_t)id, (uint8_t)((uint16_t)value >> 8),
                                (uint8_t)value };
+            if (id == 26) {
+                mbe_ambe2400_chip_model = value != 0;   /* the decoder here follows the encoder's pitch model */
+            }
             if (remote()) {
                 if (!udp_control(pkt, sizeof(pkt), 0xF2) && log) {
                     snprintf(line, sizeof(line), "[W] tuning: no answer to F2 id %d from the encoder", id);

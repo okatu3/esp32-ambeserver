@@ -230,11 +230,46 @@ ambe2400_handle_tone_frame(const char* ambe_d, mbe_parms* cur_mp, int b0, int* L
     return 3;
 }
 
+/* Chip model (local addition, 2026-11-01). The values were measured on a DVSI AMBE-3000 by the DroidStar project
+ * (github.com/nostar/DroidStar, mbe/dstar_pitch.h of commit bd26b8e): the pitch scale fitted to 29 codes (0.3 cent
+ * residual), the harmonic count the chip plays for each pitch code (1-4 fewer than AmbePlusLtable) and the
+ * spectral prediction weight 0.8 (mbelib 0.65). On by default since 2026-11-01 (much easier to understand on an
+ * ID-52 than mbelib's model); F2 id 26 = 0 goes back to mbelib's. */
+int mbe_ambe2400_chip_model = 1;
+
+static const unsigned char ambe2400_chip_L[120] = {
+    9,  9,  9,  9,  9,  9,  9,  9,  9,  10, 10, 10, 10, 10, 10, 11, 11, 11, 11, 11, 11, 12, 12, 12,
+    12, 12, 13, 13, 13, 13, 13, 14, 14, 14, 14, 15, 15, 15, 15, 15, 16, 16, 16, 16, 17, 17, 17, 17,
+    18, 18, 18, 19, 19, 19, 20, 20, 20, 20, 21, 21, 21, 22, 22, 22, 23, 23, 23, 24, 24, 25, 25, 25,
+    26, 26, 27, 27, 27, 28, 28, 29, 29, 30, 30, 30, 31, 31, 32, 32, 33, 33, 34, 34, 35, 36, 36, 37,
+    37, 38, 38, 39, 40, 40, 41, 41, 42, 43, 43, 44, 45, 45, 46, 47, 47, 48, 49, 50, 50, 51, 52, 53};
+
+void
+mbe_ambe2400_f0_scale(float* offset, float* step) {
+    *offset = mbe_ambe2400_chip_model ? -4.24734f : -4.311767578125f;
+    *step = mbe_ambe2400_chip_model ? -0.021762f : -2.1336e-2f;
+}
+
+int
+mbe_ambe2400_harmonics(int b0) {
+    if (mbe_ambe2400_chip_model && b0 >= 0 && b0 < 120) {
+        return ambe2400_chip_L[b0];
+    }
+    return (int)AmbePlusLtable[b0];
+}
+
+float
+mbe_ambe2400_pred_weight(void) {
+    return mbe_ambe2400_chip_model ? 0.8f : 0.65f;
+}
+
 static void
 ambe2400_setup_voice_model(mbe_parms* cur_mp, int b0, int* L, float* f0) {
-    *f0 = exp2f(-4.311767578125f - (2.1336e-2f * ((float)b0 + 0.5f)));
+    float offset, step;
+    mbe_ambe2400_f0_scale(&offset, &step);
+    *f0 = exp2f(offset + (step * ((float)b0 + 0.5f)));
     cur_mp->w0 = *f0 * (float)2 * M_PI;
-    *L = AmbePlusLtable[b0];
+    *L = mbe_ambe2400_harmonics(b0);
     cur_mp->L = *L;
 }
 
@@ -471,7 +506,8 @@ mbe_ambe2400_update_spectral_amplitudes(mbe_parms* cur_mp, mbe_parms* prev_mp, c
         }
         Sum43 = Sum43 + ambe2400_interpolate_prediction(deltal[l], prev_mp->log2Ml[intkl[l]], prev_mp->log2Ml[upper]);
     }
-    Sum43 = (((float)0.65 / (float)cur_mp->L) * Sum43);
+    const float rho = mbe_ambe2400_pred_weight();
+    Sum43 = ((rho / (float)cur_mp->L) * Sum43);
 #ifdef AMBE_DEBUG
     fprintf(stderr, "\n");
     fprintf(stderr, "Sum43: %f\n", Sum43);
@@ -489,8 +525,8 @@ mbe_ambe2400_update_spectral_amplitudes(mbe_parms* cur_mp, mbe_parms* prev_mp, c
         if (upper > MBE_MAX_HARMONIC_BANDS) {
             upper = MBE_MAX_HARMONIC_BANDS;
         }
-        float c1 = ((float)0.65 * ((float)1 - deltal[l]) * prev_mp->log2Ml[intkl[l]]);
-        float c2 = ((float)0.65 * deltal[l] * prev_mp->log2Ml[upper]);
+        float c1 = (rho * ((float)1 - deltal[l]) * prev_mp->log2Ml[intkl[l]]);
+        float c2 = (rho * deltal[l] * prev_mp->log2Ml[upper]);
         cur_mp->log2Ml[l] = ambe2400_reconstruct_log2Ml(Tl[l], c1, c2, Sum43, BigGamma);
         if (cur_mp->Vl[l] == 1) {
             cur_mp->Ml[l] = exp2f(cur_mp->log2Ml[l]);

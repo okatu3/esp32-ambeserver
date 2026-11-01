@@ -36,6 +36,13 @@ void mbe_ambe2400_inverse_dct_tl(float Cik[5][18], const int Ji[5], float Tl[57]
  * fix-ups and Ml scaling. The encoder passes a private copy of prev_mp. */
 void mbe_ambe2400_update_spectral_amplitudes(mbe_parms* cur_mp, mbe_parms* prev_mp, const float Tl[57], float unvc);
 
+/* Pitch model shared by the decoder and the encoder: mbelib's (mbe_ambe2400_chip_model == 0) or the one measured
+ * on a DVSI chip (== 1): f0 = 2^(offset + step * (b0 + 0.5)), harmonic count L per b0, spectral prediction weight. */
+extern int mbe_ambe2400_chip_model;
+void mbe_ambe2400_f0_scale(float* offset, float* step);
+int mbe_ambe2400_harmonics(int b0);
+float mbe_ambe2400_pred_weight(void);
+
 /* Small arithmetic helpers stay inline to preserve the decoder's evaluation
  * order before fast-math/LTO transforms its surrounding loops. */
 static inline float

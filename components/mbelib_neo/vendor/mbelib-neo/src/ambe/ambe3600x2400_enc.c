@@ -510,8 +510,10 @@ ambe2400_enc_quantize_pitch(mbe_ambe2400_encoder* enc, struct ambe2400_enc_frame
         lag_f = ambe2400_enc_pitch(enc, q->buf, AMBE2400_ENC_FFT_SIZE, &q->strength, NULL);
     }
     float f0 = 1.0f / lag_f;
+    float f0_offset, f0_step;   /* the decoder's pitch model (mbelib's or the chip's, mbe_ambe2400_chip_model) */
+    mbe_ambe2400_f0_scale(&f0_offset, &f0_step);
 
-    q->b[0] = (int)lroundf((log2f(f0) - AMBE2400_ENC_F0_OFFSET) / AMBE2400_ENC_F0_STEP - 0.5f);
+    q->b[0] = (int)lroundf((log2f(f0) - f0_offset) / f0_step - 0.5f);
     if (q->b[0] < 0) {
         q->b[0] = 0;
     }
@@ -520,8 +522,8 @@ ambe2400_enc_quantize_pitch(mbe_ambe2400_encoder* enc, struct ambe2400_enc_frame
     }
 
     mbe_ambe2400_enc_dbg_b0 = q->b[0];
-    q->L = mbe_clamp_harmonic_count((int)AmbePlusLtable[q->b[0]]);
-    q->f0q = exp2f(AMBE2400_ENC_F0_OFFSET + (AMBE2400_ENC_F0_STEP * ((float)q->b[0] + 0.5f)));
+    q->L = mbe_clamp_harmonic_count(mbe_ambe2400_harmonics(q->b[0]));
+    q->f0q = exp2f(f0_offset + (f0_step * ((float)q->b[0] + 0.5f)));
 }
 
 static void
@@ -682,8 +684,9 @@ ambe2400_enc_prediction(struct ambe2400_enc_frame* q, const mbe_parms* prev_mp) 
     }
     q->mean_p /= (float)q->L;
 
+    const float rho = mbe_ambe2400_pred_weight();
     for (int l = 1; l <= q->L; l++) {
-        q->Tl[l] = q->a[l] - q->mean_a - (0.65f * (q->p[l] - q->mean_p));
+        q->Tl[l] = q->a[l] - q->mean_a - (rho * (q->p[l] - q->mean_p));
     }
 }
 

@@ -57,6 +57,7 @@ extern float mbe_ambe2400_enc_v_hi, mbe_ambe2400_enc_v_lo;
 extern int mbe_ambe2400_enc_vcut_hi, mbe_ambe2400_enc_vcut_lo, mbe_ambe2400_enc_vcut_force;
 extern float mbe_ambe2400_enc_octave_ratio, mbe_ambe2400_enc_octave_min, mbe_ambe2400_enc_uv_below;
 extern float mbe_ambe2400_enc_quiet_uv, mbe_ambe2400_enc_quiet_rel;
+extern int mbe_ambe2400_chip_model;
 extern const short* mbe_ambe2400_enc_pitch_pcm;
 #endif
 
@@ -312,6 +313,8 @@ static void handle_control(const uint8_t *p, size_t n)
             case 24: mbe_ambe2400_enc_quiet_rel = powf(10.0f, -(float)v / 10.0f); break;   /* "quiet" = dB below max */
             case 25: if (v > GATE_MIN_RMS) s_floor = (float)v; break;   /* gate noise floor (RMS) after PKT_RESET:
                                                                          * dv3000_protocol_seed_noise over the network */
+            case 26: mbe_ambe2400_chip_model = (v != 0); break;   /* pitch scale, harmonic count, prediction weight
+                                                                    * of a DVSI chip (encoder and decoder) */
             default: break;
             }
             static const uint8_t ok = 0x00;
