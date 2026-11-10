@@ -44,3 +44,4 @@ itap_*.txt
 recordings/*.txt
 recordings/*.log
 build_dstar_pc/
+build_ysf_pc/

@@ -19,6 +19,11 @@
  *     --radio-no-play    do not play received calls on the radio
  *     --radio-no-net     do not pass the radio's own transmissions to the reflector
  *     --tune "7=6,20=1"  encoder tuning (DV3000 F2 ids, docs/PROTOCOL.md)
+ *     --tg-token T --tg-chat ID   send each received call to Telegram as a WAV (or set DSTAR_TG_TOKEN / DSTAR_TG_CHAT)
+ *     --tg-to-me         only calls whose UR is MYCALL    --tg-own-tx   our transmissions too
+ *     --tg-min S         calls shorter than S seconds are not sent (default 1)
+ *     --tg-remote        voice messages / WAV from that chat are transmitted (after [送信] on the phone)
+ *     --tg-no-confirm    ... without asking            --tg-no-send  do not upload calls (only --tg-remote)
  * A transmission needs a microphone (or --tx-wav) and is started here only by --tx-wav: this program has no PTT key. */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -29,6 +34,7 @@
 
 #include "audio_win.h"
 #include "engine.h"
+#include "telegram.h"
 #include "mic_win.h"
 
 static volatile sig_atomic_t s_stop;
@@ -80,6 +86,7 @@ int main(int argc, char **argv)
                         "   or: dstar_cli --rsms3w COM21 MYCALL [--ur /JP4YEFA] [same options]\n"
                         "   or: dstar_cli --local MYCALL --radio COM15 [same options]\n"
                         "   radio: [--radio COMx] [--radio-monitor] [--radio-no-play] [--radio-no-net]  tuning: [--tune \"7=6,20=1\"] [--encoder 192.168.0.100]\n"
+                        "   Telegram: [--tg-token T --tg-chat ID] [--tg-to-me] [--tg-own-tx] [--tg-min S] [--tg-remote] [--tg-no-confirm] [--tg-no-send]\n"
                         "   or: dstar_cli -l\n");
         return 2;
     }
@@ -109,7 +116,21 @@ int main(int argc, char **argv)
         else if (!strcmp(a, "--radio-no-play")) { c.radio_play_rx = false; }
         else if (!strcmp(a, "--radio-no-net")) { c.radio_to_net = false; }
         else if (!strcmp(a, "--tune")) { snprintf(c.tune, sizeof(c.tune), "%s", v); ++i; }
+        else if (!strcmp(a, "--tg-token")) { snprintf(c.tg_token, sizeof(c.tg_token), "%s", v); ++i; }
+        else if (!strcmp(a, "--tg-chat")) { snprintf(c.tg_chat, sizeof(c.tg_chat), "%s", v); ++i; }
+        else if (!strcmp(a, "--tg-to-me")) { c.tg_to_me_only = true; }
+        else if (!strcmp(a, "--tg-own-tx")) { c.tg_own_tx = true; }
+        else if (!strcmp(a, "--tg-min")) { c.tg_min_ms = (unsigned)(atof(v) * 1000); ++i; }
+        else if (!strcmp(a, "--tg-remote")) { c.tg_remote = true; }
+        else if (!strcmp(a, "--tg-no-confirm")) { c.tg_no_confirm = true; }
+        else if (!strcmp(a, "--tg-no-send")) { c.tg_no_send = true; }
         else { fprintf(stderr, "unknown option %s\n", a); return 2; }
+    }
+    if (!c.tg_token[0] && getenv("DSTAR_TG_TOKEN")) {     /* (keeps the token off the command line) */
+        snprintf(c.tg_token, sizeof(c.tg_token), "%s", getenv("DSTAR_TG_TOKEN"));
+    }
+    if (!c.tg_chat[0] && getenv("DSTAR_TG_CHAT")) {
+        snprintf(c.tg_chat, sizeof(c.tg_chat), "%s", getenv("DSTAR_TG_CHAT"));
     }
     setvbuf(stderr, NULL, _IONBF, 0);
     signal(SIGINT, on_signal);
@@ -135,6 +156,7 @@ int main(int argc, char **argv)
         }
     }
     engine_stop();
+    tg_flush(60000);                           /* uploads still on their way */
     engine_status_t st;
     engine_get_status(&st);
     fprintf(stderr, "totals: %u frames transmitted, %u calls received\n", (unsigned)st.tx_frames_total,

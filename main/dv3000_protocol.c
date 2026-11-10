@@ -38,6 +38,53 @@ static float s_shelf_gain;           /* linear extra gain of the high band, 10^(
 static float s_shelf_hp, s_shelf_x1;
 #define SHELF_A 0.3085f           /* exp(-2*pi*1500/8000): 1st-order high-pass corner ~1.5 kHz */
 
+/* Fixed tone stage (F2 ids 29, 30; 0 dB = off), to bring speech nearer to what a real AMBE chip sends: a low shelf at
+ * 250 Hz and a peak at 1.7 kHz (RBJ biquads at 8 kHz). */
+typedef struct { float b0, b1, b2, a1, a2, x1, x2, y1, y2; bool on; } tone_t;
+static tone_t s_tone_low, s_tone_mid;
+
+static void tone_set(tone_t *t, bool shelf, float f0, float db)
+{
+    t->x1 = t->x2 = t->y1 = t->y2 = 0.0f;
+    t->on = db != 0.0f;
+    if (!t->on) {
+        return;
+    }
+    float A = powf(10.0f, db / 40.0f), w = 2.0f * (float)M_PI * f0 / 8000.0f, c = cosf(w), s = sinf(w);
+    float b0, b1, b2, a0, a1, a2;
+    if (shelf) {                      /* low shelf, slope 1 */
+        float beta = 2.0f * sqrtf(A) * (s / 2.0f) * sqrtf(2.0f);
+        b0 = A * ((A + 1.0f) - (A - 1.0f) * c + beta);
+        b1 = 2.0f * A * ((A - 1.0f) - (A + 1.0f) * c);
+        b2 = A * ((A + 1.0f) - (A - 1.0f) * c - beta);
+        a0 = (A + 1.0f) + (A - 1.0f) * c + beta;
+        a1 = -2.0f * ((A - 1.0f) + (A + 1.0f) * c);
+        a2 = (A + 1.0f) + (A - 1.0f) * c - beta;
+    } else {                          /* peak, Q 0.8 */
+        float alpha = s / (2.0f * 0.8f);
+        b0 = 1.0f + alpha * A;
+        b1 = -2.0f * c;
+        b2 = 1.0f - alpha * A;
+        a0 = 1.0f + alpha / A;
+        a1 = -2.0f * c;
+        a2 = 1.0f - alpha / A;
+    }
+    t->b0 = b0 / a0; t->b1 = b1 / a0; t->b2 = b2 / a0; t->a1 = a1 / a0; t->a2 = a2 / a0;
+}
+
+static void tone_run(tone_t *t, int16_t *pcm, int n)
+{
+    if (!t->on) {
+        return;
+    }
+    for (int i = 0; i < n; ++i) {
+        float x = (float)pcm[i];
+        float y = t->b0 * x + t->b1 * t->x1 + t->b2 * t->x2 - t->a1 * t->y1 - t->a2 * t->y2;
+        t->x2 = t->x1; t->x1 = x; t->y2 = t->y1; t->y1 = y;
+        pcm[i] = (int16_t)(y > 32767.0f ? 32767.0f : (y < -32768.0f ? -32768.0f : y));
+    }
+}
+
 /* Run-time switches for A/B tests (private 0xF0 command). Defaults = normal operation. */
 static bool s_hpf_on = true;
 static bool s_gate_on = true;
@@ -58,6 +105,8 @@ extern int mbe_ambe2400_enc_vcut_hi, mbe_ambe2400_enc_vcut_lo, mbe_ambe2400_enc_
 extern float mbe_ambe2400_enc_octave_ratio, mbe_ambe2400_enc_octave_min, mbe_ambe2400_enc_uv_below;
 extern float mbe_ambe2400_enc_quiet_uv, mbe_ambe2400_enc_quiet_rel;
 extern int mbe_ambe2400_chip_model;
+extern int mbe_ambe2400_enc_b0_cap;
+extern int mbe_ambe2400_enc_pause, mbe_ambe2400_enc_pause_next;
 extern const short* mbe_ambe2400_enc_pitch_pcm;
 #endif
 
@@ -122,6 +171,18 @@ static int s_gate_hang_frames = 10;  /* frames kept open after the last loud fra
 static bool s_gate_direct = true;          /* closed gate -> send the AMBE silence frame at once (F2 id 11) */
 static bool s_gate_prev_open;        /* gate decision of the previous input frame (NR delay alignment) */
 static float s_lim_gain;             /* current limiter gain (0 = not started) */
+/* Speech AGC (F2 ids 27, 28), off by default. It follows the level of the speech that passes the gate and sets the
+ * gain before the encoder so that speech comes out near the target; while on it replaces the fixed gain of id 7. The
+ * level is kept between transmissions (the same microphone and distance), so only the first one has to learn it. */
+#define AGC_LEARN_FRAMES 15          /* the first 300 ms of speech after switching on: follow quickly */
+#define AGC_IGNORE_DB    12.0f       /* frames this far under the level (breaths, word ends) do not move it */
+#define AGC_MIN_DB      (-12.0f)
+static float s_agc_target_db;        /* speech level to reach, dBFS; 0 = AGC off (F2 id 27, sent as -dBFS) */
+static float s_agc_max_db = 24.0f;   /* most it may raise, dB (F2 id 28) */
+static float s_agc_level_db = -30.0f;
+static int s_agc_frames;
+static int s_agc_low;                /* frames in a row under the window: long enough = the voice really got quieter */
+#define AGC_LOW_FRAMES   40          /* 0.8 s of frames that passed the gate */
 static bool s_pitch_pre_nr = true;   /* search the pitch before noise reduction (F2 id 19) */
 static bool s_eq_enable = true;      /* automatic equaliser inside the NR (F2 id 20) */
 static float s_eq_limit = 8.0f;      /* its max correction per band, dB (F2 id 21) */
@@ -313,8 +374,16 @@ static void handle_control(const uint8_t *p, size_t n)
             case 24: mbe_ambe2400_enc_quiet_rel = powf(10.0f, -(float)v / 10.0f); break;   /* "quiet" = dB below max */
             case 25: if (v > GATE_MIN_RMS) s_floor = (float)v; break;   /* gate noise floor (RMS) after PKT_RESET:
                                                                          * dv3000_protocol_seed_noise over the network */
+            case 27: s_agc_target_db = -(float)v; s_agc_frames = 0; s_agc_level_db = -30.0f; break;   /* speech AGC:
+                                                                         * target -dBFS, 0 = off */
+            case 28: s_agc_max_db = (float)v; break;   /* AGC: most it may raise, dB */
+            case 29: tone_set(&s_tone_low, true, 250.0f, (float)v); break;    /* low shelf at 250 Hz, dB */
+            case 30: tone_set(&s_tone_mid, false, 1700.0f, (float)v); break;  /* peak at 1.7 kHz, dB */
             case 26: mbe_ambe2400_chip_model = (v != 0); break;   /* pitch scale, harmonic count, prediction weight
                                                                     * of a DVSI chip (encoder and decoder) */
+            case 32: mbe_ambe2400_enc_pause = v; break;   /* pauses: 0 silence frame, 1 chip-style b0 120 frame */
+            case 31: mbe_ambe2400_enc_b0_cap = v; break;   /* pitch codes 120-125: 0 send, 1 clamp to 119,
+                                                             * 2 octave above */
             default: break;
             }
             static const uint8_t ok = 0x00;
@@ -330,6 +399,8 @@ static void handle_control(const uint8_t *p, size_t n)
         s_gate_hang = 0;
         s_gate_prev_open = false;
         s_shelf_hp = s_shelf_x1 = 0.0f;
+        s_tone_low.x1 = s_tone_low.x2 = s_tone_low.y1 = s_tone_low.y2 = 0.0f;
+        s_tone_mid.x1 = s_tone_mid.x2 = s_tone_mid.y1 = s_tone_mid.y2 = 0.0f;
         s_lim_gain = 0.0f;
         memset(s_pre_prev, 0, sizeof(s_pre_prev));
         s_hpf_x1 = s_hpf_x2 = s_hpf_y1 = s_hpf_y2 = 0.0f;
@@ -399,6 +470,35 @@ static void pt_add(int64_t t0, int64_t nr_us, int64_t enc_us)
     s_pt.n++;
 }
 
+static float agc_gain(const int16_t *pcm)
+{
+    float e = 0.0f;
+    for (int i = 0; i < AUDIO_SAMPLES; ++i) {
+        e += (float)pcm[i] * (float)pcm[i];
+    }
+    float db = 10.0f * log10f(e / (float)AUDIO_SAMPLES / (32768.0f * 32768.0f) + 1e-12f);
+    float diff = db - s_agc_level_db;
+    if (s_agc_frames < AGC_LEARN_FRAMES) {
+        s_agc_level_db += diff * (diff > 0.0f ? 0.5f : 0.2f);
+        s_agc_frames++;
+    } else if (diff > 0.0f) {
+        s_agc_level_db += diff * 0.12f;      /* up in about 150 ms */
+    } else if (diff > -AGC_IGNORE_DB) {
+        s_agc_level_db += diff * 0.015f;     /* down in about 1.3 s */
+    } else if (s_agc_low >= AGC_LOW_FRAMES) {
+        s_agc_level_db += diff * 0.05f;      /* moved away from the microphone: follow, breaths are never this long */
+    }
+    s_agc_low = diff > -AGC_IGNORE_DB ? 0 : s_agc_low + 1;
+    float g = s_agc_target_db - s_agc_level_db;
+    if (g > s_agc_max_db) {
+        g = s_agc_max_db;
+    }
+    if (g < AGC_MIN_DB) {
+        g = AGC_MIN_DB;
+    }
+    return powf(10.0f, g / 20.0f);
+}
+
 static void handle_audio(const uint8_t *p, size_t n)
 {
     if (n != 2 + AUDIO_BYTES || p[0] != 0x00 || p[1] != 0xA0) {
@@ -450,9 +550,25 @@ static void handle_audio(const uint8_t *p, size_t n)
         }
     }
 
+    tone_run(&s_tone_low, pcm, AUDIO_SAMPLES);
+    tone_run(&s_tone_mid, pcm, AUDIO_SAMPLES);
+
 #if CONFIG_AMBE_NOISE_GATE
     if (s_gate_on && !open) {
         memset(pcm, 0, sizeof(pcm));
+        if (s_gate_direct && mbe_ambe2400_enc_pause && !ambe_codec_is_2450()) {
+            /* Like a real D-STAR chip: no silence frame inside a transmission, a pause frame (b0 120, unvoiced,
+             * soft) instead; the encoder keeps its prediction history in step with the receiver's. */
+            uint8_t ambe[DSTAR_BLOCK];
+            t_enc = NOW_US();
+            mbe_ambe2400_enc_pause_next = 1;
+            if (!ambe_encode_dstar(pcm, ambe)) {
+                memcpy(ambe, DSTAR_SILENCE, DSTAR_BLOCK);
+            }
+            pt_add(t0, t_nr, NOW_US() - t_enc);
+            send_ambe(ambe);
+            return;
+        }
         if (s_gate_direct) {
             /* The encoder's own silence detector needs 5 quiet frames (100 ms) before it emits silence;
              * send the standard silence frame immediately instead, but keep feeding the encoder zeros so
@@ -461,12 +577,13 @@ static void handle_audio(const uint8_t *p, size_t n)
             t_enc = NOW_US();
             ambe_encode_dstar(pcm, dummy);
             pt_add(t0, t_nr, NOW_US() - t_enc);
-            send_ambe(DSTAR_SILENCE);
+            send_ambe(ambe_codec_is_2450() ? ambe_codec_silence() : DSTAR_SILENCE);
             return;
         }
     }
 #endif
-    if (s_pre_gain != 1.0f) {
+    bool agc = s_agc_target_db != 0.0f;
+    if (s_pre_gain != 1.0f || agc) {
         /* Gain with a peak limiter: +12 dB for normal (quiet) microphones, but never past ~-1 dBFS. A fixed
          * gain clipped loud speech (1 kHz at -12 dBFS input: 3rd harmonic only 14 dB down). Attack is
          * immediate, release +0.2 dB per frame; the gain is ramped across the frame (no steps). */
@@ -475,12 +592,12 @@ static void handle_audio(const uint8_t *p, size_t n)
             int a = pcm[i] < 0 ? -pcm[i] : pcm[i];
             if (a > peak) peak = a;
         }
-        float target = s_pre_gain;
+        float target = agc ? agc_gain(pcm) : s_pre_gain;
         float max_g = 29000.0f / (float)peak;
         if (target > max_g) target = max_g;
         float start = s_lim_gain > 0.0f ? s_lim_gain : target;
         if (start > max_g) start = max_g;                 /* attack: never exceed the headroom of this frame */
-        float end = start * 1.023f;                       /* release */
+        float end = start * (agc && s_agc_frames < AGC_LEARN_FRAMES ? 1.12f : 1.023f);   /* release */
         if (end > target) end = target;                   /* target <= max_g, so end never clips either */
         for (int i = 0; i < AUDIO_SAMPLES; ++i) {
             float g = start + (end - start) * (float)i / (float)(AUDIO_SAMPLES - 1);
@@ -492,7 +609,7 @@ static void handle_audio(const uint8_t *p, size_t n)
     uint8_t ambe[DSTAR_BLOCK];
     t_enc = NOW_US();
     if (!ambe_encode_dstar(pcm, ambe)) {
-        memcpy(ambe, DSTAR_SILENCE, DSTAR_BLOCK);   /* always answer */
+        memcpy(ambe, ambe_codec_is_2450() ? ambe_codec_silence() : DSTAR_SILENCE, DSTAR_BLOCK);   /* always answer */
     }
     pt_add(t0, t_nr, NOW_US() - t_enc);
     send_ambe(ambe);
@@ -569,7 +686,23 @@ void dv3000_protocol_init(dv3000_tx_fn tx_fn)
     nr_init();
     /* Defaults chosen in listening tests (computed exactly like the F2 command does). */
     s_shelf_gain = 0.0f;   /* fixed +6 dB high shelf replaced by the automatic equaliser (noise_reduce.c) */
-    s_pre_gain = powf(10.0f, 6.0f / 20.0f);   /* +6 dB: +12 dB over-drove the encoder (Peanut test: 0 > +6 > +12 dB for quality, +6 dB matches other stations in loudness) */
+    s_pre_gain = powf(10.0f, 8.0f / 20.0f);   /* +8 dB (used only with the AGC off); +12 dB over-drove the encoder (Peanut test: 0 > +6 > +12 dB for quality, +6 dB matches other stations in loudness) */
+    /* 2026-11-09: tuned against speech encoded by a real AMBE chip (ID-31) and chosen by ear on its speaker
+     * (setting H; tools/audio_test/phrase_compare.py, tune_search.py). */
+    s_gate_ratio = 1.5f;                     /* F2 id 8 */
+    s_eq_limit = 20.0f;                      /* id 21 */
+    nr_set_auto_eq(s_eq_enable, s_eq_limit);
+    nr_set_eq_blend(0.5f);                   /* id 22 */
+    s_agc_target_db = -16.0f;                /* id 27: speech AGC on (replaces the fixed gain of id 7) */
+    tone_set(&s_tone_low, true, 250.0f, -6.0f);    /* id 29 */
+    tone_set(&s_tone_mid, false, 1700.0f, 6.0f);   /* id 30 */
+#ifdef ESP_PLATFORM
+    mbe_ambe2400_enc_v_hi = 0.60f;           /* id 2 */
+    mbe_ambe2400_enc_v_lo = 0.40f;           /* id 3 */
+    mbe_ambe2400_enc_vcut_force = 0;         /* id 15 */
+    mbe_ambe2400_enc_uv_below = 0.45f;       /* id 17 */
+    mbe_ambe2400_enc_quiet_rel = 0.1f;       /* id 24: 10 dB */
+#endif
 }
 
 float dv3000_protocol_noise_floor(const int16_t *pcm, size_t frames)

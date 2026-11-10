@@ -41,6 +41,7 @@
 #include <string.h>
 
 #include "ambe3600x2400_const.h"
+#include "ambe3600x2450_const.h"
 #include "ambe3600x2400_internal.h"
 #include "ambe_common.h"
 #include "mbe_ecc.h"
@@ -129,6 +130,15 @@ float mbe_ambe2400_enc_quiet_uv = 0.65f, mbe_ambe2400_enc_quiet_rel = 0.03f;
  * warble; see ambe2400_enc_smooth. 0.5 cancelled the excess spectral flux on noisy PC-microphone speech
  * and was rated at least as good as 0 in listening tests. */
 float mbe_ambe2400_enc_smooth = 0.5f;
+/* ESP32 port: 1 = mbe_encodeAmbe2400Parms() produces AMBE+2 3600x2450 parameter bits (DMR / YSF DN mode, the
+ * mbe_decodeAmbe2450Parms() layout) instead of AMBE 2400 (D-STAR). The analysis (pitch, voicing, spectral
+ * amplitudes and every tuning above) is shared; only the quantizers and the bit layout differ. Set it before
+ * a stream starts (after mbe_ambe2400EncoderReset and mbe_initMbeParms). */
+int mbe_ambe_enc_2450 = 0;
+/* The AMBE+2 2450 silence frame (b0 124), as sent by real DMR and YSF equipment (MMDVM_CM's DMR and YSF
+ * silence frames both decode to these bits). */
+static const char AMBE2450_SILENCE_D[49] = {1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 1, 0, 1, 0, 0, 1, 1,
+                                            0, 0, 1, 1, 1, 1, 1, 1, 0, 0, 0, 1, 1, 0, 0, 1, 1, 1, 0, 0, 0, 0, 0, 1};
 
 void
 mbe_ambe2400EncoderReset(mbe_ambe2400_encoder* enc) {
@@ -318,6 +328,22 @@ float mbe_ambe2400_enc_cont_weight = 0.8f;
 /* Last frame analysis, for diagnostics. */
 float mbe_ambe2400_enc_dbg_lag, mbe_ambe2400_enc_dbg_strength;
 int mbe_ambe2400_enc_dbg_b0, mbe_ambe2400_enc_dbg_vstate, mbe_ambe2400_enc_dbg_b1;
+/* Pitch codes 120-125: a lag above ~115 samples (f0 < 69 Hz) quantizes there, but a real D-STAR chip (ID-31,
+ * 37 + 9 transmissions checked 2026-11-10) never sends 121-127 and uses 120 only for pauses (all unvoiced, low
+ * gain; see mbe_ambe2400_enc_pause). Where we sent 120-125 the chip coded the same speech as unvoiced or as a
+ * pause, so the pitch value carries nothing there; what matters is not sending codes the chip never uses.
+ * 0 = send them (upstream), 1 = clamp to 119, 2 = take the octave above (half the lag), clamped to 119 if still
+ * too low. 2 since 2026-11-10: on an ID-31, 2 was easier to understand than 0 and 1. */
+int mbe_ambe2400_enc_b0_cap = 2;
+/* Pauses: a real D-STAR chip never sends a silence frame (b0 124/127) inside a transmission; between words it
+ * keeps sending b0 = 120, all bands unvoiced, small gain step, a nearly flat spectrum (soft background noise).
+ * 1 = do the same: frames the caller gates off (mbe_ambe2400_enc_pause_next) and frames our own silence
+ * detector would make silence become that pause frame. 0 = the standard silence frame (upstream). */
+int mbe_ambe2400_enc_pause = 1;
+int mbe_ambe2400_enc_pause_next;   /* set by the caller for one frame: send a pause frame whatever the input */
+/* The chip's most frequent pause frame (3623 b0 = 120 frames from an ID-31): b1 = 0, gain index 3. */
+static const char AMBE2400_PAUSE_D[49] = {1, 1, 1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1,
+                                          1, 0, 0, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 0, 0, 0, 0, 1, 1, 1, 1, 0, 1, 0};
 /* Voicing hysteresis: on noisy input the voicing strength wanders around the 0.4 / 0.6 cutoffs, so the
  * voiced bandwidth flips frame to frame (buzz <-> noise), heard as a "gyuu-gyuu" warble. With hysteresis
  * a cutoff is entered at 0.6 / 0.4 but only left below 0.45 / 0.25. 0 = upstream behaviour. */
@@ -429,9 +455,9 @@ ambe2400_enc_pitch(mbe_ambe2400_encoder* enc, const float* buf, int n, float* st
         }
     }
 
-    enc->prev_lag = best_lag_f;
-
     float st = ambe2400_enc_pitch_strength(sbuf != NULL ? sbuf : buf, n, best_lag_f);
+
+    enc->prev_lag = best_lag_f;
     enc->prev_strength = st;
     mbe_ambe2400_enc_dbg_lag = best_lag_f;
     mbe_ambe2400_enc_dbg_strength = st;
@@ -510,15 +536,36 @@ ambe2400_enc_quantize_pitch(mbe_ambe2400_encoder* enc, struct ambe2400_enc_frame
         lag_f = ambe2400_enc_pitch(enc, q->buf, AMBE2400_ENC_FFT_SIZE, &q->strength, NULL);
     }
     float f0 = 1.0f / lag_f;
+    if (mbe_ambe_enc_2450) {
+        /* AMBE+2 2450: b0 indexes AmbeW0table (f0 in cycles/sample, descending), L from AmbeLtable. */
+        float lf = log2f(f0);
+        int best = 0;
+        float best_err = 1e30f;
+        for (int b = 0; b < 120; b++) {
+            float err = fabsf(log2f(AmbeW0table[b]) - lf);
+            if (err < best_err) {
+                best_err = err;
+                best = b;
+            }
+        }
+        q->b[0] = best;
+        mbe_ambe2400_enc_dbg_b0 = best;
+        q->L = mbe_clamp_harmonic_count((int)AmbeLtable[best]);
+        q->f0q = AmbeW0table[best];
+        return;
+    }
     float f0_offset, f0_step;   /* the decoder's pitch model (mbelib's or the chip's, mbe_ambe2400_chip_model) */
     mbe_ambe2400_f0_scale(&f0_offset, &f0_step);
 
     q->b[0] = (int)lroundf((log2f(f0) - f0_offset) / f0_step - 0.5f);
+    if (q->b[0] > 119 && mbe_ambe2400_enc_b0_cap == 2) {
+        q->b[0] = (int)lroundf((log2f(2.0f * f0) - f0_offset) / f0_step - 0.5f);
+    }
     if (q->b[0] < 0) {
         q->b[0] = 0;
     }
-    if (q->b[0] > 125) {
-        q->b[0] = 125;
+    if (q->b[0] > (mbe_ambe2400_enc_b0_cap ? 119 : 125)) {
+        q->b[0] = mbe_ambe2400_enc_b0_cap ? 119 : 125;
     }
 
     mbe_ambe2400_enc_dbg_b0 = q->b[0];
@@ -957,6 +1004,203 @@ ambe2400_enc_smooth(mbe_ambe2400_encoder* enc, struct ambe2400_enc_frame* q) {
     enc->env_valid = voiced;
 }
 
+/* ---------------------------------------------------------------- AMBE+2 3600x2450 quantizers (ESP32 port)
+ * The exact inverse of ambe3600x2450.c (mbe_decodeAmbe2450ParmsInternal): same tables, prediction weight 0.65
+ * and the plain L(-1)/L harmonic mapping, then the decoder itself rebuilds cur_mp from the packed bits, so the
+ * encoder's prediction state always equals the decoder's. */
+
+static int
+ambe2450_nearest_vec(const float* table, int rows, int cols, const float* target) {
+    int best = 0;
+    float best_err = 1e30f;
+    for (int c = 0; c < rows; c++) {
+        float err = 0.0f;
+        for (int m = 0; m < cols; m++) {
+            float d = target[m] - table[(c * cols) + m];
+            err += d * d;
+        }
+        if (err < best_err) {
+            best_err = err;
+            best = c;
+        }
+    }
+    return best;
+}
+
+static void
+ambe2450_enc_quantize(struct ambe2400_enc_frame* q, const mbe_parms* prev_mp) {
+    /* V/UV (b1, 32 rows), with the 2400 encoder's hysteresis */
+    {
+        int best_row = 0;
+        float best_dist = 1e30f;
+        for (int row = 0; row < 32; row++) {
+            float dist = 0.0f;
+            for (int l = 1; l <= q->L; l++) {
+                int jl = (int)((float)l * 16.0f * q->f0q);
+                if (jl > 7) {
+                    jl = 7;
+                }
+                float d = (float)(q->Vl_ana[l] - AmbeVuv[row][jl]);
+                if (q->Vl_ana[l] == 0 && prev_mp->Vl[l] == 1) {
+                    d *= 0.5f;
+                }
+                dist += fabsf(d);
+            }
+            if (dist < best_dist) {
+                best_dist = dist;
+                best_row = row;
+            }
+        }
+        q->b[1] = best_row;
+        mbe_ambe2400_enc_dbg_b1 = best_row;
+    }
+
+    /* Gain (b2): gamma = AmbeDg[b2] + 0.5 gamma(-1) */
+    q->mean_a = 0.0f;
+    for (int l = 1; l <= q->L; l++) {
+        q->a[l] = log2f((q->mag[l] * AMBE2400_ENC_MAG_SCALE) + 1e-12f);
+        q->mean_a += q->a[l];
+    }
+    q->mean_a /= (float)q->L;
+    {
+        float target = q->mean_a + (0.5f * log2f((float)q->L)) - (0.5f * prev_mp->gamma);
+        int best = 0;
+        float best_err = 1e30f;
+        for (int c = 0; c < 32; c++) {
+            float err = fabsf(AmbeDg[c] - target);
+            if (err < best_err) {
+                best_err = err;
+                best = c;
+            }
+        }
+        q->b[2] = best;
+    }
+
+    /* Prediction residual Tl = a - mean(a) - 0.65 (p - mean(p)) */
+    {
+        int prev_L = mbe_clamp_harmonic_count(prev_mp->L);
+        float prev_log2Ml[57];
+        memcpy(prev_log2Ml, prev_mp->log2Ml, sizeof(prev_log2Ml));
+        for (int l = prev_L + 1; l <= q->L; l++) {
+            prev_log2Ml[l] = prev_log2Ml[prev_L];
+        }
+        prev_log2Ml[0] = prev_log2Ml[1];
+        q->mean_p = 0.0f;
+        for (int l = 1; l <= q->L; l++) {
+            float flokl = ((float)prev_L / (float)q->L) * (float)l;
+            int intkl = (int)flokl;
+            float deltal = flokl - (float)intkl;
+            int upper = intkl + 1;
+            if (upper > MBE_MAX_HARMONIC_BANDS) {
+                upper = MBE_MAX_HARMONIC_BANDS;
+            }
+            q->p[l] = ((1.0f - deltal) * prev_log2Ml[intkl]) + (deltal * prev_log2Ml[upper]);
+            q->mean_p += q->p[l];
+        }
+        q->mean_p /= (float)q->L;
+        for (int l = 1; l <= q->L; l++) {
+            q->Tl[l] = q->a[l] - q->mean_a - (0.65f * (q->p[l] - q->mean_p));
+        }
+    }
+
+    /* Block DCTs with the 2450 block lengths, then the PRBA DCT (same transforms as 2400) */
+    for (int i = 0; i < 4; i++) {
+        q->Ji[i + 1] = AmbeLmprbl[q->L][i];
+    }
+    {
+        int l = 1;
+        for (int blk = 1; blk <= 4; blk++) {
+            int ji = q->Ji[blk];
+            for (int k = 1; k <= ji; k++) {
+                float sum = 0.0f;
+                for (int j = 1; j <= ji; j++) {
+                    sum += q->Tl[l + j - 1] * q->cache->idct_cos[ji][j][k];
+                }
+                q->Cik[blk][k] = (1.0f / (float)ji) * sum;
+            }
+            l += ji;
+        }
+    }
+    ambe2400_enc_prba_dct(q);
+    q->b[3] = ambe2450_nearest_vec(&AmbePRBA24[0][0], 512, 3, &q->Gm[2]);
+    q->b[4] = ambe2450_nearest_vec(&AmbePRBA58[0][0], 128, 4, &q->Gm[5]);
+
+    /* HOC (b5..b8): Cik[blk][3..min(Ji,6)] */
+    {
+        static const float* const hoc[4] = {&AmbeHOCb5[0][0], &AmbeHOCb6[0][0], &AmbeHOCb7[0][0], &AmbeHOCb8[0][0]};
+        static const int rows[4] = {32, 16, 16, 8};
+        for (int blk = 0; blk < 4; blk++) {
+            int ji = q->Ji[blk + 1];
+            int kmax = (ji < 6) ? ji : 6;
+            int best = 0;
+            float best_err = 1e30f;
+            for (int c = 0; c < rows[blk]; c++) {
+                float err = 0.0f;
+                for (int k = 3; k <= kmax; k++) {
+                    float d = q->Cik[blk + 1][k] - hoc[blk][(c * 4) + (k - 3)];
+                    err += d * d;
+                }
+                if (err < best_err) {
+                    best_err = err;
+                    best = c;
+                }
+            }
+            q->b[5 + blk] = best;
+        }
+    }
+}
+
+/* Bit positions as read by ambe3600x2450.c (b0 7, b1 5, b2 5, b3 9, b4 7, b5 5, b6 4, b7 4, b8 3 bits). */
+static void
+ambe2450_enc_pack(const int b[9], char d[49]) {
+    memset(d, 0, 49);
+    d[0] = (char)((b[0] >> 6) & 1);
+    d[1] = (char)((b[0] >> 5) & 1);
+    d[2] = (char)((b[0] >> 4) & 1);
+    d[3] = (char)((b[0] >> 3) & 1);
+    d[37] = (char)((b[0] >> 2) & 1);
+    d[38] = (char)((b[0] >> 1) & 1);
+    d[39] = (char)(b[0] & 1);
+    for (int i = 0; i < 4; i++) {
+        d[4 + i] = (char)((b[1] >> (4 - i)) & 1);
+        d[8 + i] = (char)((b[2] >> (4 - i)) & 1);
+    }
+    d[35] = (char)(b[1] & 1);
+    d[36] = (char)(b[2] & 1);
+    for (int i = 0; i < 8; i++) {
+        d[12 + i] = (char)((b[3] >> (8 - i)) & 1);
+    }
+    d[40] = (char)(b[3] & 1);
+    for (int i = 0; i < 4; i++) {
+        d[20 + i] = (char)((b[4] >> (6 - i)) & 1);
+        d[24 + i] = (char)((b[5] >> (4 - i)) & 1);
+    }
+    d[41] = (char)((b[4] >> 2) & 1);
+    d[42] = (char)((b[4] >> 1) & 1);
+    d[43] = (char)(b[4] & 1);
+    d[44] = (char)(b[5] & 1);
+    for (int i = 0; i < 3; i++) {
+        d[28 + i] = (char)((b[6] >> (3 - i)) & 1);
+        d[31 + i] = (char)((b[7] >> (3 - i)) & 1);
+    }
+    d[45] = (char)(b[6] & 1);
+    d[46] = (char)(b[7] & 1);
+    d[34] = (char)((b[8] >> 2) & 1);
+    d[47] = (char)((b[8] >> 1) & 1);
+    d[48] = (char)(b[8] & 1);
+}
+
+static int
+ambe2450_encode_voice(struct ambe2400_enc_frame* q, char ambe_d[49], mbe_parms* cur_mp, const mbe_parms* prev_mp) {
+    ambe2450_enc_quantize(q, prev_mp);
+    ambe2450_enc_pack(q->b, ambe_d);
+    /* The decoder rebuilds the model (w0, L, V/UV, gamma, log2Ml) from the bits: exactly its prediction state. */
+    mbe_parms prediction_prev = *prev_mp;
+    *cur_mp = *prev_mp;
+    int rc = mbe_decodeAmbe2450Parms(ambe_d, cur_mp, &prediction_prev);
+    return (rc < 0) ? rc : 0;
+}
+
 /* Quantize a voice frame, reconstruct its predictor state, and pack 49 bits. */
 static int
 ambe2400_encode_voice(mbe_ambe2400_encoder* enc, const float* pcm, char ambe_d[49], mbe_parms* cur_mp,
@@ -971,6 +1215,9 @@ ambe2400_encode_voice(mbe_ambe2400_encoder* enc, const float* pcm, char ambe_d[4
     }
     ambe2400_enc_voicing(enc, &q);
     ambe2400_enc_smooth(enc, &q);
+    if (mbe_ambe_enc_2450) {
+        return ambe2450_encode_voice(&q, ambe_d, cur_mp, prev_mp);
+    }
     ambe2400_enc_quantize_vuv(&q, prev_mp);
     ambe2400_enc_quantize_gain(&q, prev_mp);
     ambe2400_enc_prediction(&q, prev_mp);
@@ -1098,7 +1345,22 @@ mbe_encodeAmbe2400Parms(mbe_ambe2400_encoder* enc, const float* samples, char am
         }
     }
 
-    if (is_silence) {
+    bool pause = !mbe_ambe_enc_2450 && mbe_ambe2400_enc_pause && (is_silence || mbe_ambe2400_enc_pause_next);
+    mbe_ambe2400_enc_pause_next = 0;
+    if (pause) {
+        /* chip-style pause; the decoder's view of it becomes the prediction history (as on the receiver) */
+        mbe_parms prev = *prev_mp;
+        memcpy(ambe_d, AMBE2400_PAUSE_D, 49);
+        mbe_decodeAmbe2400Parms(ambe_d, cur_mp, &prev);
+        enc->env_valid = 0;
+        is_silence = true;
+    } else if (is_silence && mbe_ambe_enc_2450) {
+        /* 2450: a silence frame is never committed to the decoder's prediction history (TIA-102.BABA-1),
+         * so the state stays at the last voice frame. */
+        memcpy(ambe_d, AMBE2450_SILENCE_D, 49);
+        *cur_mp = *prev_mp;
+        enc->env_valid = 0;
+    } else if (is_silence) {
         ambe2400_encode_silence(ambe_d, cur_mp);
         enc->env_valid = 0;
     } else {

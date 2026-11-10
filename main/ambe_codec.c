@@ -15,6 +15,18 @@ static mbe_ambe2400_encoder *s_encoder;
 static mbe_parms s_enc_cur, s_enc_prev, s_enc_prev_enhanced;
 static mbe_parms s_dec_cur, s_dec_prev, s_dec_prev_enhanced;
 static bool s_initialized;
+static bool s_2450;
+extern int mbe_ambe_enc_2450;          /* mbelib-neo ambe3600x2400_enc.c */
+
+static void bits_to_bytes(const char d[49], uint8_t out[9])
+{
+    memset(out, 0, 9);
+    for (int i = 0; i < 49; ++i) {
+        if (d[i]) {
+            out[i >> 3] |= (uint8_t)(0x80u >> (i & 7));
+        }
+    }
+}
 
 #if CONFIG_AMBE_BENCH_LOG
 typedef struct { uint64_t sum, max; uint32_t n; } bench_t;
@@ -76,6 +88,12 @@ bool ambe_encode_dstar(const int16_t pcm[160], uint8_t out9[9])
 
     int rc = mbe_encodeAmbe2400ParmsShort(s_encoder, pcm, ambe_d, &s_enc_cur, &s_enc_prev);
     if (rc < 0) { ESP_LOGE(TAG, "parm encode: %d", rc); return false; }
+    if (s_2450) {
+        bits_to_bytes(ambe_d, out9);
+        mbe_moveMbeParms(&s_enc_cur, &s_enc_prev);
+        BENCH_STOP(s_enc_b, "encode");
+        return true;
+    }
 
     rc = mbe_encodeAmbe3600x2400Frame(ambe_d, ambe_fr);
     if (rc < 0) { ESP_LOGE(TAG, "FEC/frame encode: %d", rc); return false; }
@@ -125,4 +143,55 @@ void ambe_codec_last_decode(ambe_dec_info_t *out)
         out->voiced += s_dec_cur.Vl[l] ? 1 : 0;
         out->log2Ml[l] = s_dec_cur.log2Ml[l];
     }
+}
+
+void ambe_codec_set_2450(bool on)
+{
+    s_2450 = on;
+    mbe_ambe_enc_2450 = on ? 1 : 0;
+    ambe_codec_reset();
+}
+
+bool ambe_codec_is_2450(void)
+{
+    return s_2450;
+}
+
+const uint8_t *ambe_codec_silence(void)
+{
+    /* b0 = 124: the silence frame of real DMR / YSF equipment */
+    static const uint8_t SIL[9] = { 0xF8, 0x01, 0xA9, 0x9F, 0x8C, 0xE0, 0x80, 0x00, 0x00 };
+    return SIL;
+}
+
+bool ambe_decode_2450(const uint8_t in7[7], int16_t pcm[160])
+{
+    if (!s_initialized) {
+        return false;
+    }
+    char ambe_d[49];
+    for (int i = 0; i < 49; ++i) {
+        ambe_d[i] = (char)((in7[i >> 3] >> (7 - (i & 7))) & 1);
+    }
+    mbe_process_result result;
+    memset(&result, 0, sizeof(result));
+    int rc = mbe_processAmbe2450Data(pcm, &result, ambe_d, &s_dec_cur, &s_dec_prev, &s_dec_prev_enhanced);
+    if (rc < 0) { ESP_LOGE(TAG, "AMBE 2450 decode: %d", rc); return false; }
+    return true;
+}
+
+bool ambe_decode_imbe(const char imbe_fr[8][23], int16_t pcm[160], int *errors)
+{
+    if (!s_initialized) {
+        return false;
+    }
+    char imbe_d[88];
+    mbe_process_result result;
+    memset(&result, 0, sizeof(result));
+    int rc = mbe_processImbe7200x4400Frame(pcm, &result, imbe_fr, imbe_d, &s_dec_cur, &s_dec_prev, &s_dec_prev_enhanced);
+    if (rc < 0) { ESP_LOGE(TAG, "IMBE decode: %d", rc); return false; }
+    if (errors) {
+        *errors = result.total_errors;
+    }
+    return true;
 }

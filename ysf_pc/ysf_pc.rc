@@ -1,0 +1,3 @@
+// ysf_pc.exe: icon (make_icon.py) and the manifest for common controls v6.
+1 ICON "ysf_pc.ico"
+1 24 "../dstar_pc/dstar_pc.manifest"

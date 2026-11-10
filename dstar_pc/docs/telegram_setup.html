@@ -1,0 +1,384 @@
+<title>Telegram 準備マニュアル</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<style>
+  /* Layout: one column of numbered steps; each step is its instructions, then a row of phone drawings. A4 when printed. */
+  @page { size: A4; margin: 12mm 13mm; }
+  :root {
+    --bg: #ffffff; --fg: #1d2230; --muted: #5b6275; --line: #d9dce4; --soft: #f1f3f8;
+    --mark: #d4361f; --mark-soft: #fdeeea; --good: #1c7c54;
+    --code-bg: #e8ebf3;
+    /* the drawings of the phone and of dstar_pc keep their own colours in both themes */
+    --ph-frame: #2a2f3c; --ph-bg: #ffffff; --ph-chat: #dfe9f2; --ph-fg: #1b2028; --ph-muted: #76808f; --ph-line: #e3e6ec;
+    --ph-blue: #2a8bd4; --ph-out: #d9f5c4; --ph-in: #ffffff;
+    --pc-bg: #161426; --pc-card: #242138; --pc-field: #33304a; --pc-fg: #e8e6f2; --pc-label: #a7a2d0; --pc-on: #6c63ff;
+    --font: "Yu Gothic UI", "Meiryo", "Hiragino Sans", "Noto Sans JP", sans-serif;
+    --mono: "Cascadia Mono", Consolas, Menlo, monospace;
+  }
+  @media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) {
+    --bg: #14171f; --fg: #e9ecf3; --muted: #a2aabb; --line: #333a49; --soft: #1f2430;
+    --mark: #ff7a5e; --mark-soft: #3a211c; --good: #5fd0a0; --code-bg: #2b3140; color-scheme: dark } }
+  :root[data-theme="dark"] {
+    --bg: #14171f; --fg: #e9ecf3; --muted: #a2aabb; --line: #333a49; --soft: #1f2430;
+    --mark: #ff7a5e; --mark-soft: #3a211c; --good: #5fd0a0; --code-bg: #2b3140; color-scheme: dark }
+
+  body { background: var(--bg); color: var(--fg); font-family: var(--font); font-size: 15px; line-height: 1.7; }
+  .page { max-width: 760px; margin: 0 auto; padding-block: 28px 40px;
+          padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px));
+          display: flex; flex-direction: column; gap: 34px; }
+  h1 { font-size: 30px; line-height: 1.3; margin: 0; text-wrap: balance; }
+  h2 { font-size: 21px; line-height: 1.4; margin: 0; text-wrap: balance; }
+  h3 { font-size: 16px; margin: 0; }
+  p { margin: 0; }
+  ol, ul { margin: 0; padding-left: 1.4em; }
+  li + li { margin-top: 5px; }
+  code { font-family: var(--mono); font-size: .92em; background: var(--code-bg); padding: 1px 5px; border-radius: 4px; overflow-wrap: anywhere; }
+  .en { font-weight: 700; }
+  .muted { color: var(--muted); font-size: 13.5px; }
+
+  .head { border-bottom: 3px solid var(--fg); padding-bottom: 12px; display: flex; flex-direction: column; gap: 4px; }
+  .head .sub { color: var(--muted); }
+  .intro { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 22px; }
+  .intro > div { min-width: 0; display: flex; flex-direction: column; gap: 6px; }
+
+  .road { display: grid; grid-template-columns: repeat(6, 1fr); gap: 6px; list-style: none; padding: 0; counter-reset: r; }
+  .road li { margin: 0; background: var(--soft); padding: 8px 6px 9px; text-align: center; font-size: 13px; line-height: 1.4; counter-increment: r; min-width: 0; }
+  .road li::before { content: counter(r); display: block; font-size: 20px; font-weight: 700; }
+  .road li.key { background: var(--mark-soft); }
+  @media (max-width: 560px) { .road { grid-template-columns: repeat(3, 1fr); } }
+
+  .step { display: flex; flex-direction: column; gap: 12px; }
+  .step-head { display: flex; align-items: center; gap: 11px; }
+  .num { flex: none; width: 36px; height: 36px; border-radius: 50%; background: var(--fg); color: var(--bg); font-size: 19px; font-weight: 700; display: grid; place-items: center; }
+  .text { min-width: 0; display: flex; flex-direction: column; gap: 8px; }
+  .warn { background: var(--mark-soft); padding: 10px 13px; }
+  .warn b:first-child { color: var(--mark); }
+
+  /* phone drawings */
+  .phones { display: flex; flex-wrap: wrap; gap: 14px 18px; }
+  figure { margin: 0; width: 212px; max-width: 100%; display: flex; flex-direction: column; gap: 6px; break-inside: avoid; }
+  figcaption { font-size: 13px; line-height: 1.5; color: var(--muted); }
+  .phone { background: var(--ph-frame); border-radius: 20px; padding: 7px; }
+  .screen { background: var(--ph-bg); color: var(--ph-fg); border-radius: 14px; height: 300px; overflow: hidden; display: flex; flex-direction: column; font-size: 12px; line-height: 1.45; }
+  .bar { flex: none; display: flex; align-items: center; justify-content: center; gap: 6px; padding: 9px 8px; font-weight: 700; font-size: 13px; border-bottom: 1px solid var(--ph-line); min-height: 38px; }
+  .body { flex: 1; min-height: 0; padding: 12px; display: flex; flex-direction: column; gap: 9px; }
+  .center { align-items: center; justify-content: center; text-align: center; }
+  .big-btn { background: var(--ph-blue); color: #fff; border-radius: 9px; padding: 8px 10px; font-weight: 700; text-align: center; font-size: 12.5px; align-self: stretch; }
+  .logo { width: 62px; height: 62px; border-radius: 50%; background: var(--ph-blue); display: grid; place-items: center; }
+  .field { border: 1px solid var(--ph-line); border-radius: 7px; padding: 6px 8px; display: flex; justify-content: space-between; gap: 6px; }
+  .field small { color: var(--ph-muted); font-size: 10.5px; }
+  .row { display: flex; align-items: center; gap: 8px; padding: 7px 10px; border-bottom: 1px solid var(--ph-line); }
+  .av { flex: none; width: 30px; height: 30px; border-radius: 50%; background: var(--ph-blue); color: #fff; font-weight: 700; display: grid; place-items: center; font-size: 13px; }
+  .row .t { min-width: 0; line-height: 1.3; }
+  .row small { color: var(--ph-muted); font-size: 10.5px; display: block; }
+  .check { color: var(--ph-blue); font-weight: 700; }
+  .chat { flex: 1; min-height: 0; background: var(--ph-chat); padding: 8px; display: flex; flex-direction: column; justify-content: flex-end; gap: 6px; overflow: hidden; }
+  .b { padding: 5px 8px; border-radius: 9px; max-width: 88%; overflow-wrap: anywhere; font-size: 11.5px; line-height: 1.4; }
+  .b.in { background: var(--ph-in); align-self: flex-start; }
+  .b.out { background: var(--ph-out); align-self: flex-end; }
+  .b code { background: transparent; padding: 0; font-size: 10.5px; }
+  .foot { flex: none; padding: 7px 8px; border-top: 1px solid var(--ph-line); color: var(--ph-muted); font-size: 11.5px; }
+  .startbar { flex: none; padding: 9px; text-align: center; color: var(--ph-blue); font-weight: 700; letter-spacing: .05em; border-top: 1px solid var(--ph-line); }
+  .search { background: #eef0f4; color: var(--ph-muted); border-radius: 8px; padding: 5px 9px; margin: 8px 10px; }
+  /* where to tap or look */
+  .hit { outline: 2.5px solid #d4361f; outline-offset: 1px; border-radius: 6px; }
+  .pin { align-self: center; background: #d4361f; color: #fff; border-radius: 4px; font-size: 10.5px; font-weight: 700; padding: 0 6px; }
+
+  /* dstar_pc settings card */
+  .pc { background: var(--pc-bg); color: var(--pc-fg); padding: 14px; max-width: 520px; font-size: 13px; line-height: 1.4; overflow-x: auto; }
+  .pc-card { background: var(--pc-card); padding: 13px; border-radius: 10px; display: grid; gap: 9px; min-width: 440px; }
+  .pc-title { color: var(--pc-label); font-size: 12px; }
+  .pc-row { display: flex; align-items: center; gap: 9px; }
+  .pc-label { color: var(--pc-label); flex: none; width: 82px; }
+  .pc-f { background: var(--pc-field); border-radius: 6px; padding: 5px 9px; flex: 1; min-width: 0; }
+  .sw { flex: none; width: 26px; height: 14px; border-radius: 8px; background: var(--pc-on); position: relative; }
+  .sw::after { content: ""; position: absolute; right: 2px; top: 2px; width: 10px; height: 10px; border-radius: 50%; background: #fff; }
+  .sw.off { background: var(--pc-field); }
+  .sw.off::after { right: auto; left: 2px; }
+  .pc-b { background: var(--pc-field); border-radius: 14px; padding: 4px 12px; flex: none; }
+  .pc .hit { outline-color: #ff8a70; }
+  .n-tag { display: inline-grid; place-items: center; flex: none; width: 19px; height: 19px; border-radius: 50%; background: #d4361f; color: #fff; font-size: 12px; font-weight: 700; }
+
+  .wrap-table { overflow-x: auto; }
+  table { border-collapse: collapse; width: 100%; font-size: 14px; }
+  th, td { border-bottom: 1px solid var(--line); padding: 8px 8px; text-align: left; vertical-align: top; }
+  th { font-size: 13px; color: var(--muted); }
+  footer { border-top: 1px solid var(--line); padding-top: 10px; color: var(--muted); font-size: 13px; }
+
+  @media print {
+    body { font-size: 10.2pt; line-height: 1.55; }
+    .page { max-width: none; padding: 0; gap: 7mm; }
+    h1 { font-size: 21pt; } h2 { font-size: 14pt; }
+    .step { break-inside: avoid; gap: 2.5mm; }
+    .screen { height: 270px; }
+    figure { width: 190px; }
+    * { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+  }
+</style>
+
+<div class="page">
+
+<header class="head">
+  <h1>Telegram 準備マニュアル</h1>
+  <p class="sub">はじめての人向け。アプリの入手から、dstar_pc に入れる「Bot トークン」と「チャット ID」を手に入れるまで</p>
+</header>
+
+<section class="intro">
+  <div>
+    <h3>できるようになること</h3>
+    <ul>
+      <li>D-STAR で受けた交信が、録音つきでスマホに届く</li>
+      <li>スマホで吹き込んだ声を、D-STAR で送信できる</li>
+    </ul>
+  </div>
+  <div>
+    <h3>用意するもの</h3>
+    <ul>
+      <li>スマホ（iPhone か Android）</li>
+      <li>SMS を受け取れる電話番号</li>
+      <li>dstar_pc が入った Windows の PC</li>
+    </ul>
+    <p class="muted">料金はかかりません。時間は 15 分ほどです。</p>
+  </div>
+</section>
+
+<ol class="road" aria-label="作業の順番">
+  <li>アプリを入れる</li>
+  <li>アカウントを作る</li>
+  <li>Bot を作り、トークンをもらう</li>
+  <li class="key">自分の Bot で START</li>
+  <li>チャット ID を調べる</li>
+  <li>dstar_pc に入れる</li>
+</ol>
+
+<p class="muted">Telegram の画面は英語で表示されることが多いため、このマニュアルでは英語の表示で説明します。絵は説明用のイメージです。アプリの更新で、表示や配置が変わることがあります。</p>
+
+<section class="step">
+  <div class="step-head"><span class="num">1</span><h2>アプリを入れる</h2></div>
+  <div class="text">
+    <ol>
+      <li>iPhone は App Store、Android は Google Play を開きます。</li>
+      <li><code>Telegram</code> と検索し、青い丸に白い紙飛行機のマークのアプリを入れます。アプリ名は <span class="en">Telegram Messenger</span> です。</li>
+    </ol>
+    <p class="muted">似た名前の別のアプリがあります。迷ったら、公式サイト <code>telegram.org</code> のリンクから入れてください。</p>
+  </div>
+  <div class="phones">
+    <figure>
+      <div class="phone"><div class="screen">
+        <div class="search">Telegram</div>
+        <div class="row hit" style="margin:0 8px">
+          <div class="av" style="width:38px;height:38px"><svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true"><path fill="#fff" d="M2 11.5 21 4l-3 16-6-4.5-3 3v-5l9-8-11 7z"/></svg></div>
+          <div class="t"><b>Telegram Messenger</b><small>メッセージ</small></div>
+        </div>
+        <div class="row"><div class="av" style="width:38px;height:38px;background:#c4cad4"></div><div class="t" style="color:var(--ph-muted)">似た名前の別のアプリ</div></div>
+        <div class="row"><div class="av" style="width:38px;height:38px;background:#c4cad4"></div><div class="t" style="color:var(--ph-muted)">似た名前の別のアプリ</div></div>
+      </div></div>
+      <figcaption>紙飛行機のマークのアプリを選びます</figcaption>
+    </figure>
+  </div>
+</section>
+
+<section class="step">
+  <div class="step-head"><span class="num">2</span><h2>アカウントを作る</h2></div>
+  <div class="text">
+    <ol>
+      <li>アプリを開き、<span class="en">Start Messaging</span> を押します。</li>
+      <li>国を <span class="en">Japan (+81)</span> にして、電話番号を入れます。<b>最初の 0 は取ります。</b>090-1234-5678 なら <code>90 1234 5678</code> です。</li>
+      <li>SMS で届いた数字（コード）を入れます。</li>
+      <li>名前（<span class="en">First name</span>）を入れます。ニックネームやコールサインでかまいません。<span class="en">Last name</span> は空でかまいません。</li>
+      <li>通知の許可を聞かれたら <span class="en">許可</span> を選びます。許可しないと、呼ばれてもスマホに通知が来ません。連絡先へのアクセスは、許可しなくても使えます。</li>
+    </ol>
+    <p class="muted">メールアドレスの入力を求められることがあります。そのときはメールアドレスを入れ、届いたコードを入れてください。</p>
+  </div>
+  <div class="phones">
+    <figure>
+      <div class="phone"><div class="screen"><div class="body center">
+        <div class="logo"><svg width="32" height="32" viewBox="0 0 24 24" aria-hidden="true"><path fill="#fff" d="M2 11.5 21 4l-3 16-6-4.5-3 3v-5l9-8-11 7z"/></svg></div>
+        <b style="font-size:15px">Telegram</b>
+        <div style="color:var(--ph-muted)">The world's fastest messaging app.</div>
+        <div class="big-btn hit">Start Messaging</div>
+        <span class="pin">ここを押す</span>
+      </div></div></div>
+      <figcaption>最初の画面</figcaption>
+    </figure>
+    <figure>
+      <div class="phone"><div class="screen">
+        <div class="bar">Your Phone</div>
+        <div class="body">
+          <div class="field"><small>Country</small><b>Japan</b></div>
+          <div class="field hit"><small>+81</small><b>90 1234 5678</b></div>
+          <span class="pin">最初の 0 は入れない</span>
+          <div class="big-btn" style="margin-top:auto">Continue</div>
+        </div>
+      </div></div>
+      <figcaption>国と電話番号（例）</figcaption>
+    </figure>
+    <figure>
+      <div class="phone"><div class="screen">
+        <div class="bar">Enter Code</div>
+        <div class="body center">
+          <div style="color:var(--ph-muted)">SMS で届いた数字を入れます</div>
+          <div class="hit" style="font-size:21px;font-weight:700;letter-spacing:.2em;padding:2px 8px">1 2 3 4 5</div>
+        </div>
+      </div></div>
+      <figcaption>SMS のコード（例）</figcaption>
+    </figure>
+  </div>
+</section>
+
+<section class="step">
+  <div class="step-head"><span class="num">3</span><h2>Bot を作り、トークンをもらう</h2></div>
+  <div class="text">
+    <p>Bot は、dstar_pc の代わりにメッセージを届けてくれる自分専用の窓口です。Telegram の公式の <b>BotFather</b> に頼んで作ります。</p>
+    <ol>
+      <li>画面の上の検索（<span class="en">Search</span>、虫めがね）に <code>BotFather</code> と入れ、<b>名前の横に青いチェックがあるもの</b>を開きます。</li>
+      <li>下の <span class="en">START</span> を押します。</li>
+      <li><code>/newbot</code> と送ります。</li>
+      <li>Bot の表示名を聞かれるので、好きな名前を送ります（例 <code>my dstar</code>）。</li>
+      <li>Bot のユーザー名を聞かれるので、送ります。英数字と <code>_</code> で 5〜32 文字、<b>最後は <code>bot</code></b> にします（例 <code>my_dstar_2026_bot</code>）。使われている名前だと、もう一度聞かれます。あとからは変えられません。</li>
+      <li><span class="en">Done!</span> で始まる返事の、<span class="en">Use this token…</span> の下の <code>数字:英数字</code> が <b>Bot トークン</b>です。押すとコピーできます。</li>
+    </ol>
+  </div>
+  <div class="phones">
+    <figure>
+      <div class="phone"><div class="screen">
+        <div class="search hit" style="color:var(--ph-fg)">BotFather</div>
+        <div class="row hit" style="margin:2px 8px">
+          <div class="av">B</div>
+          <div class="t"><b>BotFather</b> <span class="check">&#10004;</span><small>@BotFather</small></div>
+        </div>
+        <div class="row"><div class="av" style="background:#c4cad4">B</div><div class="t" style="color:var(--ph-muted)">Bot Father 2<small>チェックなしは別物</small></div></div>
+      </div></div>
+      <figcaption>青いチェックがあるものを選びます</figcaption>
+    </figure>
+    <figure>
+      <div class="phone"><div class="screen">
+        <div class="bar">BotFather <span class="check">&#10004;</span></div>
+        <div class="chat">
+          <div class="b out"><code>/newbot</code></div>
+          <div class="b in">Please choose a name for your bot.</div>
+          <div class="b out">my dstar</div>
+          <div class="b in">Now let's choose a username. It must end in `bot`.</div>
+          <div class="b out">my_dstar_2026_bot</div>
+        </div>
+        <div class="foot">Message</div>
+      </div></div>
+      <figcaption>順番に送ります（緑が自分）</figcaption>
+    </figure>
+    <figure>
+      <div class="phone"><div class="screen">
+        <div class="bar">BotFather <span class="check">&#10004;</span></div>
+        <div class="chat">
+          <div class="b in">Done! Congratulations on your new bot. You will find it at <u style="color:var(--ph-blue)">t.me/my_dstar_2026_bot</u>.
+            <br><br>Use this token to access the HTTP API:
+            <div class="hit" style="margin-top:3px;padding:1px 3px"><code>123456789:AAExampleExampleExample</code></div>
+          </div>
+        </div>
+        <div class="foot">Message</div>
+      </div></div>
+      <figcaption>赤枠が Bot トークン（例）。青いリンクは次の手順で使います</figcaption>
+    </figure>
+  </div>
+  <div class="warn"><b>トークンは合い鍵です。</b>人に見せたり、SNS や掲示板に載せたりしないでください。漏れたときは、BotFather に <code>/revoke</code> と送ると新しいものに変えられます。</div>
+</section>
+
+<section class="step">
+  <div class="step-head"><span class="num">4</span><h2>自分の Bot で START を押す</h2></div>
+  <div class="text">
+    <ol>
+      <li>BotFather の返事にある青いリンク（<code>t.me/…_bot</code>）を押して、自分の Bot を開きます。</li>
+      <li>下の <span class="en">START</span> を押します。</li>
+      <li>続けて何か 1 つ送ります（例 <code>hello</code>）。Bot から返事は来ませんが、それで正常です。</li>
+    </ol>
+  </div>
+  <div class="warn"><b>この手順を忘れると送れません。</b>Bot は、先に話しかけてくれた人にしかメッセージを送れないためです。忘れると、dstar_pc のログに <code>chat not found</code> と出ます。</div>
+  <div class="phones">
+    <figure>
+      <div class="phone"><div class="screen">
+        <div class="bar">my dstar</div>
+        <div class="chat" style="justify-content:center;text-align:center;color:var(--ph-muted)">What can this bot do?</div>
+        <div class="startbar hit" style="margin:4px">START</div>
+        <span class="pin" style="margin-bottom:6px">ここを押す</span>
+      </div></div>
+      <figcaption>自分の Bot を開いたところ</figcaption>
+    </figure>
+    <figure>
+      <div class="phone"><div class="screen">
+        <div class="bar">my dstar</div>
+        <div class="chat">
+          <div class="b out">/start</div>
+          <div class="b out hit">hello</div>
+        </div>
+        <div class="foot">Message</div>
+      </div></div>
+      <figcaption>何か 1 つ送れば完了です</figcaption>
+    </figure>
+  </div>
+</section>
+
+<section class="step">
+  <div class="step-head"><span class="num">5</span><h2>チャット ID を調べる</h2></div>
+  <div class="text">
+    <p>チャット ID は、あなたのアカウントの番号（数字）です。</p>
+    <ol>
+      <li>検索に <code>userinfobot</code> と入れ、<code>@userinfobot</code> を開きます。</li>
+      <li><span class="en">START</span> を押します。</li>
+      <li>返事の <span class="en">Id:</span> の<b>数字だけ</b>がチャット ID です。ユーザー名（<code>@</code> で始まるもの）とは別のものです。</li>
+    </ol>
+    <p class="muted"><code>@userinfobot</code> は Telegram 公式のものではありません。使いたくないときは、手順 4 のあと、dstar_pc を切断した状態で PC のブラウザーから <code>https://api.telegram.org/bot&lt;トークン&gt;/getUpdates</code> を開き、<code>"chat":{"id":</code> のあとの数字を見ても同じです。</p>
+  </div>
+  <div class="phones">
+    <figure>
+      <div class="phone"><div class="screen">
+        <div class="bar">userinfobot</div>
+        <div class="chat">
+          <div class="b out">/start</div>
+          <div class="b in">@my_name<div class="hit" style="padding:1px 3px;margin:2px 0"><b>Id: 987654321</b></div>First: Taro<br>Lang: ja</div>
+        </div>
+        <div class="foot">Message</div>
+      </div></div>
+      <figcaption>赤枠の数字がチャット ID（例）</figcaption>
+    </figure>
+  </div>
+</section>
+
+<section class="step">
+  <div class="step-head"><span class="num">6</span><h2>dstar_pc に入れて確かめる</h2></div>
+  <div class="text">
+    <p>トークンは長いので、手で打たずにコピーします。PC のブラウザーで <code>web.telegram.org</code> を開き、QR コードをスマホで読み取ってログインすると（スマホは <span class="en">Settings</span> → <span class="en">Devices</span> → <span class="en">Link Desktop Device</span>）、PC で BotFather の返事をコピーできます。</p>
+    <ol>
+      <li>dstar_pc の「設定」を開き、「Telegram」のカードに <b>Bot トークン</b>と<b>チャット ID</b> を入れます。</li>
+      <li>「試しに送る」を押します。スマホにテストのメッセージが届けば成功です。</li>
+      <li>交信をスマホで受けたいときは「Telegram へ送る」、スマホから送信したいときは「スマホから送信」を入にして、「接続」を押します。</li>
+    </ol>
+  </div>
+  <div class="pc" aria-label="dstar_pc の設定の Telegram のカードの絵">
+    <div class="pc-card">
+      <div class="pc-title">Telegram（交信を WAV でスマホへ・スマホから送信）</div>
+      <div class="pc-row"><span class="sw"></span><span>Telegram へ送る</span><span style="flex:1"></span><span class="pc-label" style="width:auto">送る交信</span><span class="pc-f" style="flex:none;width:170px">自分あて（UR＝自局）だけ</span></div>
+      <div class="pc-row"><span class="pc-label">Bot トークン</span><span class="pc-f hit">●●●●●●●●●●●●●●●●●●●●</span><span class="n-tag">1</span></div>
+      <div class="pc-row"><span class="pc-label">チャット ID</span><span class="pc-f hit" style="flex:none;width:100px">987654321</span><span class="n-tag">1</span><span class="sw off"></span><span>自分の送信も</span><span style="flex:1"></span><span class="pc-b hit">試しに送る</span><span class="n-tag">2</span></div>
+      <div class="pc-row"><span class="sw"></span><span>スマホから送信（ボイスメッセージ）</span><span style="flex:1"></span><span class="sw off"></span><span>確認なしで送る</span></div>
+    </div>
+  </div>
+  <p class="muted">「スマホから送信」は、無線機を使わない送信を離れた場所から行うことになります。免許と JARL などの規約で認められていることを確かめ、ご自身の判断と責任で使ってください。</p>
+</section>
+
+<section class="step">
+  <div class="step-head"><h2>うまくいかないとき</h2></div>
+  <div class="wrap-table">
+    <table>
+      <thead><tr><th>こうなったら</th><th>原因と直し方</th></tr></thead>
+      <tbody>
+        <tr><td><code>chat not found</code></td><td>自分の Bot で START を押していません（手順 4）。チャット ID の打ち間違いも確かめます（手順 5）。</td></tr>
+        <tr><td><code>401: Unauthorized</code></td><td>トークンが違います。最初から最後まで、コロン（<code>:</code>）も含めてコピーし直します。</td></tr>
+        <tr><td><code>no connection</code></td><td>PC がインターネットにつながっているか確かめます。</td></tr>
+        <tr><td>SMS が届かない</td><td>国が Japan になっているか、最初の 0 を取ったかを確かめ、数分待ってやり直します。</td></tr>
+        <tr><td><span class="en">username is already taken</span></td><td>そのユーザー名は使われています。数字などを足して送り直します。</td></tr>
+        <tr><td>スマホに通知が来ない</td><td>スマホの「設定」→「通知」→ Telegram で、通知を許可します。</td></tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<footer>dstar_pc 用（2026-11-08）。画面の絵は説明用のイメージで、実際の Telegram の画面の写しではありません。</footer>
+</div>

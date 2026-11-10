@@ -398,7 +398,7 @@ void vocoder_encode(const int16_t pcm[160], uint8_t ambe[9])
         memcpy(ambe, s_reply + 6, 9);
     } else {
         static const uint8_t silence[9] = { 0x9E, 0x8D, 0x32, 0x88, 0x26, 0x1A, 0x3F, 0x61, 0xE8 };
-        memcpy(ambe, silence, 9);
+        memcpy(ambe, ambe_codec_is_2450() ? ambe_codec_silence() : silence, 9);
     }
 }
 

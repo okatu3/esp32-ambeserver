@@ -1,0 +1,188 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>ysf_pc 取扱説明書</title>
+<style>
+  @page { size: A4; margin: 16mm 16mm 18mm 16mm; }
+  :root { --ink: #1d2230; --muted: #5b6275; --line: #d9dce4; --accent: #c8102e; --soft: #f4f5f8; }
+  body { font-family: "Yu Gothic UI", "Meiryo", sans-serif; color: var(--ink); background: #fff; font-size: 10pt; line-height: 1.65; margin: 0; }
+  h1 { font-size: 20pt; margin: 0 0 2mm; letter-spacing: .02em; }
+  .sub { color: var(--muted); margin: 0 0 6mm; }
+  h2 { font-size: 13pt; border-bottom: 2px solid var(--ink); padding-bottom: 1mm; margin: 8mm 0 3mm; break-after: avoid; }
+  h3 { font-size: 11pt; margin: 5mm 0 1.5mm; break-after: avoid; }
+  p { margin: 0 0 2.5mm; }
+  ol, ul { margin: 0 0 3mm; padding-left: 6mm; }
+  li { margin-bottom: 1mm; }
+  table { border-collapse: collapse; width: 100%; margin: 1mm 0 4mm; font-size: 9.5pt; }
+  tr { break-inside: avoid; }
+  .flow { display: flex; flex-direction: column; gap: 1.5mm; background: var(--soft); border-radius: 1.5mm; padding: 2.5mm 3mm; margin: 1mm 0 3mm; font-size: 9pt; }
+  .flow b { display: inline-block; min-width: 14mm; }
+  th, td { border: 1px solid var(--line); padding: 1.5mm 2.5mm; text-align: left; vertical-align: top; }
+  th { background: var(--soft); white-space: nowrap; }
+  code, .k { font-family: "Cascadia Mono", Consolas, monospace; font-size: 9pt; background: var(--soft); padding: 0 1mm; border-radius: 1mm; }
+  pre { font-family: "Cascadia Mono", Consolas, monospace; font-size: 8.8pt; background: var(--soft); padding: 2.5mm 3mm; border-radius: 1.5mm; white-space: pre-wrap; margin: 1mm 0 3mm; }
+  .fig { text-align: center; margin: 2mm 0 4mm; break-inside: avoid; }
+  .fig img { width: 100%; border: 1px solid var(--line); }
+  .fig .cap { color: var(--muted); font-size: 8.5pt; margin-top: 1mm; }
+  .note { border-left: 3px solid var(--accent); background: #fdf3f4; padding: 2mm 3mm; margin: 2mm 0 4mm; break-inside: avoid; }
+  .toc { columns: 2; font-size: 9.5pt; margin-bottom: 4mm; }
+  .toc div { margin-bottom: .8mm; }
+  .page-break { break-before: page; }
+  .foot { color: var(--muted); font-size: 8.5pt; margin-top: 8mm; border-top: 1px solid var(--line); padding-top: 2mm; }
+</style>
+</head>
+<body>
+
+<h1>ysf_pc 取扱説明書</h1>
+<p class="sub">ソフトウェアだけで動く C4FM（YSF）局　2026-11-09 版　／　JG4VMJ</p>
+
+<div class="toc">
+  <div>1. ysf_pc とは</div>
+  <div>2. 動作環境と入れ方</div>
+  <div>3. 画面の説明</div>
+  <div>4. 使い方（接続・受信・送信）</div>
+  <div>5. 受信した通話の保存</div>
+  <div>6. 設定ファイル（ysf_pc.ini）</div>
+  <div>7. 反射器の一覧</div>
+  <div>8. 困ったとき</div>
+  <div>9. 今の版でできないこと</div>
+  <div>10. 試験用の道具（ysf_cli・パロット）</div>
+  <div>11. 注意と連絡先</div>
+</div>
+
+<h2>1. ysf_pc とは</h2>
+<p>無線機も AMBE チップも使わずに、Windows の PC だけで <b>YSF リフレクター</b>（YSFReflector・pYSFReflector・XLX の YSF 入口など、UDP 42000 番）に接続し、<b>DN モード（V/D モード 2）の受信と送信、VW（フルレート）の受信</b>をするアプリです。マイクで話した声を PC の中で AMBE+2 に符号化して送り、届いた声を PC の中で復号してスピーカーから鳴らします。</p>
+<p>WIRES-X のルームの多くは YSF リフレクターとつながっているので、YSF 側に入れば WIRES-X の局とも交信できます。WIRES-X のノード（八重洲の公式システム）には HRI-200 と公式ソフトが必要なため、ysf_pc は直接は接続しません。</p>
+<div class="flow">
+  <div><b>送信</b>マイク → 前処理（低域カット・ゲート・雑音抑圧・自動イコライザー・リミッター）→ AMBE+2 符号化 → インターネット → YSF リフレクター</div>
+  <div><b>受信</b>YSF リフレクター → インターネット → AMBE+2 復号 → 揺れ吸収（適応再生）→ スピーカー</div>
+</div>
+<p>符号化と復号は、同じ作者の ESP32 AMBE サーバーや dstar_pc（D-STAR 版）と同じプログラムを使っています。</p>
+
+<h2>2. 動作環境と入れ方</h2>
+<ul>
+  <li>Windows 10 / 11（64 ビット）。インストールは不要で、追加の DLL も要りません。</li>
+  <li>マイクとスピーカー（ヘッドセットがおすすめ）、インターネット接続。</li>
+  <li>アマチュア無線の免許とコールサイン。</li>
+</ul>
+<ol>
+  <li>フォルダー <code>ysf_pc_2026-11-09</code> を、好きな場所（例：デスクトップ）にそのままコピーします。</li>
+  <li><code>ysf_pc.exe</code> をダブルクリックします。</li>
+  <li>「Windows によって PC が保護されました」と出たら、「詳細情報」→「実行」を押します（署名のないプログラムのため）。</li>
+  <li>マイクが動かないときは、Windows の「設定 → プライバシーとセキュリティ → マイク」で「デスクトップ アプリがマイクにアクセスできるようにする」をオンにします。</li>
+</ol>
+<table>
+  <tr><th style="width:42%">ファイル</th><th>中身</th></tr>
+  <tr><td><code>ysf_pc.exe</code></td><td>画面のある本体</td></tr>
+  <tr><td><code>ysf_pc.ini</code></td><td>設定（最初は JP-XLX296 が選ばれています。6 章）</td></tr>
+  <tr><td><code>hosts\YSFHosts.txt</code></td><td>反射器の一覧（Pi-Star の YSF 一覧、1,668 件）</td></tr>
+  <tr><td><code>ysf_cli.exe</code></td><td>画面のない版（試験用。10 章）</td></tr>
+  <tr><td><code>tools\ysf_parrot.py</code></td><td>試験用のパロット（自分の声が返る反射器。Python が必要）</td></tr>
+  <tr><td><code>ysf_pc_取扱説明書.pdf</code>／<code>ysf_pc_かんたん説明.pdf</code>／<code>はじめに.txt</code></td><td>説明書類</td></tr>
+</table>
+
+<h2>3. 画面の説明</h2>
+<div class="fig"><img src="screen_rx.png" alt="ysf_pc の画面（受信中）"><div class="cap">受信中の画面（試験用のパロットに接続して撮影）</div></div>
+<table>
+  <tr><th style="width:22%">欄</th><th>はたらき</th></tr>
+  <tr><td>反射器の絞り込み</td><td>名前・説明・番号の一部を入れると、下の「反射器」の一覧が絞り込まれます（例 <code>JP-</code>、<code>XLX296</code>、<code>Tokyo</code>）。大文字・小文字は区別しません。</td></tr>
+  <tr><td>反射器</td><td>一覧から選ぶと、ホストとポートが自動で入ります。日本の反射器（JP-）が先頭に並びます。</td></tr>
+  <tr><td>ホスト・ポート</td><td>接続先。一覧にない反射器は、ここに直接入れます（ポートはふつう 42000）。</td></tr>
+  <tr><td>コールサイン</td><td>自局のコールサイン（10 文字まで）。送信の発信者として相手に表示されます。</td></tr>
+  <tr><td>DG-ID</td><td>送信に付ける DG-ID（0〜99。0 は全員向け）。ふつうは 0 のままで構いません。</td></tr>
+  <tr><td>無線機ID</td><td>5 文字の無線機 ID（空なら <code>*****</code>）。ふつうは空で構いません。</td></tr>
+  <tr><td>マイク</td><td>使うマイク。「Windows の既定」か、機器の名前を選びます。</td></tr>
+  <tr><td>受信した通話を保存</td><td>入にすると、通話ごとの WAV を <code>recordings\</code> に残します（5 章）。</td></tr>
+  <tr><td>接続／切断</td><td>反射器につなぐ・切る。接続中は上の欄を変えられません。</td></tr>
+  <tr><td>送信 PTT (F2)</td><td>押すと送信を始め、もう一度押すと終わります。キーボードの <b>F2</b> でも同じです。</td></tr>
+  <tr><td>状態</td><td>未接続／接続しています…／接続中（待受）／<span style="color:#107010">受信中</span>／<span style="color:#c01010">送信中 x 秒</span></td></tr>
+  <tr><td>メーター</td><td>マイク（送信中だけ動く）と受信の音の大きさ（-60〜0 dBFS）。</td></tr>
+  <tr><td>受信中の情報</td><td>相手のコールサイン、経由（相手のゲートウェイ）、方式（DN・VW など）、DG-ID、誤り率。</td></tr>
+  <tr><td>受信履歴</td><td>終わった通話の時刻・コールサイン・経由・方式・長さ（新しいものが上、20 件）。</td></tr>
+  <tr><td>ログ</td><td>接続・受信・送信の記録と警告。困ったときはここを見てください。</td></tr>
+</table>
+
+<h2>4. 使い方</h2>
+<h3>接続する</h3>
+<ol>
+  <li>「反射器の絞り込み」に <code>JP-</code> などを入れ、「反射器」から接続先を選びます。</li>
+  <li>「コールサイン」に自局のコールサインを入れ、「マイク」を選びます。</li>
+  <li>「接続」を押します。ログに <code>linked to …</code> と出て、状態が「接続中（待受）」になれば接続できています。</li>
+</ol>
+<p>接続中は 5 秒ごとに反射器へ確認の信号（ポーリング）を送っています。反射器から 30 秒何も来ないと、自動でつなぎ直します。</p>
+<h3>受信する</h3>
+<p>接続中に誰かが送信すると、自動でスピーカーから鳴ります。状態が「受信中」になり、相手の情報が出ます。終わると受信履歴に残ります。ネットワークの揺れは自動で吸収するので、最初の 0.3 秒ほど遅れて鳴り始めます。</p>
+<h3>送信する</h3>
+<ol>
+  <li>相手が送信していないことを確かめます（受信中に送信すると、受信は打ち切られます）。</li>
+  <li>「送信 PTT (F2)」か <b>F2</b> を押し、状態が赤の「送信中」になったら話します。</li>
+  <li>話し終えたら、もう一度押して送信を終えます。<b>180 秒</b>たつと自動で止まります。</li>
+</ol>
+<div class="note">最初の送信は、自分のコールサインを名乗る程度の短いもので試し、相手から音質の感想をもらうと安心です。マイクのメーターが、声を出したときに半分くらいまで振れるのがちょうどよい大きさです。</div>
+<h3>切断する</h3>
+<p>「切断」を押すと、反射器に切断を知らせてから止まります。窓を閉じても同じです。</p>
+
+<h2>5. 受信した通話の保存</h2>
+<p>「受信した通話を recordings\ に保存」を入にしてから接続すると、プログラムの横の <code>recordings\</code> に、通話ごとに <code>20261108_143721_JA1ABC.wav</code> の形の WAV（8 kHz・16 ビット・モノラル）ができます。音質の確認や、聞き逃した通話の聞き直しに使えます。</p>
+
+<h2>6. 設定ファイル（ysf_pc.ini）</h2>
+<p>画面の値は、閉じるときと接続するときに <code>ysf_pc.ini</code> に保存されます。次の値は画面になく、ini でだけ変えられます（変えるときは ysf_pc を閉じてから、メモ帳で編集します）。</p>
+<table>
+  <tr><th>キー</th><th>意味</th><th>同梱の値</th></tr>
+  <tr><td><code>tune</code></td><td>音質の調整（dstar_pc の「音質の調整」と同じ番号=値）</td><td><code>7=8,21=20,22=50,9=1,8=15</code></td></tr>
+  <tr><td><code>tx_gain_db</code></td><td>送信の音量（dB、整数）。相手から「小さい」と言われたら +3 など</td><td>0</td></tr>
+  <tr><td><code>rx_gain_db</code></td><td>受信の音量（dB、整数）</td><td>0</td></tr>
+</table>
+
+<h2>7. 反射器の一覧</h2>
+<p>一覧は Pi-Star が配っている <code>YSF_Hosts.txt</code>（2026-11-08 の版）を <code>hosts\YSFHosts.txt</code> として入れてあります。新しくしたいときは、<code>http://www.pistar.uk/downloads/YSF_Hosts.txt</code> を取ってきて、その名前で置き換えてください。</p>
+<p>一覧には、止まっている反射器も残っています。選んだ反射器につながらないときは、別の反射器を試してください。2026-11-08 に応答を確かめた日本の例：</p>
+<table>
+  <tr><th>名前</th><th>説明</th><th>ホスト</th></tr>
+  <tr><td>JP-XLX296</td><td>Japan XLX296-F（接続局が多い）</td><td>153.127.50.48</td></tr>
+  <tr><td>JP-YSF172</td><td>SETAGAYA JAPAN</td><td>27.91.233.142</td></tr>
+  <tr><td>JP-XLX109</td><td>XLX109 Fusion</td><td>153.195.218.129</td></tr>
+</table>
+
+<h2>8. 困ったとき</h2>
+<table>
+  <tr><th style="width:24%">症状</th><th>確かめること</th></tr>
+  <tr><td>「connecting …」が続き、つながらない</td><td>反射器が止まっている可能性が高いです。15 秒たつとログに「no answer from the reflector」と出ます。別の反射器を選んでください。ホストとポート（42000）の打ち間違いも確かめます。会社や学校のネットワークでは、UDP が止められていることがあります。</td></tr>
+  <tr><td>受信しても鳴らない</td><td>Windows の音量、既定のスピーカー（ヘッドセットに切り替わっていないか）を確かめます。方式が VD1 の通話は鳴りません（9 章）。</td></tr>
+  <tr><td>送信ボタンが押せない</td><td>「接続中（待受）」になるまで押せません。</td></tr>
+  <tr><td>送信しても相手に聞こえない／小さい</td><td>マイクのメーターが振れているか、マイクの選択（ノート PC の内蔵マイクになっていないか）、Windows のマイクの許可を確かめます。小さいときは <code>tx_gain_db</code> を上げます。</td></tr>
+  <tr><td>音がとぎれる</td><td>Wi-Fi が弱い、ほかのアプリが回線を使っている、などが考えられます。ログの終わりの行の「underruns」が多いときは回線の揺れです。</td></tr>
+  <tr><td>受信の「誤り」が大きい</td><td>相手の電波の状態（相手のゲートウェイまでの区間）によるものです。こちらの設定では直せません。</td></tr>
+</table>
+
+<h2>9. 今の版でできないこと</h2>
+<ul>
+  <li><b>V/D モード 1</b> の通話は、受信履歴に方式つきで出ますが、音声は鳴りません。<b>送信は DN だけ</b>です（VW では送信できません）。</li>
+  <li>WIRES-X のコマンド（ルームの切り替え・ニュースなど）は使えません。接続先は画面で選びます。</li>
+  <li>FCS 反射器には接続できません（YSF 反射器だけ）。</li>
+  <li>符号化を ESP32 AMBE サーバーに任せることはできません（PC の中で符号化します）。</li>
+  <li><b>本物の八重洲の無線機で、こちらの送信がどう聞こえるか、実際の VW の通話がきちんと鳴るかは、まだ十分に確かめていません。</b>聞いた感想をいただけると助かります。</li>
+</ul>
+
+<h2>10. 試験用の道具</h2>
+<h3>ysf_cli.exe（画面のない版）</h3>
+<pre>ysf_cli.exe ホスト コールサイン [--port N] [--dgid N] [--time 秒] [--tx-wav 送るWAV] [--tx-at 秒]
+            [--wav 保存フォルダー] [-n（スピーカーなし）] [--mic N] [--spk N]
+            [--tx-gain dB] [--rx-gain dB]
+ysf_cli.exe -l      （マイクとスピーカーの番号の一覧）</pre>
+<p><code>--tx-wav</code> の WAV（8 kHz・モノラル・16 ビット）は、マイクの代わりに 1 回送られます。</p>
+<h3>パロット（tools\ysf_parrot.py）</h3>
+<p>PC の中だけで動く試験用の反射器です。送信した通話を、終わった 1 秒後にそのまま送り返します。Python 3 が必要です。</p>
+<pre>python tools\ysf_parrot.py --port 42011
+（ysf_pc でホスト 127.0.0.1・ポート 42011 に接続し、送信すると自分の声が返ってくる）</pre>
+
+<h2>11. 注意と連絡先</h2>
+<p>反射器への送信は、無線機を使わない送信であっても、反射器の先でゲートウェイから電波として出ることがあります。免許の範囲と、それぞれの反射器・ゲートウェイの規約を確かめたうえで、ご自身の判断と責任でお使いください。</p>
+<p>AMBE+2 は DVSI 社の技術です。このアプリの符号化・復号は、公開されている mbelib-neo を元にした独自の実装です。</p>
+<p>ysf_pc は個人の制作物で、八重洲無線株式会社とは関係ありません。WIRES-X・System Fusion は同社の製品・サービスの名称です。</p>
+<p>連絡先：JG4VMJ@jarl.com</p>
+
+<div class="foot">ysf_pc 2026-11-09 版。YSF のパケット形式は G4KLX 氏の MMDVMHost・YSFClients と MMDVM_CM を参考にしました。反射器の一覧は Pi-Star（DVRef のデータ）によります。</div>
+</body>
+</html>

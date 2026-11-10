@@ -18,13 +18,15 @@
 
 #include "audio_win.h"
 #include "engine.h"
+#include "telegram.h"
 #include "mic_win.h"
 
 enum {
     ID_NAME = 100, ID_HOST, ID_MODULE, ID_PROTO, ID_CONNECT, ID_MYCALL, ID_SUFFIX, ID_UR, ID_MSG, ID_MIC, ID_SPK,
     ID_TXGAIN, ID_RXGAIN, ID_JITTER, ID_PTT, ID_STATUS, ID_RXINFO, ID_HEARD, ID_LOG,
     ID_SAVEWAV, ID_MODE, ID_COMPORT, ID_RPLAY, ID_RMON, ID_RNET, ID_RADIOSTAT, ID_COMHINT, ID_TUNEBTN, ID_CODER,
-    ID_CODERADDR, ID_SETBTN, ID_SETCLOSE, ID_COMPICK, ID_REFLPICK, ID_REFLHINT, ID_URKIND, ID_TIMER = 1
+    ID_CODERADDR, ID_SETBTN, ID_SETCLOSE, ID_COMPICK, ID_REFLPICK, ID_REFLHINT, ID_URKIND, ID_TGON, ID_TGFILTER,
+    ID_TGTOKEN, ID_TGCHAT, ID_TGOWN, ID_TGTEST, ID_TGREMOTE, ID_TGNOCONF, ID_TIMER = 1
 };
 #define WM_APP_LOG (WM_APP + 1)
 #define WM_APP_HOSTS (WM_APP + 2)   /* the list download finished (wp = files fetched) */
@@ -749,7 +751,7 @@ static void load_settings(void)
     }
     s_ur_kind = GetPrivateProfileIntW(L"station", L"ur_kind", s_ur_rs[0] && s_ur_rs[0] != L'/' ? 1 : 0, s_ini) == 1;
     ini_get(L"message", L"", ID_MSG);
-    ini_get(L"tx_gain_db", L"0", ID_TXGAIN);
+    ini_get(L"tx_gain_db", L"3", ID_TXGAIN);
     ini_get(L"rx_gain_db", L"0", ID_RXGAIN);
     ini_get(L"jitter_ms", L"300", ID_JITTER);
     ini_get(L"encoder_addr", L"192.168.0.100", ID_CODERADDR);
@@ -759,6 +761,18 @@ static void load_settings(void)
     SendMessageW(ctl(ID_MIC), CB_SETCURSEL, GetPrivateProfileIntW(L"station", L"mic", -1, s_ini) + 1, 0);
     SendMessageW(ctl(ID_SPK), CB_SETCURSEL, GetPrivateProfileIntW(L"station", L"speaker", -1, s_ini) + 1, 0);
     tg_set(ctl(ID_SAVEWAV), GetPrivateProfileIntW(L"station", L"save_wav", 0, s_ini) != 0);
+    tg_set(ctl(ID_TGON), GetPrivateProfileIntW(L"telegram", L"on", 0, s_ini) != 0);
+    tg_set(ctl(ID_TGOWN), GetPrivateProfileIntW(L"telegram", L"own_tx", 0, s_ini) != 0);
+    tg_set(ctl(ID_TGREMOTE), GetPrivateProfileIntW(L"telegram", L"remote", 0, s_ini) != 0);
+    tg_set(ctl(ID_TGNOCONF), GetPrivateProfileIntW(L"telegram", L"no_confirm", 0, s_ini) != 0);
+    SendMessageW(ctl(ID_TGFILTER), CB_SETCURSEL, GetPrivateProfileIntW(L"telegram", L"to_me_only", 0, s_ini) != 0, 0);
+    {
+        wchar_t w[130];
+        GetPrivateProfileStringW(L"telegram", L"token", L"", w, 130, s_ini);
+        SetWindowTextW(ctl(ID_TGTOKEN), w);
+        GetPrivateProfileStringW(L"telegram", L"chat_id", L"", w, 130, s_ini);
+        SetWindowTextW(ctl(ID_TGCHAT), w);
+    }
 }
 
 static void save_settings(void)
@@ -787,6 +801,19 @@ static void save_settings(void)
     ini_put_int(L"mic", (int)SendMessageW(ctl(ID_MIC), CB_GETCURSEL, 0, 0) - 1);
     ini_put_int(L"speaker", (int)SendMessageW(ctl(ID_SPK), CB_GETCURSEL, 0, 0) - 1);
     ini_put_int(L"save_wav", tg_get(ctl(ID_SAVEWAV)));
+    {
+        wchar_t w[130];
+        WritePrivateProfileStringW(L"telegram", L"on", tg_get(ctl(ID_TGON)) ? L"1" : L"0", s_ini);
+        WritePrivateProfileStringW(L"telegram", L"own_tx", tg_get(ctl(ID_TGOWN)) ? L"1" : L"0", s_ini);
+        WritePrivateProfileStringW(L"telegram", L"remote", tg_get(ctl(ID_TGREMOTE)) ? L"1" : L"0", s_ini);
+        WritePrivateProfileStringW(L"telegram", L"no_confirm", tg_get(ctl(ID_TGNOCONF)) ? L"1" : L"0", s_ini);
+        WritePrivateProfileStringW(L"telegram", L"to_me_only",
+                                   SendMessageW(ctl(ID_TGFILTER), CB_GETCURSEL, 0, 0) == 1 ? L"1" : L"0", s_ini);
+        GetWindowTextW(ctl(ID_TGTOKEN), w, 130);
+        WritePrivateProfileStringW(L"telegram", L"token", w, s_ini);
+        GetWindowTextW(ctl(ID_TGCHAT), w, 130);
+        WritePrivateProfileStringW(L"telegram", L"chat_id", w, s_ini);
+    }
 }
 
 static void get_a(int id, char *out, int size)
@@ -909,8 +936,12 @@ static void make_summary(summary_t *s)
         swprintf(s->title, 80, L"%ls %ls", name[0] ? name : L"（リフレクター）", mod);
         swprintf(s->sub, 160, L"未接続  ·  リフレクター  ·  %ls  ·  %ls", proto, host[0] ? host : L"ホスト未設定");
     }
-    swprintf(s->row[0], 220, L"%ls%ls%ls%ls%ls", call[0] ? call : L"（コールサイン未設定）", sfx[0] ? L" / " : L"", sfx,
-             msg[0] ? L"   ·   " : L"", msg);
+    swprintf(s->row[0], 220, L"%ls%ls%ls%ls%ls%ls%ls", call[0] ? call : L"（コールサイン未設定）", sfx[0] ? L" / " : L"", sfx,
+             msg[0] ? L"   ·   " : L"", msg,
+             !tg_get(ctl(ID_TGON)) ? L""
+             : SendMessageW(ctl(ID_TGFILTER), CB_GETCURSEL, 0, 0) == 1 ? L"   ·   Telegram（自分あて）"
+                                                                        : L"   ·   Telegram",
+             tg_get(ctl(ID_TGREMOTE)) ? L"   ·   スマホから送信" : L"");
     if (mi == 1) {
         swprintf(s->row[1], 220, L"RS-MS3W が相手（この PC が無線機の役）");
     } else if (!port[0]) {
@@ -1166,6 +1197,37 @@ static void do_connect(void)
         CreateDirectoryW(dir, NULL);
         WideCharToMultiByte(CP_ACP, 0, dir, -1, c.wav_dir, sizeof(c.wav_dir), NULL, NULL);
     }
+    if (tg_get(ctl(ID_TGON)) || tg_get(ctl(ID_TGREMOTE))) {
+        c.tg_no_send = !tg_get(ctl(ID_TGON));
+        c.tg_remote = tg_get(ctl(ID_TGREMOTE));
+        c.tg_no_confirm = tg_get(ctl(ID_TGNOCONF));
+        get_a(ID_TGTOKEN, c.tg_token, sizeof(c.tg_token));
+        get_a(ID_TGCHAT, c.tg_chat, sizeof(c.tg_chat));
+        c.tg_to_me_only = SendMessageW(ctl(ID_TGFILTER), CB_GETCURSEL, 0, 0) == 1;
+        c.tg_own_tx = tg_get(ctl(ID_TGOWN));
+        c.tg_min_ms = (unsigned)GetPrivateProfileIntW(L"telegram", L"min_ms", 1000, s_ini);
+        if (!c.tg_token[0] || !c.tg_chat[0]) {
+            MessageBoxW(s_wnd, L"Telegram へ送るときは、設定の「Bot トークン」と「チャット ID」を入れてください。",
+                        L"dstar_pc", MB_ICONINFORMATION);
+            settings_open();
+            SetFocus(ctl(!c.tg_token[0] ? ID_TGTOKEN : ID_TGCHAT));
+            return;
+        }
+        if (c.tg_remote && !s_tx_warned) {
+            wchar_t warn[600];
+            swprintf(warn, 600,
+                L"「スマホから送信」が入です。Telegram のチャット（設定のチャット ID、あなただけ）から送ったボイスメッセージを、"
+                L"この PC が D-STAR で送信します（%ls）。\n\n"
+                L"無線機を使わない送信を、離れた場所から行うことになります。あなたの免許と JARL などの規約で認められていることを"
+                L"確かめ、あなたの判断と責任で使ってください。\n\n接続しますか？",
+                c.tg_no_confirm ? L"確認なし：届いたらすぐ" : L"スマホの［送信］を押したときだけ");
+            int r = MessageBoxW(s_wnd, warn, L"dstar_pc - 送信の前に", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2);
+            if (r != IDYES) {
+                return;
+            }
+            s_tx_warned = true;
+        }
+    }
     if (!c.refl.mycall[0]) {
         MessageBoxW(s_wnd, L"設定の「自局」にコールサインを入れてください。", L"dstar_pc", MB_ICONINFORMATION);
         settings_open();
@@ -1336,32 +1398,38 @@ typedef struct {
 
 static const tune_param_t TUNE[] = {
     { 0 },  /* heading */
-    { 7, false, 6, -20, 30, L"符号化の前の音量", L"dB（大きいと割れる）" },
+    { 7, false, 8, -20, 30, L"符号化の前の音量", L"dB（大きいと割れる）" },
+    { 27, false, 16, 0, 40, L"声の大きさをそろえる AGC", L"目標 -dBFS（0＝切）" },
+    { 28, false, 24, 0, 40, L"AGC の最大増幅", L"dB" },
+    { 29, false, -6, -20, 20, L"低音（250 Hz 以下）", L"dB（0＝なし）" },
+    { 30, false, 6, -20, 20, L"中音（1.7 kHz 付近）", L"dB（0＝なし）" },
     { 20, true, 1, 0, 1, L"自動イコライザー", L"" },
-    { 21, false, 8, 0, 20, L"イコライザーの最大補正", L"dB" },
-    { 22, false, 100, 0, 100, L"イコライザーの目標", L"0 自分の声…100 他局" },
+    { 21, false, 20, 0, 20, L"イコライザーの最大補正", L"dB" },
+    { 22, false, 50, 0, 100, L"イコライザーの目標", L"0 自分の声…100 他局" },
     { 4, false, 0, 0, 20, L"高音の強調", L"dB" },
     { 9, false, 100, 1, 100, L"エンコーダーの AGC", L"×0.01（100＝なし）" },
     { 0 },
-    { 8, false, 20, 10, 100, L"ゲートが開く強さ", L"×0.1（20＝+6 dB）" },
+    { 8, false, 15, 10, 100, L"ゲートが開く強さ", L"×0.1（20＝+6 dB）" },
     { 10, false, 10, 0, 100, L"ゲートの余韻", L"×20 ms" },
     { 11, true, 1, 0, 1, L"ゲートが閉じたら無音を送る", L"" },
     { 5, true, 1, 0, 1, L"雑音除去を周波数方向にならす", L"" },
     { -1, false, 0, 0, 0, NULL, NULL },  /* heading of the right column */
     { 26, true, 1, 0, 1, L"本物のチップに合わせる", L"" },
+    { 31, false, 2, 0, 2, L"低すぎるピッチ（69 Hz 未満）", L"0 そのまま 1 下限 2 1 オクターブ上" },
+    { 32, false, 1, 0, 1, L"言葉の合間", L"0 無音フレーム 1 チップと同じ小さな雑音" },
     { 6, false, 50, 0, 100, L"スペクトルを時間方向にならす", L"×0.01" },
     { 1, true, 1, 0, 1, L"倍音の振幅をメインローブで求める", L"" },
     { 19, true, 1, 0, 1, L"ピッチを雑音除去の前に探す", L"" },
-    { 2, false, 50, 0, 100, L"有声の判定（上）", L"×0.01" },
-    { 3, false, 30, 0, 100, L"有声の判定（下）", L"×0.01" },
+    { 2, false, 60, 0, 100, L"有声の判定（上）", L"×0.01" },
+    { 3, false, 40, 0, 100, L"有声の判定（下）", L"×0.01" },
     { 13, false, 2, 0, 7, L"有声にする帯域（上）", L"500 Hz 単位" },
     { 14, false, 1, 0, 7, L"有声にする帯域（下）", L"500 Hz 単位" },
-    { 15, true, 1, 0, 1, L"それより上の帯域は無声にする", L"" },
+    { 15, true, 0, 0, 1, L"それより上の帯域は無声にする", L"" },
     { 16, false, 95, 0, 100, L"オクターブ補正の比", L"×0.01（0 しない）" },
     { 18, false, 50, 0, 100, L"オクターブ補正をする強さ", L"×0.01" },
-    { 17, false, 35, 0, 100, L"これより弱いと無声", L"×0.01" },
+    { 17, false, 45, 0, 100, L"これより弱いと無声", L"×0.01" },
     { 23, false, 65, 0, 100, L"小さい音はこれより弱いと無声", L"×0.01（語尾の息）" },
-    { 24, false, 15, 3, 40, L"「小さい音」＝最大より", L"dB 下" },
+    { 24, false, 10, 3, 40, L"「小さい音」＝最大より", L"dB 下" },
 };
 #define TUNE_N        ((int)(sizeof(TUNE) / sizeof(TUNE[0])))
 #define TUNE_CTL      2000             /* control ids: TUNE_CTL + row */
@@ -2280,7 +2348,7 @@ static void settings_open(void)
 static void create_settings(void)
 {
     s_set_wnd = make_window(L"dstar_pc_settings", settings_proc, L"dstar_pc - 設定",
-                            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, 996, 430, s_wnd, CW_USEDEFAULT, 0);
+                            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, 996, 530, s_wnd, CW_USEDEFAULT, 0);
     s_parent = s_set_wnd;
     s_set_cards.n = 0;
 
@@ -2303,6 +2371,26 @@ static void create_settings(void)
     label(L"アドレス", 28, y, 90);
     field(ID_CODERADDR, 122, y, 170, 60, false, false);
     note(L"IP なら Wi-Fi（UDP 2460）、COM5 なら USB。調整の値もそちらへ", 302, y + 1, 176, 32, -1);
+
+    y = card(12, 276, 200, L"Telegram（交信を WAV でスマホへ・スマホから送信）");
+    toggle(ID_TGON, L"Telegram へ送る", 28, y + 2, 170);
+    label(L"送る交信", 210, y, 70);
+    HWND tf = combo(ID_TGFILTER, 284, y, 192, CBS_DROPDOWNLIST);
+    SendMessageW(tf, CB_ADDSTRING, 0, (LPARAM)L"受信をすべて");
+    SendMessageW(tf, CB_ADDSTRING, 0, (LPARAM)L"自分あて（UR＝自局）だけ");
+    SendMessageW(tf, CB_SETCURSEL, 0, 0);
+    y += 40;
+    label(L"Bot トークン", 28, y, 90);
+    HWND tk = field(ID_TGTOKEN, 122, y, 354, 120, false, false);
+    SendMessageW(tk, EM_SETPASSWORDCHAR, L'●', 0);
+    y += 40;
+    label(L"チャット ID", 28, y, 90);
+    field(ID_TGCHAT, 122, y, 120, 60, false, false);
+    toggle(ID_TGOWN, L"自分の送信も", 252, y + 2, 120);
+    button(ID_TGTEST, L"試しに送る", K_BUTTON, 380, y + 1, 96, 30);
+    y += 40;
+    toggle(ID_TGREMOTE, L"スマホから送信（ボイスメッセージ）", 28, y + 2, 260);
+    toggle(ID_TGNOCONF, L"確認なしで送る", 300, y + 2, 176);
 
     /* right column */
     y = card(504, 12, 200, L"音声");
@@ -2343,9 +2431,9 @@ static void create_settings(void)
     toggle(ID_RNET, L"無線機の送信をリフレクターへ", 520, y + 68, 440);
 
     s_cur_bg = C_BG;
-    note(L"接続のしかた・COM ポート・リフレクター・UR は主画面で。変更は次の「接続」から使います（閉じると保存）。", 16, 388,
+    note(L"接続のしかた・COM ポート・リフレクター・UR は主画面で。変更は次の「接続」から使います（閉じると保存）。", 16, 488,
          820, 18, -1);
-    button(ID_SETCLOSE, L"閉じる", K_BUTTON, 854, 380, 130, 36);
+    button(ID_SETCLOSE, L"閉じる", K_BUTTON, 854, 480, 130, 36);
     s_parent = s_wnd;
 }
 
@@ -2423,6 +2511,14 @@ static void handle_command(WPARAM wp, LPARAM lp)
     case ID_TUNEBTN:
         tune_open();
         break;
+    case ID_TGTEST: {                          /* a text message with the fields as they are now */
+        char token[128], chat[64];
+        get_a(ID_TGTOKEN, token, sizeof(token));
+        get_a(ID_TGCHAT, chat, sizeof(chat));
+        engine_log("Telegram: sending a test message ...");
+        tg_send_text(token, chat, "dstar_pc: Telegram test (calls will arrive here as WAV files)", engine_log);
+        break;
+    }
     case ID_PTT:
         toggle_ptt();
         break;

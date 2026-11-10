@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>ysf_pc かんたん説明</title>
+<style>
+  @page { size: A4; margin: 13mm 14mm; }
+  :root { --ink: #1d2230; --muted: #5b6275; --line: #d9dce4; --accent: #c8102e; --soft: #f4f5f8; --ptt: #ffc400; }
+  html, body { height: 100%; }
+  body { font-family: "Yu Gothic UI", "Meiryo", sans-serif; color: var(--ink); background: #fff; font-size: 9.6pt; line-height: 1.55; margin: 0; }
+  .head { display: flex; align-items: baseline; justify-content: space-between; border-bottom: 3px solid var(--ink); padding-bottom: 1.5mm; margin-bottom: 3mm; }
+  h1 { font-size: 22pt; margin: 0; letter-spacing: .02em; }
+  h1 small { font-size: 11pt; font-weight: normal; color: var(--muted); margin-left: 3mm; }
+  .ver { color: var(--muted); font-size: 8.5pt; }
+  .lead { font-size: 10.5pt; margin: 0 0 3mm; }
+  .fig img { width: 100%; border: 1px solid var(--line); display: block; }
+  .cap { color: var(--muted); font-size: 8pt; text-align: right; margin: .8mm 0 3mm; }
+  .steps { display: grid; grid-template-columns: repeat(4, 1fr); gap: 2.5mm; margin-bottom: 3.5mm; }
+  .step { background: var(--soft); border-radius: 2mm; padding: 2.5mm 3mm; }
+  .step .n { display: inline-block; width: 6.5mm; height: 6.5mm; border-radius: 50%; background: var(--ink); color: #fff; text-align: center; line-height: 6.5mm; font-weight: bold; margin-right: 1.5mm; }
+  .step b { font-size: 10.5pt; }
+  .step p { margin: 1.2mm 0 0; }
+  .ptt { background: var(--ptt); padding: 0 1.2mm; border-radius: 1mm; font-weight: bold; }
+  .cols { display: grid; grid-template-columns: 1fr 1fr; gap: 4mm; }
+  h2 { font-size: 11pt; margin: 0 0 1.5mm; border-left: 4px solid var(--ink); padding-left: 2mm; }
+  ul { margin: 0 0 3mm; padding-left: 5mm; }
+  li { margin-bottom: .8mm; }
+  code { font-family: "Cascadia Mono", Consolas, monospace; font-size: 8.6pt; background: var(--soft); padding: 0 1mm; border-radius: 1mm; }
+  .note { border-left: 3px solid var(--accent); background: #fdf3f4; padding: 2mm 3mm; font-size: 8.8pt; margin-top: 1mm; }
+  .foot { color: var(--muted); font-size: 8pt; border-top: 1px solid var(--line); margin-top: 3mm; padding-top: 1.5mm; display: flex; justify-content: space-between; }
+</style>
+</head>
+<body>
+<div class="head">
+  <h1>ysf_pc<small>PC だけで C4FM（YSF）の DN 交信</small></h1>
+  <div class="ver">2026-11-09 版 ／ JG4VMJ</div>
+</div>
+<p class="lead">無線機なし・AMBE チップなしで、Windows の PC から <b>YSF リフレクター</b>に接続して <b>DN モードの受信と送信、VW の受信</b>ができます。WIRES-X のルームの多くは YSF リフレクターとつながっているので、WIRES-X の局とも交信できます。</p>
+
+<div class="fig"><img src="screen_rx.png" alt="ysf_pc の画面"></div>
+<div class="cap">受信中の画面（右に受信履歴とログ）</div>
+
+<div class="steps">
+  <div class="step"><span class="n">1</span><b>起動</b><p>フォルダーをコピーして <code>ysf_pc.exe</code> をダブルクリック。警告が出たら「詳細情報」→「実行」。</p></div>
+  <div class="step"><span class="n">2</span><b>反射器を選ぶ</b><p>絞り込みに <code>JP-</code> と入れ、「反射器」から選ぶ。ホストとポートは自動で入る。</p></div>
+  <div class="step"><span class="n">3</span><b>接続</b><p>コールサインとマイクを選んで「接続」。「接続中（待受）」になれば OK。受信は自動で鳴る。</p></div>
+  <div class="step"><span class="n">4</span><b>送信</b><p><span class="ptt">送信 PTT (F2)</span> か <b>F2</b> で開始、もう一度で終了。180 秒で自動停止。</p></div>
+</div>
+
+<div class="cols">
+  <div>
+    <h2>つながらないとき</h2>
+    <ul>
+      <li>「connecting …」が続く → <b>反射器が止まっている</b>ことが多い。別の反射器へ（例 <code>JP-XLX296</code>・<code>JP-YSF172</code>）。</li>
+      <li>ホスト・ポート（42000）の打ち間違いを確かめる。</li>
+      <li>会社・学校のネットワークは UDP が止められていることがある。</li>
+    </ul>
+    <h2>音のこと</h2>
+    <ul>
+      <li>ヘッドセットがおすすめ。ノート PC は内蔵マイクになっていないか確かめる。</li>
+      <li>マイクが動かない → Windows の「プライバシーとセキュリティ → マイク」で、デスクトップ アプリを許可。</li>
+      <li>声の大きさは、話したときにマイクのメーターが半分くらい振れるのが目安。</li>
+    </ul>
+  </div>
+  <div>
+    <h2>知っておくこと</h2>
+    <ul>
+      <li>送信は <b>DN（V/D モード 2）</b>。受信は <b>DN と VW（フルレート）</b>を再生する。</li>
+      <li>WIRES-X のコマンド（ルーム切り替えなど）は使えない。接続先は画面で選ぶ。</li>
+      <li>「受信した通話を保存」を入にすると、<code>recordings\</code> に WAV が残る。</li>
+      <li>設定は <code>ysf_pc.ini</code>（送受信の音量・音質の調整もここ）。</li>
+      <li>詳しくは <b>ysf_pc_取扱説明書.pdf</b>。</li>
+    </ul>
+    <div class="note">リフレクターへの送信は、その先のゲートウェイから電波で出ることがあります。免許の範囲と各リフレクターの規約を確かめ、ご自身の責任でお使いください。</div>
+  </div>
+</div>
+
+<div class="foot"><span>動作環境：Windows 10 / 11（64 ビット）、インストール不要</span><span>連絡先：JG4VMJ@jarl.com</span></div>
+</body>
+</html>

@@ -7,8 +7,18 @@ project(dstar_pc C RC)
 set(ROOT "${CMAKE_CURRENT_LIST_DIR}/..")
 include("${ROOT}/pc_server/mbelib_neo.cmake")
 
+# libopus 1.4 (xiph.org, BSD) for Telegram voice messages (Ogg Opus), vendor/opus, static, decoder only used
+set(CMAKE_POLICY_VERSION_MINIMUM 3.5)
+set(OPUS_BUILD_TESTING OFF CACHE BOOL "" FORCE)
+set(OPUS_BUILD_PROGRAMS OFF CACHE BOOL "" FORCE)
+set(OPUS_STACK_PROTECTOR OFF CACHE BOOL "" FORCE)
+set(OPUS_FORTIFY_SOURCE OFF CACHE BOOL "" FORCE)
+set(OPUS_INSTALL_PKG_CONFIG_MODULE OFF CACHE BOOL "" FORCE)
+set(OPUS_INSTALL_CMAKE_CONFIG_MODULE OFF CACHE BOOL "" FORCE)
+add_subdirectory(vendor/opus EXCLUDE_FROM_ALL)
+
 add_library(dstar_core STATIC
-    engine.c refl.c vocoder.c mic_win.c itap_host.c
+    engine.c refl.c vocoder.c mic_win.c itap_host.c telegram.c tg_remote.c json.c audio_file.c
     "${ROOT}/vradio/dstar.c" "${ROOT}/vradio/audio_win.c" "${ROOT}/vradio/wav.c"
     "${ROOT}/vradio/itap_radio.c" "${ROOT}/vradio/serial_win.c"
     "${ROOT}/main/ambe_codec.c" "${ROOT}/main/dv3000_protocol.c" "${ROOT}/main/noise_reduce.c")
@@ -16,7 +26,7 @@ target_include_directories(dstar_core PUBLIC "${CMAKE_CURRENT_LIST_DIR}" "${ROOT
                                       PRIVATE "${ROOT}/pc_server/shim" "${ROOT}/main")
 # ESP_PLATFORM: the firmware's tuned encoder path, ESP-IDF headers from pc_server/shim (as in pc_server).
 target_compile_definitions(dstar_core PRIVATE ESP_PLATFORM=1 _USE_MATH_DEFINES _CRT_SECURE_NO_WARNINGS)
-target_link_libraries(dstar_core PUBLIC mbelib_neo ws2_32 winmm)
+target_link_libraries(dstar_core PUBLIC mbelib_neo opus ws2_32 winmm winhttp)
 
 add_executable(dstar_cli cli_main.c)
 target_link_libraries(dstar_cli PRIVATE dstar_core)
