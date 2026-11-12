@@ -5,6 +5,18 @@
 * もう一方の系統:ESP32-S3 は `Desktop\ambe_wifi_s3`(ブランチ `s3`)
 * 書き込んだ版にはタグ `esp32-YYYY.MM.DD` を付けます。戻すときは `git checkout esp32-YYYY.MM.DD`。
 
+## VERSION DX（2026-11-12、ブランチ `dx`、フォルダー `Desktop\ambe_wifi_dx`。ビルドのみ確認、実機には未書き込み）
+VERSION 2 に、VERSION 1 の音質の調整と Telegram を付けた豪華版。
+* 調整：前処理（`main/audio_pre.c`）の値をすべて、DV3000 の独自命令 F2 で変えられる（低域カット・雑音抑圧・
+  ゲートの入切も）。dstar_pc の「調整」の窓、`dstar_cli --tune`、ESP32 でも同じ（docs/PROTOCOL.md）
+* 符号化器：mbelib-neo 2.6.8 の `ambe3600x2400_enc.c` に、低すぎるピッチの扱い・有声になりやすさ・有声にできる帯域・
+  スペクトルの時間方向の平滑化を足した（F2 31・40・41・42）。言葉の合間を本物のチップと同じフレームにする
+  （F2 32）と、無音フレームを送る（F2 11）は `main/dv3000_protocol.c` と `main/ambe_codec.c`
+* 既定の値は VERSION 2 と同じ。確認：録音 2 本で、送る AMBE が VERSION 2 と全フレーム一致。値を変えると出力が変わる
+  ことも各項目で確認
+* Telegram：交信を WAV でスマホへ・スマホから送信を、VERSION 1 から戻した（libopus も）。手元の偽のサーバーへの送信で確認
+* ESP32（無印）のファームウェアもビルドが通る（F2 に答える）。**実機での処理時間と音は未確認**
+
 ## VERSION 2（2026-11-11、ブランチ `v2`。ビルドのみ確認、実機には未書き込み）
 AMBE の変換を、jcmerg/tcd-mbelib-neo-plugin（1.2.1）と同じ **無改造の mbelib-neo 2.6.8** に載せ替え、ソフトを簡略化。
 * `components/mbelib_neo/vendor/mbelib-neo`：公開版 2.6.8 の配布ファイルそのまま（改造なし）。ESP32 で必要な違い

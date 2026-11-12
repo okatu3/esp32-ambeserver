@@ -74,6 +74,24 @@
  */
 #define AMBE2400_ENC_MAG_SCALE 1.02f
 
+/*
+ * dstar_pc VERSION DX additions (local change to mbelib-neo 2.6.8, tunable with the DV3000 private command F2 in
+ * main/dv3000_protocol.c). With these defaults the encoder codes exactly as the unmodified 2.6.8.
+ *   mbe_dx_b0_cap          pitch codes 120..123 (below ~69 Hz; a real AMBE-3000 uses 120 only for pauses):
+ *                          0 as 2.6.8, 1 at most 119, 2 an octave up                                  (F2 31)
+ *   mbe_dx_voicing_scale   factor on the voicing threshold of each 500 Hz column: above 1 more voiced (F2 40)
+ *   mbe_dx_voiced_bits     the 1 kHz voicing bits that may be voiced, from the bottom, 4 = all        (F2 41)
+ *   mbe_dx_smooth          spectral smoothing over time in the log2 domain, 0 = none; not across onsets
+ *                          or changes over 6 dB                                                       (F2 42)
+ * One encoder (stream) at a time: the smoothing history is a static.
+ */
+int mbe_dx_b0_cap = 0;
+float mbe_dx_voicing_scale = 1.0f;
+int mbe_dx_voiced_bits = 4;
+float mbe_dx_smooth = 0.0f;
+static float dx_prev_a[MBE_ANALYSIS_HARMONICS + 2];   /* previous frame's log2 magnitudes, by harmonic */
+static float dx_prev_f0;                             /* its fundamental, 0 = none */
+
 /* Caller-owned encoder state: one context per stream. The analysis tables
  * are computed once at allocation and kept across resets. */
 struct mbe_ambe2400_encoder {
@@ -109,6 +127,7 @@ mbe_ambe2400EncoderReset(mbe_ambe2400_encoder* enc) {
     }
     mbe_encoder_frontend_reset(&enc->fe);
     mbe_tone_tracker_reset(&enc->tones);
+    dx_prev_f0 = 0.0f;
 }
 
 mbe_ambe2400_encoder*
@@ -138,6 +157,14 @@ ambe2400_enc_quantize_pitch(struct ambe_enc_frame* q, float f0) {
     q->b[0] = (int)lroundf(((MBE_AMBE2400_LOG2_F0_OFFSET - log2f(f0)) / MBE_AMBE2400_LOG2_F0_SLOPE) - 0.5f);
     if (q->b[0] < 0) {
         q->b[0] = 0;
+    }
+    if (mbe_dx_b0_cap == 1 && q->b[0] > 119) {
+        q->b[0] = 119;
+    } else if (mbe_dx_b0_cap == 2 && q->b[0] > 119) {   /* an octave error downwards: code the octave above */
+        q->b[0] = (int)lroundf(((MBE_AMBE2400_LOG2_F0_OFFSET - log2f(2.0f * f0)) / MBE_AMBE2400_LOG2_F0_SLOPE) - 0.5f);
+        if (q->b[0] > 119) {
+            q->b[0] = 119;
+        }
     }
     /* DVSI's encoder sends no voice frame above b0 123, and its decoder plays 125 as a lost frame. */
     if (q->b[0] > MBE_AMBE2400_MAX_VOICE_B0) {
@@ -201,7 +228,7 @@ ambe2400_enc_voicing(struct ambe_enc_frame* q, const struct mbe_analysis_state* 
         const float threshold = mbe_analysis_column_threshold(state, res, k + 1);
         lv[k] = mbe_analysis_noise_dominated(band_energy[k], noise[k], noise_error[k])
                     ? 0.0f
-                    : ambe2400_enc_soft_voicing(energy[k], error[k], threshold);
+                    : ambe2400_enc_soft_voicing(energy[k], error[k], threshold * mbe_dx_voicing_scale);
     }
     q->b[1] = 0;
     for (int bit = 0; bit < 4; bit++) {
@@ -210,7 +237,7 @@ ambe2400_enc_voicing(struct ambe_enc_frame* q, const struct mbe_analysis_state* 
         float voiced_cost =
             (energy[c0] * (1.0f - lv[c0]) * (1.0f - lv[c0])) + (energy[c1] * (1.0f - lv[c1]) * (1.0f - lv[c1]));
         float unvoiced_cost = (energy[c0] * lv[c0] * lv[c0]) + (energy[c1] * lv[c1] * lv[c1]);
-        int voiced = (energy[c0] + energy[c1] > 0.0f) && (voiced_cost < unvoiced_cost);
+        int voiced = (energy[c0] + energy[c1] > 0.0f) && (voiced_cost < unvoiced_cost) && bit < mbe_dx_voiced_bits;
         columns[c0] = (unsigned char)voiced;
         columns[c1] = (unsigned char)voiced;
         q->b[1] |= voiced << (3 - bit);
@@ -222,6 +249,24 @@ ambe2400_enc_magnitudes(struct ambe_enc_frame* q, const struct mbe_analysis_resu
     for (int l = 1; l <= q->L; l++) {
         q->a[l] = log2f((res->magnitude[l] * AMBE2400_ENC_MAG_SCALE) + 1e-12f);
     }
+    if (mbe_dx_smooth > 0.0f && dx_prev_f0 > 0.0f) {
+        /* the previous spectrum at this frame's harmonic frequencies (linear between its harmonics) */
+        for (int l = 1; l <= q->L; l++) {
+            float k = (float)l * q->f0q / dx_prev_f0;
+            int k0 = (int)k;
+            if (k0 < 1 || k0 >= MBE_ANALYSIS_HARMONICS || dx_prev_a[k0 + 1] < -50.0f) {
+                continue;
+            }
+            float prev = dx_prev_a[k0] + (k - (float)k0) * (dx_prev_a[k0 + 1] - dx_prev_a[k0]);
+            if (fabsf(q->a[l] - prev) < 1.0f) {   /* not across onsets or changes over 6 dB */
+                q->a[l] = mbe_dx_smooth * prev + (1.0f - mbe_dx_smooth) * q->a[l];
+            }
+        }
+    }
+    for (int l = 0; l < MBE_ANALYSIS_HARMONICS + 2; l++) {
+        dx_prev_a[l] = (l >= 1 && l <= q->L) ? q->a[l] : -99.0f;
+    }
+    dx_prev_f0 = q->f0q;
     ambe_enc_mean_amplitude(q);
 }
 

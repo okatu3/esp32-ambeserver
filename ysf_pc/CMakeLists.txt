@@ -10,7 +10,8 @@ add_library(ysf_core STATIC
     ysf.c ysf_engine.c
     "${ROOT}/dstar_pc/vocoder.c" "${ROOT}/dstar_pc/mic_win.c"
     "${ROOT}/vradio/audio_win.c" "${ROOT}/vradio/wav.c" "${ROOT}/vradio/serial_win.c"
-    "${ROOT}/main/ambe_codec.c" "${ROOT}/main/audio_pre.c" "${ROOT}/main/noise_reduce.c")
+    "${ROOT}/main/ambe_codec.c" "${ROOT}/main/dv3000_protocol.c" "${ROOT}/main/audio_pre.c"
+    "${ROOT}/main/noise_reduce.c")
 target_include_directories(ysf_core PUBLIC "${CMAKE_CURRENT_LIST_DIR}" "${ROOT}/dstar_pc" "${ROOT}/vradio" "${ROOT}/main")
 target_compile_definitions(ysf_core PRIVATE _USE_MATH_DEFINES _CRT_SECURE_NO_WARNINGS)
 target_link_libraries(ysf_core PUBLIC mbelib_neo ws2_32 winmm)

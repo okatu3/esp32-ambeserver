@@ -1,6 +1,6 @@
 /* DV3000 (AMBE-3000R) packet protocol for D-STAR: audio packets are encoded, AMBE packets decoded, by an
- * unmodified mbelib-neo (ambe_codec.c). In front of the encoder: the gain the host sets with PKT_GAIN, then
- * VERSION 1's audio processing with fixed values (audio_pre.c). */
+ * mbelib-neo 2.6.8 (ambe_codec.c). In front of the encoder: the gain the host sets with PKT_GAIN, then VERSION
+ * 1's audio processing (audio_pre.c). VERSION DX: every value of both is tunable with the private command F2. */
 #include "dv3000_protocol.h"
 
 #include <math.h>
@@ -24,6 +24,12 @@
 #define CTRL_GETCFG       0x36   /* PKT_GETCFG (BlueDV sends it every 5 s as a keepalive) */
 #define CTRL_READCFG      0x37   /* PKT_READCFG (BlueDV sends it once after a transmission) */
 #define CTRL_READY        0x39
+#define CTRL_DBG_PARAM    0xF2   /* private: F2 <id> <int16 value, big endian> sets one tuning value, answer F2 00 */
+
+/* Pauses (the gate closed), F2 ids 11 and 32: 0 / 0 = the zeros are encoded as they are (VERSION 2); 32 = 1 the
+ * pause frame of a real AMBE-3000 (b0 120, soft noise); 11 = 1 the standard D-STAR silence frame. */
+static bool s_pause_chip;
+static bool s_pause_silence;
 
 #define DSTAR_BLOCK       9
 #define AUDIO_SAMPLES     160
@@ -141,6 +147,23 @@ static void handle_control(const uint8_t *p, size_t n)
         }
         break;
 
+    case CTRL_DBG_PARAM:
+        /* ids: audio_pre.h (audio processing), ambe_codec.h (encoder), 11 and 32 here; the values stay until
+         * changed (a reset keeps them), unknown ids are ignored */
+        if (n == 4) {
+            int v = (int16_t)(((uint16_t)p[2] << 8) | p[3]);
+            if (p[1] == 11) {
+                s_pause_silence = v != 0;
+            } else if (p[1] == 32) {
+                s_pause_chip = v != 0;
+            } else if (!audio_pre_set(p[1], v) && !ambe_codec_tune(p[1], v)) {
+                DV_LOGW("F2: unknown id %u", (unsigned)p[1]);
+            }
+            static const uint8_t ok = 0x00;
+            send_control(CTRL_DBG_PARAM, &ok, 1);
+        }
+        break;
+
     case CTRL_RESET:
     case CTRL_RESETSOFTCFG:
         s_in_gain = s_out_gain = 1.0f;
@@ -209,10 +232,19 @@ static void handle_audio(const uint8_t *p, size_t n)
     for (int i = 0; i < AUDIO_SAMPLES; ++i) {
         pcm[i] = scale_sample((int16_t)(((uint16_t)p[2 + i * 2] << 8) | p[3 + i * 2]), s_in_gain);
     }
-    audio_pre_process(pcm);                 /* a pause comes out as zeros: the encoder codes it as it sees fit */
+    bool open = audio_pre_process(pcm);     /* a pause comes out as zeros */
 
     uint8_t ambe[DSTAR_BLOCK];
-    if (!ambe_encode_dstar(pcm, ambe)) {
+    bool ok;
+    if (!open && s_pause_silence) {
+        ok = ambe_encode_dstar(pcm, ambe);  /* (the encoder follows the gap) */
+        memcpy(ambe, ambe_codec_is_2450() ? ambe_codec_silence() : DSTAR_SILENCE, DSTAR_BLOCK);
+    } else if (!open && s_pause_chip && !ambe_codec_is_2450()) {
+        ok = ambe_encode_pause(pcm, ambe);
+    } else {
+        ok = ambe_encode_dstar(pcm, ambe);
+    }
+    if (!ok) {
         memcpy(ambe, ambe_codec_is_2450() ? ambe_codec_silence() : DSTAR_SILENCE, DSTAR_BLOCK);   /* always answer */
     }
     int32_t us = (int32_t)(NOW_US() - t0);
@@ -261,6 +293,16 @@ void dv3000_protocol_init(dv3000_tx_fn tx_fn)
     s_tx = tx_fn;
     s_packet_len = 0;
     audio_pre_init();
+}
+
+float dv3000_protocol_noise_floor(const int16_t *pcm, size_t frames)
+{
+    return audio_pre_noise_floor(pcm, frames);
+}
+
+void dv3000_protocol_seed_noise(const int16_t *pcm, size_t frames)
+{
+    audio_pre_seed_noise(pcm, frames);
 }
 
 void dv3000_protocol_reset_stream(void)

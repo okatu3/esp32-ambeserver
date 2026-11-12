@@ -2,7 +2,7 @@
  * Settings are kept in dstar_pc.ini next to the program. F2 toggles PTT like the button.
  * Look: a dark theme drawn over the standard Windows controls, after a radio's display - the main window shows a
  * black panel with what we are linked to in green, the connection fields, last heard, the log, the yellow PTT key
- * and the meters; every other setting is in the 設定 window. */
+ * and the meters; every other setting is in the 設定 window, the encoder tuning in its own (調整). */
 #define WIN32_LEAN_AND_MEAN
 #define UNICODE
 #define _UNICODE
@@ -20,14 +20,15 @@
 #include "audio_win.h"
 #include "engine.h"
 #include "version.h"
+#include "telegram.h"
 #include "mic_win.h"
 
 enum {
     ID_NAME = 100, ID_HOST, ID_MODULE, ID_PROTO, ID_CONNECT, ID_MYCALL, ID_SUFFIX, ID_UR, ID_MSG, ID_MIC, ID_SPK,
     ID_TXGAIN, ID_RXGAIN, ID_JITTER, ID_PTT, ID_STATUS, ID_RXINFO, ID_HEARD, ID_LOG,
-    ID_SAVEWAV, ID_MODE, ID_COMPORT, ID_RPLAY, ID_RMON, ID_RNET, ID_RADIOSTAT, ID_COMHINT, ID_CODER,
-    ID_CODERADDR, ID_SETBTN, ID_SETCLOSE, ID_COMPICK, ID_REFLPICK, ID_REFLHINT, ID_URKIND,
-    ID_TIMER = 1
+    ID_SAVEWAV, ID_MODE, ID_COMPORT, ID_RPLAY, ID_RMON, ID_RNET, ID_RADIOSTAT, ID_COMHINT, ID_TUNEBTN, ID_CODER,
+    ID_CODERADDR, ID_SETBTN, ID_SETCLOSE, ID_COMPICK, ID_REFLPICK, ID_REFLHINT, ID_URKIND, ID_TGON, ID_TGFILTER,
+    ID_TGTOKEN, ID_TGCHAT, ID_TGOWN, ID_TGTEST, ID_TGREMOTE, ID_TGNOCONF, ID_TIMER = 1
 };
 #define WM_APP_LOG (WM_APP + 1)
 #define WM_APP_HOSTS (WM_APP + 2)   /* the list download finished (wp = files fetched) */
@@ -39,6 +40,7 @@ static wchar_t s_ini[MAX_PATH];
 static bool s_connected, s_tx_warned;
 static int s_heard_shown = -1;
 static char s_heard_top[32];
+static char s_tune[256];           /* encoder tuning that differs from the defaults (tuning window) */
 static bool s_loading;             /* settings being filled in: no auto-fill, hints or completion */
 
 static int S(int v)
@@ -757,6 +759,11 @@ static void load_settings(void)
 {
     GetPrivateProfileStringW(L"station", L"com_port", L"COM21", s_port_rs, 300, s_ini);
     GetPrivateProfileStringW(L"station", L"radio_port", L"", s_port_radio, 300, s_ini);
+    {
+        wchar_t w[256];
+        GetPrivateProfileStringW(L"station", L"tune", L"", w, 256, s_ini);
+        WideCharToMultiByte(CP_ACP, 0, w, -1, s_tune, sizeof(s_tune), NULL, NULL);
+    }
     tg_set(ctl(ID_RPLAY), GetPrivateProfileIntW(L"station", L"radio_play", 1, s_ini) != 0);
     tg_set(ctl(ID_RMON), GetPrivateProfileIntW(L"station", L"radio_monitor", 0, s_ini) != 0);
     tg_set(ctl(ID_RNET), GetPrivateProfileIntW(L"station", L"radio_net", 1, s_ini) != 0);
@@ -781,6 +788,18 @@ static void load_settings(void)
     SendMessageW(ctl(ID_MIC), CB_SETCURSEL, GetPrivateProfileIntW(L"station", L"mic", -1, s_ini) + 1, 0);
     SendMessageW(ctl(ID_SPK), CB_SETCURSEL, GetPrivateProfileIntW(L"station", L"speaker", -1, s_ini) + 1, 0);
     tg_set(ctl(ID_SAVEWAV), GetPrivateProfileIntW(L"station", L"save_wav", 0, s_ini) != 0);
+    tg_set(ctl(ID_TGON), GetPrivateProfileIntW(L"telegram", L"on", 0, s_ini) != 0);
+    tg_set(ctl(ID_TGOWN), GetPrivateProfileIntW(L"telegram", L"own_tx", 0, s_ini) != 0);
+    tg_set(ctl(ID_TGREMOTE), GetPrivateProfileIntW(L"telegram", L"remote", 0, s_ini) != 0);
+    tg_set(ctl(ID_TGNOCONF), GetPrivateProfileIntW(L"telegram", L"no_confirm", 0, s_ini) != 0);
+    SendMessageW(ctl(ID_TGFILTER), CB_SETCURSEL, GetPrivateProfileIntW(L"telegram", L"to_me_only", 0, s_ini) != 0, 0);
+    {
+        wchar_t w[130];
+        GetPrivateProfileStringW(L"telegram", L"token", L"", w, 130, s_ini);
+        SetWindowTextW(ctl(ID_TGTOKEN), w);
+        GetPrivateProfileStringW(L"telegram", L"chat_id", L"", w, 130, s_ini);
+        SetWindowTextW(ctl(ID_TGCHAT), w);
+    }
 }
 
 static void save_settings(void)
@@ -809,6 +828,19 @@ static void save_settings(void)
     ini_put_int(L"mic", (int)SendMessageW(ctl(ID_MIC), CB_GETCURSEL, 0, 0) - 1);
     ini_put_int(L"speaker", (int)SendMessageW(ctl(ID_SPK), CB_GETCURSEL, 0, 0) - 1);
     ini_put_int(L"save_wav", tg_get(ctl(ID_SAVEWAV)));
+    {
+        wchar_t w[130];
+        WritePrivateProfileStringW(L"telegram", L"on", tg_get(ctl(ID_TGON)) ? L"1" : L"0", s_ini);
+        WritePrivateProfileStringW(L"telegram", L"own_tx", tg_get(ctl(ID_TGOWN)) ? L"1" : L"0", s_ini);
+        WritePrivateProfileStringW(L"telegram", L"remote", tg_get(ctl(ID_TGREMOTE)) ? L"1" : L"0", s_ini);
+        WritePrivateProfileStringW(L"telegram", L"no_confirm", tg_get(ctl(ID_TGNOCONF)) ? L"1" : L"0", s_ini);
+        WritePrivateProfileStringW(L"telegram", L"to_me_only",
+                                   SendMessageW(ctl(ID_TGFILTER), CB_GETCURSEL, 0, 0) == 1 ? L"1" : L"0", s_ini);
+        GetWindowTextW(ctl(ID_TGTOKEN), w, 130);
+        WritePrivateProfileStringW(L"telegram", L"token", w, s_ini);
+        GetWindowTextW(ctl(ID_TGCHAT), w, 130);
+        WritePrivateProfileStringW(L"telegram", L"chat_id", w, s_ini);
+    }
 }
 
 static void get_a(int id, char *out, int size)
@@ -905,7 +937,7 @@ typedef struct {
     bool live;                               /* connected: the panel is lit */
     wchar_t label[16], title[80], sub[160];  /* the display panel */
     wchar_t row[3][80];                      /* station card: callsign, radio, encoder */
-    wchar_t detail[3][220];                  /* level card: message, radio options */
+    wchar_t detail[4][220];                  /* level card: message, radio options, Telegram, tuning */
 } summary_t;
 static summary_t s_sum;
 static int s_mic_pos, s_rx_pos;            /* meters, 0..60 */
@@ -978,6 +1010,13 @@ static void make_summary(summary_t *s)
         bool play = tg_get(ctl(ID_RPLAY)), mon = tg_get(ctl(ID_RMON)), net = tg_get(ctl(ID_RNET));
         swprintf(s->detail[1], 220, L"無線機  %ls%ls%ls%ls", play ? L"受信を鳴らす　" : L"", mon ? L"自分の送信も　" : L"",
                  net ? L"送信をリフレクターへ" : L"", play || mon || net ? L"" : L"つなぐだけ");
+    }
+    swprintf(s->detail[3], 220, L"調整  %ls%hs", s_tune[0] ? L"既定から変更  " : L"既定のまま", s_tune);   /* (ASCII) */
+    if (tg_get(ctl(ID_TGON)) || tg_get(ctl(ID_TGREMOTE))) {
+        swprintf(s->detail[2], 220, L"Telegram  %ls%ls",
+                 !tg_get(ctl(ID_TGON)) ? L""
+                 : SendMessageW(ctl(ID_TGFILTER), CB_GETCURSEL, 0, 0) == 1 ? L"交信を送る（自分あて）　" : L"交信を送る　",
+                 tg_get(ctl(ID_TGREMOTE)) ? L"スマホから送信" : L"");
     }
 }
 
@@ -1060,7 +1099,7 @@ static void main_extra(HDC dc)
     }
     caps_at(dc, C_LABEL, HEARD_R.left + 16, HEARD_R.top, 200, L"LAST HEARD");
     int dy = HEARD_R.bottom + 8;
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < 4; ++i) {
         if (!s_sum.detail[i][0] || dy > LEVEL_R.bottom - 22) {
             continue;
         }
@@ -1247,6 +1286,7 @@ static void do_connect(void)
     if (mi != 1) {
         get_port(ID_COMPORT, c.radio_port, sizeof(c.radio_port));     /* the radio (ID-31 ...) */
     }
+    snprintf(c.tune, sizeof(c.tune), "%s", s_tune);
     if (SendMessageW(ctl(ID_CODER), CB_GETCURSEL, 0, 0) == 1) {     /* encoding on the ESP32 */
         get_a(ID_CODERADDR, c.vocoder, sizeof(c.vocoder));
         if (!c.vocoder[0]) {
@@ -1286,6 +1326,37 @@ static void do_connect(void)
         wcscpy(slash ? slash + 1 : dir, L"recordings");
         CreateDirectoryW(dir, NULL);
         WideCharToMultiByte(CP_ACP, 0, dir, -1, c.wav_dir, sizeof(c.wav_dir), NULL, NULL);
+    }
+    if (tg_get(ctl(ID_TGON)) || tg_get(ctl(ID_TGREMOTE))) {
+        c.tg_no_send = !tg_get(ctl(ID_TGON));
+        c.tg_remote = tg_get(ctl(ID_TGREMOTE));
+        c.tg_no_confirm = tg_get(ctl(ID_TGNOCONF));
+        get_a(ID_TGTOKEN, c.tg_token, sizeof(c.tg_token));
+        get_a(ID_TGCHAT, c.tg_chat, sizeof(c.tg_chat));
+        c.tg_to_me_only = SendMessageW(ctl(ID_TGFILTER), CB_GETCURSEL, 0, 0) == 1;
+        c.tg_own_tx = tg_get(ctl(ID_TGOWN));
+        c.tg_min_ms = (unsigned)GetPrivateProfileIntW(L"telegram", L"min_ms", 1000, s_ini);
+        if (!c.tg_token[0] || !c.tg_chat[0]) {
+            MessageBoxW(s_wnd, L"Telegram へ送るときは、設定の「Bot トークン」と「チャット ID」を入れてください。",
+                        L"dstar_pc", MB_ICONINFORMATION);
+            settings_open();
+            SetFocus(ctl(!c.tg_token[0] ? ID_TGTOKEN : ID_TGCHAT));
+            return;
+        }
+        if (c.tg_remote && !s_tx_warned) {
+            wchar_t warn[600];
+            swprintf(warn, 600,
+                L"「スマホから送信」が入です。Telegram のチャット（設定のチャット ID、あなただけ）から送ったボイスメッセージを、"
+                L"この PC が D-STAR で送信します（%ls）。\n\n"
+                L"無線機を使わない送信を、離れた場所から行うことになります。あなたの免許と JARL などの規約で認められていることを"
+                L"確かめ、あなたの判断と責任で使ってください。\n\n接続しますか？",
+                c.tg_no_confirm ? L"確認なし：届いたらすぐ" : L"スマホの［送信］を押したときだけ");
+            int r = MessageBoxW(s_wnd, warn, L"dstar_pc - 送信の前に", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2);
+            if (r != IDYES) {
+                return;
+            }
+            s_tx_warned = true;
+        }
     }
     if (!c.refl.mycall[0]) {
         MessageBoxW(s_wnd, L"設定の「自局」にコールサインを入れてください。", L"dstar_pc", MB_ICONINFORMATION);
@@ -1443,6 +1514,281 @@ static void toggle_ptt(void)
         s_tx_warned = true;
     }
     engine_set_ptt(true);
+}
+
+/* ------------------------------------------------------------------ encoder tuning window */
+/* One row per DV3000 F2 tuning id (main/dv3000_protocol.c handle_control, main/audio_pre.h, main/ambe_codec.h).
+ * Defaults are the values VERSION DX starts with - VERSION 2's sound: V2's fixed audio processing and mbelib-neo
+ * 2.6.8 unchanged. Changes take effect only with 確定: then the values differing from the defaults are kept in
+ * s_tune (dstar_pc.ini "tune", same form as dstar_cli --tune) and, while connected, all values are sent to the
+ * encoder at once. */
+typedef struct {
+    int id;
+    bool toggle;
+    int def, min, max;
+    const wchar_t *name, *hint;
+} tune_param_t;
+
+static const tune_param_t TUNE[] = {
+    { 0 },  /* heading */
+    { 27, false, 16, 0, 40, L"声の大きさをそろえる AGC", L"目標 -dBFS（0＝切）" },
+    { 28, false, 24, 0, 40, L"AGC の最大増幅", L"dB" },
+    { 7, false, 8, -20, 30, L"AGC が切のときの音量", L"dB" },
+    { 29, false, -6, -20, 20, L"低音（250 Hz 以下）", L"dB（0＝なし）" },
+    { 30, false, 6, -20, 20, L"中音（1.7 kHz 付近）", L"dB（0＝なし）" },
+    { 4, false, 0, 0, 20, L"高音（1.5 kHz 以上）", L"dB（0＝なし）" },
+    { 20, true, 1, 0, 1, L"自動イコライザー", L"" },
+    { 21, false, 20, 0, 20, L"イコライザーの最大補正", L"dB" },
+    { 22, false, 50, 0, 100, L"イコライザーの目標", L"0 自分の声…100 他局" },
+    { 0 },
+    { 34, true, 1, 0, 1, L"低域カット（150 Hz）", L"" },
+    { 33, true, 1, 0, 1, L"雑音抑圧", L"" },
+    { 5, true, 1, 0, 1, L"雑音抑圧を周波数方向にならす", L"" },
+    { 35, true, 1, 0, 1, L"ノイズゲート", L"" },
+    { 8, false, 15, 10, 100, L"ゲートが開く強さ", L"×0.1（20＝+6 dB）" },
+    { 10, false, 10, 0, 100, L"ゲートの余韻", L"×20 ms" },
+    { -1, false, 0, 0, 0, NULL, NULL },  /* heading of the right column */
+    { 32, true, 0, 0, 1, L"言葉の合間をチップと同じにする", L"" },
+    { 11, true, 0, 0, 1, L"言葉の合間に無音フレームを送る", L"" },
+    { 31, false, 0, 0, 2, L"低すぎるピッチ（69 Hz 未満）", L"1 下限 2 倍" },
+    { 40, false, 100, 25, 400, L"有声になりやすさ", L"×0.01" },
+    { 41, false, 4, 0, 4, L"有声にできる帯域", L"1 kHz 単位" },
+    { 42, false, 0, 0, 90, L"スペクトルを時間方向にならす", L"×0.01（0＝なし）" },
+};
+#define TUNE_N        ((int)(sizeof(TUNE) / sizeof(TUNE[0])))
+#define TUNE_CTL      2000             /* control ids: TUNE_CTL + row */
+#define ID_TUNE_RESET 1990
+#define TUNE_ROW      34
+static const wchar_t *const TUNE_HEADINGS[] = { L"音の大きさ・音色", L"低域・雑音・ゲート", L"符号化器（mbelib-neo 2.6.8 への追加）" };
+
+static HWND s_tune_wnd;
+static card_set_t s_tune_cards;
+
+/* s_tune -> one value per row (defaults for the rest) */
+static void tune_values(int v[TUNE_N])
+{
+    for (int i = 0; i < TUNE_N; ++i) {
+        v[i] = TUNE[i].def;
+    }
+    const char *p = s_tune;
+    int id, value, used;
+    while (*p) {
+        while (*p == ' ' || *p == ',' || *p == ';') {
+            ++p;
+        }
+        if (sscanf(p, "%d = %d%n", &id, &value, &used) != 2) {
+            break;
+        }
+        for (int i = 0; i < TUNE_N; ++i) {
+            if (TUNE[i].id == id && id > 0) {
+                v[i] = value;
+            }
+        }
+        p += used;
+    }
+}
+
+static void tune_summary(void)
+{
+    update_status();                           /* the 符号化 card shows the tuning */
+}
+
+static void tune_show(const int v[TUNE_N])
+{
+    for (int i = 0; i < TUNE_N; ++i) {
+        HWND c = GetDlgItem(s_tune_wnd, TUNE_CTL + i);
+        if (TUNE[i].id <= 0 || !c) {
+            continue;
+        }
+        if (TUNE[i].toggle) {
+            tg_set(c, v[i] != 0);
+        } else {
+            wchar_t b[16];
+            swprintf(b, 16, L"%d", v[i]);
+            SetWindowTextW(c, b);
+        }
+    }
+}
+
+/* The window's values -> v; false (and the field focused) if one is not a number in its range. */
+static bool tune_read(int v[TUNE_N], bool complain)
+{
+    for (int i = 0; i < TUNE_N; ++i) {
+        v[i] = TUNE[i].def;
+        HWND c = GetDlgItem(s_tune_wnd, TUNE_CTL + i);
+        if (TUNE[i].id <= 0 || !c) {
+            continue;
+        }
+        if (TUNE[i].toggle) {
+            v[i] = tg_get(c);
+            continue;
+        }
+        wchar_t b[32], *end;
+        GetWindowTextW(c, b, 32);
+        long n = wcstol(b, &end, 10);
+        while (*end == L' ') {
+            ++end;
+        }
+        if (end == b || *end || n < TUNE[i].min || n > TUNE[i].max) {
+            if (complain) {
+                wchar_t m[200];
+                swprintf(m, 200, L"「%ls」は %d から %d の整数で入れてください。", TUNE[i].name, TUNE[i].min, TUNE[i].max);
+                MessageBoxW(s_tune_wnd, m, L"音質の調整", MB_OK | MB_ICONWARNING);
+                SetFocus(c);
+                SendMessageW(c, EM_SETSEL, 0, -1);
+            }
+            return false;
+        }
+        v[i] = (int)n;
+    }
+    return true;
+}
+
+static void tune_confirm(void)
+{
+    int v[TUNE_N];
+    if (!tune_read(v, true)) {
+        return;
+    }
+    char diff[256] = "", all[512] = "";
+    for (int i = 0; i < TUNE_N; ++i) {
+        if (TUNE[i].id <= 0) {
+            continue;
+        }
+        char one[24];
+        snprintf(one, sizeof(one), "%d=%d", TUNE[i].id, v[i]);
+        if (v[i] != TUNE[i].def) {
+            if (diff[0]) {
+                strcat(diff, ",");
+            }
+            strcat(diff, one);
+        }
+        if (all[0]) {
+            strcat(all, ",");
+        }
+        strcat(all, one);
+    }
+    strcpy(s_tune, diff);
+    wchar_t w[256];
+    MultiByteToWideChar(CP_ACP, 0, s_tune, -1, w, 256);
+    WritePrivateProfileStringW(L"station", L"tune", w, s_ini);   /* kept at once, not only when the window closes */
+    tune_summary();
+    wchar_t line[400];
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    swprintf(line, 400, L"%02u:%02u:%02u  調整を確定：%ls（%ls）", st.wHour % 24u, st.wMinute % 60u, st.wSecond % 60u,
+             s_tune[0] ? w : L"既定のまま", engine_running() ? L"次の送信から使います" : L"次の接続から使います");
+    append_logw(line);
+    if (engine_running()) {
+        engine_set_tune(all);                  /* every value: going back to a default works too */
+    }
+}
+
+static LRESULT CALLBACK tune_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
+{
+    LRESULT res;
+    if (theme_message(h, msg, wp, lp, &res)) {
+        return res;
+    }
+    switch (msg) {
+    case WM_PAINT:
+        paint_buffered(h, &s_tune_cards, NULL);
+        return 0;
+    case WM_COMMAND:
+        if (LOWORD(wp) == IDOK) {
+            tune_confirm();
+        } else if (LOWORD(wp) == ID_TUNE_RESET) {
+            int v[TUNE_N];
+            for (int i = 0; i < TUNE_N; ++i) {
+                v[i] = TUNE[i].def;
+            }
+            tune_show(v);                      /* shown only: 確定 applies it */
+        } else if (LOWORD(wp) == IDCANCEL) {
+            SendMessageW(h, WM_CLOSE, 0, 0);
+        }
+        return 0;
+    case WM_CLOSE: {
+        int now[TUNE_N], was[TUNE_N];
+        tune_values(was);
+        if (!tune_read(now, false) || memcmp(now, was, sizeof(now)) != 0) {
+            if (MessageBoxW(h, L"確定していない変更があります。捨てて閉じますか？", L"音質の調整",
+                            MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES) {
+                return 0;
+            }
+        }
+        DestroyWindow(h);
+        s_tune_wnd = NULL;
+        return 0;
+    }
+    }
+    return DefWindowProcW(h, msg, wp, lp);
+}
+
+static void tune_open(void)
+{
+    if (s_tune_wnd) {
+        SetForegroundWindow(s_tune_wnd);
+        return;
+    }
+    /* two columns (one would be taller than a 1080-line screen at 150 %); the right one starts at the { -1 } row */
+    int col_h[2] = { 0, 0 }, col = 0;
+    for (int i = 0; i < TUNE_N; ++i) {
+        col += TUNE[i].id < 0;
+        col_h[col] += TUNE[i].id > 0 ? TUNE_ROW : 44;
+    }
+    int bottom = 12 + (col_h[0] > col_h[1] ? col_h[0] : col_h[1]) + 12;
+    s_tune_wnd = make_window(L"dstar_pc_tune", tune_proc, L"音質の調整（送信の符号化）",
+                             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, 1000, bottom + 76, s_wnd, CW_USEDEFAULT, 0);
+    place_beside(s_tune_wnd);
+    s_parent = s_tune_wnd;
+    s_tune_cards.n = 0;
+    int y = 12, head = 0, cx = 0, card_top = 12;
+    for (int i = 0; i <= TUNE_N; ++i) {
+        bool new_card = i == TUNE_N || TUNE[i].id <= 0;
+        if (new_card && i > 0) {               /* close the card above */
+            RECT r = { cx + 12, card_top, cx + 492, y + 6 };
+            s_tune_cards.cards[s_tune_cards.n] = r;
+            s_tune_cards.titles[s_tune_cards.n++] = TUNE_HEADINGS[head - 1];
+            y += 14;
+        }
+        if (i == TUNE_N) {
+            break;
+        }
+        const tune_param_t *p = &TUNE[i];
+        if (p->id <= 0) {
+            if (p->id < 0) {
+                cx = 500;
+                y = 12;
+            }
+            card_top = y;
+            head++;
+            y += 32;
+            continue;
+        }
+        s_cur_bg = C_CARD;
+        wchar_t def[80];
+        if (p->toggle) {
+            toggle(TUNE_CTL + i, p->name, cx + 28, y + 2, 270);
+            swprintf(def, 80, L"既定 %ls　[%d]", p->def ? L"入" : L"切", p->id);
+        } else {
+            add(L"STATIC", p->name, SS_LEFT | SS_NOPREFIX, cx + 28, y + 7, 200, 18, -1);
+            field(TUNE_CTL + i, cx + 228, y, 60, 5, false, true);
+            swprintf(def, 80, L"%ls　既定 %d　[%d]", p->hint, p->def, p->id);
+        }
+        note(def, cx + 298, y + 8, 186, 18, -1);
+        y += TUNE_ROW;
+    }
+    s_cur_bg = C_BG;
+    note(L"確定すると、接続中なら次の送信から（送信中ならその場で）使います。[ ] の数字は dstar_cli --tune の id。",
+         16, bottom + 4, 960, 18, -1);
+    button(IDOK, L"確定", K_BUTTON, 12, bottom + 30, 130, 36);
+    button(ID_TUNE_RESET, L"既定の値を入れる", K_BUTTON, 152, bottom + 30, 170, 36);
+    button(IDCANCEL, L"閉じる", K_BUTTON, 858, bottom + 30, 130, 36);
+    s_parent = s_wnd;
+    int v[TUNE_N];
+    tune_values(v);
+    tune_show(v);
+    ShowWindow(s_tune_wnd, SW_SHOW);
 }
 
 /* ------------------------------------------------------------------ reflector list */
@@ -2126,7 +2472,7 @@ static void settings_open(void)
 static void create_settings(void)
 {
     s_set_wnd = make_window(L"dstar_pc_settings", settings_proc, L"dstar_pc - 設定",
-                            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, 996, 428, s_wnd, CW_USEDEFAULT, 0);
+                            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, 996, 530, s_wnd, CW_USEDEFAULT, 0);
     s_parent = s_set_wnd;
     s_set_cards.n = 0;
 
@@ -2148,7 +2494,27 @@ static void create_settings(void)
     y += 40;
     label(L"アドレス", 28, y, 90);
     field(ID_CODERADDR, 122, y, 170, 60, false, false);
-    note(L"IP なら Wi-Fi（UDP 2460）、COM5 なら USB", 302, y + 1, 176, 32, -1);
+    note(L"IP なら Wi-Fi、COM5 なら USB。調整もそちらへ", 302, y + 1, 176, 32, -1);
+
+    y = card(12, 276, 200, L"Telegram（交信を WAV でスマホへ・スマホから送信）");
+    toggle(ID_TGON, L"Telegram へ送る", 28, y + 2, 170);
+    label(L"送る交信", 210, y, 70);
+    HWND tf = combo(ID_TGFILTER, 284, y, 192, CBS_DROPDOWNLIST);
+    SendMessageW(tf, CB_ADDSTRING, 0, (LPARAM)L"受信をすべて");
+    SendMessageW(tf, CB_ADDSTRING, 0, (LPARAM)L"自分あて（UR＝自局）だけ");
+    SendMessageW(tf, CB_SETCURSEL, 0, 0);
+    y += 40;
+    label(L"Bot トークン", 28, y, 90);
+    HWND tk = field(ID_TGTOKEN, 122, y, 354, 120, false, false);
+    SendMessageW(tk, EM_SETPASSWORDCHAR, L'●', 0);
+    y += 40;
+    label(L"チャット ID", 28, y, 90);
+    field(ID_TGCHAT, 122, y, 120, 60, false, false);
+    toggle(ID_TGOWN, L"自分の送信も", 252, y + 2, 120);
+    button(ID_TGTEST, L"試しに送る", K_BUTTON, 380, y + 1, 96, 30);
+    y += 40;
+    toggle(ID_TGREMOTE, L"スマホから送信（ボイスメッセージ）", 28, y + 2, 260);
+    toggle(ID_TGNOCONF, L"確認なしで送る", 300, y + 2, 176);
 
     /* right column */
     y = card(504, 12, 200, L"音声");
@@ -2189,9 +2555,9 @@ static void create_settings(void)
     toggle(ID_RNET, L"無線機の送信をリフレクターへ", 520, y + 68, 440);
 
     s_cur_bg = C_BG;
-    note(L"接続のしかた・COM ポート・リフレクター・UR は主画面で。変更は次の「接続」から使います（閉じると保存）。", 16, 386,
+    note(L"接続のしかた・COM ポート・リフレクター・UR は主画面で。変更は次の「接続」から使います（閉じると保存）。", 16, 488,
          820, 18, -1);
-    button(ID_SETCLOSE, L"閉じる", K_BUTTON, 854, 378, 130, 36);
+    button(ID_SETCLOSE, L"閉じる", K_BUTTON, 854, 480, 130, 36);
     s_parent = s_wnd;
 }
 
@@ -2200,6 +2566,7 @@ static void create_main(void)
 {
     s_parent = s_wnd;
     s_cur_bg = C_BG;
+    button(ID_TUNEBTN, L"調整", K_BUTTON, 703, 18, 73, 36);   /* the encoder tuning window (VERSION 1) */
     button(ID_SETBTN, L"設定", K_BUTTON, 786, 18, 73, 36);
     button(ID_CONNECT, L"接続", K_BUTTON, 869, 18, 73, 36);
 
@@ -2290,6 +2657,17 @@ static void handle_command(WPARAM wp, LPARAM lp)
     case ID_SETBTN:
         settings_open();
         break;
+    case ID_TUNEBTN:
+        tune_open();
+        break;
+    case ID_TGTEST: {                          /* a text message with the fields as they are now */
+        char token[128], chat[64];
+        get_a(ID_TGTOKEN, token, sizeof(token));
+        get_a(ID_TGCHAT, chat, sizeof(chat));
+        engine_log("Telegram: sending a test message ...");
+        tg_send_text(token, chat, "dstar_pc: Telegram test (calls will arrive here as WAV files)", engine_log);
+        break;
+    }
     case ID_PTT:
         toggle_ptt();
         break;
@@ -2462,6 +2840,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
             continue;
         }
         if (s_pick_wnd && IsDialogMessageW(s_pick_wnd, &m)) {   /* Enter = 選ぶ, Esc = 閉じる */
+            continue;
+        }
+        if (s_tune_wnd && IsDialogMessageW(s_tune_wnd, &m)) {   /* Tab, Enter = 確定, Esc = 閉じる */
             continue;
         }
         if (s_set_wnd && IsWindowVisible(s_set_wnd) && IsDialogMessageW(s_set_wnd, &m)) {
