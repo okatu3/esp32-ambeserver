@@ -24,11 +24,14 @@
  * @{ 
  */
 
+#include <float.h>
 #include <math.h>
 #include <stdint.h>
 #include <string.h>
 #include "mbe_compiler.h"
+#include "mbe_voiced.h"
 #if defined(MBELIB_ENABLE_SIMD)
+#include "mbe_simd.h"
 #if defined(MBE_SIMD_TARGET_SSE2)
 #include <emmintrin.h>
 #endif
@@ -40,6 +43,7 @@
 #include "mbe_adaptive.h"
 #include "mbe_math.h"
 #include "mbe_result.h"
+#include "mbe_subframe.h"
 #include "mbe_tone.h"
 #include "mbe_unvoiced_fft.h"
 #include "mbe_validation.h"
@@ -196,11 +200,12 @@ mbe_xorshift32(void) {
     return mbe_rng_state;
 }
 
+#if !defined(MBE_VOICED_KERNELS)
 /*
- * Voiced-path helpers keep the oscillator recurrence scalar so the synthesis
- * order matches the historical implementation, then apply SIMD only to the
- * output accumulation. The paired helper lets the common prev+cur voiced case
- * touch the output buffer once per 4-sample block instead of twice.
+ * Targets without vector voiced kernels keep the historical voiced synthesis
+ * unchanged: these helpers and the render loops below are the original scalar
+ * code, so its rounding points and expression shapes, and thus its PCM, stay
+ * the same under x87 excess precision and fast-math reassociation too.
  */
 static inline void
 mbe_fill_voiced_cos_block4(float* restrict cblk, float* restrict c, float* restrict s, float sd, float cd) {
@@ -224,7 +229,7 @@ mbe_fill_voiced_cos_block4(float* restrict cblk, float* restrict c, float* restr
  *
  * Generates four consecutive cosine samples from the current oscillator state,
  * multiplies by window `W[0..3]` and gain `gain`, and accumulates into
- * `Ss[0..3]`. `gain` already includes the JMBE `2.0f` voiced multiplier.
+ * `Ss[0..3]`. `gain` already includes the TIA-102.BABA eq. 136 `2.0f` voiced multiplier.
  *
  * @param Ss Output sample pointer (adds to Ss[0..3]).
  * @param W  Window values for these four samples.
@@ -241,26 +246,10 @@ mbe_add_voiced_block4(float* restrict Ss, const float* restrict W, float gain, f
     float cblk[4];
     mbe_fill_voiced_cos_block4(cblk, c, s, sd, cd);
 
-#if defined(MBELIB_ENABLE_SIMD) && defined(MBE_SIMD_TARGET_SSE2)
-    __m128 vC = _mm_loadu_ps(cblk);
-    __m128 vW = _mm_loadu_ps(W);
-    __m128 vA = _mm_set1_ps(gain);
-    __m128 vS = _mm_loadu_ps(Ss);
-    vS = _mm_add_ps(vS, _mm_mul_ps(_mm_mul_ps(vC, vW), vA));
-    _mm_storeu_ps(Ss, vS);
-#elif defined(MBELIB_ENABLE_SIMD) && defined(MBE_SIMD_TARGET_NEON)
-    float32x4_t vC = vld1q_f32(cblk);
-    float32x4_t vW = vld1q_f32(W);
-    float32x4_t vA = vdupq_n_f32(gain);
-    float32x4_t vS = vld1q_f32(Ss);
-    vS = vaddq_f32(vS, vmulq_f32(vmulq_f32(vC, vW), vA));
-    vst1q_f32(Ss, vS);
-#else
     Ss[0] += gain * W[0] * cblk[0];
     Ss[1] += gain * W[1] * cblk[1];
     Ss[2] += gain * W[2] * cblk[2];
     Ss[3] += gain * W[3] * cblk[3];
-#endif
 }
 
 /**
@@ -289,21 +278,6 @@ mbe_add_voiced_dual_block4(float* restrict Ss, const mbe_voiced_block_component*
     mbe_fill_voiced_cos_block4(prev_cblk, prev->c, prev->s, prev->sd, prev->cd);
     mbe_fill_voiced_cos_block4(cur_cblk, cur->c, cur->s, cur->sd, cur->cd);
 
-#if defined(MBELIB_ENABLE_SIMD) && defined(MBE_SIMD_TARGET_SSE2)
-    __m128 vS = _mm_loadu_ps(Ss);
-    __m128 vPrev = _mm_mul_ps(_mm_mul_ps(_mm_loadu_ps(prev_cblk), _mm_loadu_ps(prev->W)), _mm_set1_ps(prev->gain));
-    __m128 vCur = _mm_mul_ps(_mm_mul_ps(_mm_loadu_ps(cur_cblk), _mm_loadu_ps(cur->W)), _mm_set1_ps(cur->gain));
-    vS = _mm_add_ps(vS, vPrev);
-    vS = _mm_add_ps(vS, vCur);
-    _mm_storeu_ps(Ss, vS);
-#elif defined(MBELIB_ENABLE_SIMD) && defined(MBE_SIMD_TARGET_NEON)
-    float32x4_t vS = vld1q_f32(Ss);
-    float32x4_t vPrev = vmulq_f32(vmulq_f32(vld1q_f32(prev_cblk), vld1q_f32(prev->W)), vdupq_n_f32(prev->gain));
-    float32x4_t vCur = vmulq_f32(vmulq_f32(vld1q_f32(cur_cblk), vld1q_f32(cur->W)), vdupq_n_f32(cur->gain));
-    vS = vaddq_f32(vS, vPrev);
-    vS = vaddq_f32(vS, vCur);
-    vst1q_f32(Ss, vS);
-#else
     Ss[0] += prev->gain * prev->W[0] * prev_cblk[0];
     Ss[1] += prev->gain * prev->W[1] * prev_cblk[1];
     Ss[2] += prev->gain * prev->W[2] * prev_cblk[2];
@@ -312,8 +286,8 @@ mbe_add_voiced_dual_block4(float* restrict Ss, const mbe_voiced_block_component*
     Ss[1] += cur->gain * cur->W[1] * cur_cblk[1];
     Ss[2] += cur->gain * cur->W[2] * cur_cblk[2];
     Ss[3] += cur->gain * cur->W[3] * cur_cblk[3];
-#endif
 }
+#endif
 
 /** @} */ /* end of mbe_internal */
 
@@ -362,48 +336,41 @@ mbe_useLastMbeParms(mbe_parms* cur_mp, const mbe_parms* prev_mp) {
  * @param prev_mp_enhanced Output: enhanced previous parameter state.
  */
 void
-mbe_initMbeParms(mbe_parms* cur_mp, mbe_parms* prev_mp, mbe_parms* prev_mp_enhanced) {
-
-    if (!cur_mp || !prev_mp || !prev_mp_enhanced) {
+mbe_resetImbeModel(mbe_parms* mp) {
+    if (mp == NULL) {
         return;
     }
-
-    int l;
-    prev_mp->swn = 0;
-    prev_mp->tonePhase = 0;
-    /* Match JMBE IMBEModelParameters default (IMBEFundamentalFrequency.DEFAULT, index 134). */
-    prev_mp->w0 = (float)((4.0 * M_PI) / (134.0 + 39.5));
-    prev_mp->L = (int)(0.9254 * (int)((M_PI / prev_mp->w0) + 0.25));
-    prev_mp->K = 12;
-    prev_mp->gamma = (float)0;
-    for (l = 0; l <= 56; l++) {
-        prev_mp->Ml[l] = 1.0f;
-        prev_mp->Vl[l] = 0;
-        prev_mp->log2Ml[l] = (float)0; // log2 of 1 == 0
-        prev_mp->PHIl[l] = (float)0;
-        /* JMBE previous-phase arrays start at 0.0f. */
-        prev_mp->PSIl[l] = 0.0f;
+    mp->w0 = (float)(4.0 * M_PI / (134.0 + 39.5));
+    mp->L = (int)floor(0.9254 * floor(M_PI / (double)mp->w0 + 0.25));
+    mp->K = 12;
+    mp->gamma = 0.0f;
+    for (int l = 0; l <= 56; ++l) {
+        mp->Ml[l] = 1.0f;
+        mp->Vl[l] = 0;
+        mp->log2Ml[l] = 0.0f;
     }
-    /* Initialize adaptive smoothing state */
-    prev_mp->localEnergy = MBE_DEFAULT_LOCAL_ENERGY;
-    prev_mp->amplitudeThreshold = MBE_DEFAULT_AMPLITUDE_THRESHOLD;
-    prev_mp->errorRate = 0.0f;
-    prev_mp->errorCountTotal = 0;
-    prev_mp->errorCount4 = 0;
+    mp->swn = 0;
+    mp->tonePhase = 0;
+    mp->repeatCount = 0;
+    /* The mark belongs to the frame the model came from. */
+    mbe_set_frame_mark(mp, MBE_FRAME_MARK_NONE);
+    mp->localEnergy = MBE_DEFAULT_LOCAL_ENERGY;
+    mp->amplitudeThreshold = MBE_DEFAULT_AMPLITUDE_THRESHOLD;
+    mp->mutingThreshold = MBE_MUTING_THRESHOLD_IMBE;
+}
 
-    /* Initialize frame repeat state */
-    prev_mp->repeatCount = 0;
-    prev_mp->mutingThreshold = MBE_MUTING_THRESHOLD_IMBE;
-
-    /* Initialize FFT-based unvoiced synthesis state.
-     * Use seed<0 sentinel so first nextBuffer() returns JMBE's initial all-zero
-     * 256-sample buffer, then primes with MBE_LCG_DEFAULT_SEED. */
-    prev_mp->noiseSeed = -1.0f;
-    memset(prev_mp->noiseOverlap, 0, sizeof(prev_mp->noiseOverlap));
-    memset(prev_mp->previousUw, 0, sizeof(prev_mp->previousUw));
-
-    mbe_moveMbeParms(prev_mp, cur_mp);
-    mbe_moveMbeParms(prev_mp, prev_mp_enhanced);
+void
+mbe_initMbeParms(mbe_parms* cur_mp, mbe_parms* prev_mp, mbe_parms* prev_mp_enhanced) {
+    if (cur_mp == NULL || prev_mp == NULL || prev_mp_enhanced == NULL) {
+        return;
+    }
+    mbe_parms initial;
+    memset(&initial, 0, sizeof(initial));
+    mbe_resetImbeModel(&initial);
+    initial.noiseSeed = -1.0f;
+    memcpy(cur_mp, &initial, sizeof(initial));
+    memcpy(prev_mp, &initial, sizeof(initial));
+    memcpy(prev_mp_enhanced, &initial, sizeof(initial));
 }
 
 static void
@@ -495,19 +462,33 @@ mbe_accumulate_spectral_energy(const mbe_parms* cur_mp, const float cos_tab[57],
     *out_rm1 = Rm1;
 }
 
+/*
+ * W_l = sqrt(M_l) (0.96 pi (Rm0^2 + Rm1^2 - 2 Rm0 Rm1 cos(w0 l)) / (w0 Rm0 (Rm0^2 - Rm1^2)))^(1/4),
+ * evaluated with r = Rm1 / Rm0 and M_l / sqrt(Rm0), which are at most 1: the
+ * terms in Rm0^3 overflow float for loud models (a D-STAR frame held at b2 63
+ * reaches Rm0 1e19 and played silence) and underflow for quiet ones. The
+ * numerator is at least (1 - |r|)^2. A model whose r or a numerator comes
+ * within float's error of 0 (nearly all its energy at cos(w0 l) = +-1, which
+ * no decoded model reaches) is enhanced in double precision instead
+ * (mbe_spectral_float_unresolved()).
+ */
 static void
 mbe_apply_spectral_weights(mbe_parms* cur_mp, const float cos_tab[57], float Rm0, float Rm1) {
     float Wl[57];
-    float R2m0 = Rm0 * Rm0;
-    float R2m1 = Rm1 * Rm1;
     const int L = cur_mp->L;
+
+    if (!(Rm0 > 0.0f) || !(cur_mp->w0 > 0.0f)) {
+        return;
+    }
+    const float r = Rm1 / Rm0;
+    const float shape = ((float)0.96 * (float)M_PI) / (cur_mp->w0 * ((float)1 - (r * r)));
+    const float inv_sqrt_rm0 = (float)1 / sqrtf(Rm0);
 
     for (int l = 1; l <= L; l++) {
         if (cur_mp->Ml[l] != 0.0f) {
             const float cos_w0l = cos_tab[l];
-            Wl[l] = sqrtf(cur_mp->Ml[l])
-                    * sqrtf(sqrtf(((float)0.96 * (float)M_PI * ((R2m0 + R2m1) - ((float)2 * Rm0 * Rm1 * cos_w0l)))
-                                  / (cur_mp->w0 * Rm0 * (R2m0 - R2m1))));
+            const float spread = fmaxf(((float)1 + (r * r)) - ((float)2 * r * cos_w0l), 0.0f);
+            Wl[l] = sqrtf(cur_mp->Ml[l] * inv_sqrt_rm0) * sqrtf(sqrtf(shape * spread));
 
             if ((8 * l) <= L) {
                 /* no-op for low harmonics */
@@ -629,6 +610,220 @@ mbe_scale_spectral_magnitudes(mbe_parms* cur_mp, float gamma) {
     }
 }
 
+/*
+ * High-band compensation, applied after the enhancement's energy
+ * renormalization. On DVSI's AMBE-3000 test vectors, with identical bits, the
+ * TIA-102.BABA synthesis renders 2.5-3.75 kHz below DVSI's decoder relative to
+ * 0-1 kHz, for voiced and unvoiced bands alike and at every pitch. A shelf
+ * (0 dB below 2.5 kHz, rising to its height at 3 kHz, flat to 3.6 kHz, back to
+ * 0 dB at 3.8 kHz) closes that gap; its height per codec (mbe_adaptive.h) was
+ * chosen on one set of DVSI vectors and checked on another. Repeats that
+ * resynthesize already enhanced amplitudes do not pass through here, so it is
+ * never applied twice.
+ */
+static float
+mbe_high_band_gain(float hz, float gain) {
+    float t;
+    if (hz <= 2500.0f || hz >= 3800.0f) {
+        return 1.0f;
+    }
+    if (hz < 3000.0f) {
+        t = (hz - 2500.0f) / 500.0f;
+    } else if (hz <= 3600.0f) {
+        t = 1.0f;
+    } else {
+        t = (3800.0f - hz) / 200.0f;
+    }
+    return 1.0f + ((gain - 1.0f) * t);
+}
+
+static void
+mbe_apply_high_band_gain(mbe_parms* cur_mp, float gain) {
+    const float hz_per_harmonic = cur_mp->w0 * (8000.0f / (2.0f * (float)M_PI));
+    for (int l = 1; l <= cur_mp->L; l++) {
+        cur_mp->Ml[l] *= mbe_high_band_gain(hz_per_harmonic * (float)l, gain);
+    }
+}
+
+/*
+ * Low-band roll-off, rendered by synthesis. On the same test vectors DVSI's
+ * decoders roll off everything below 200 Hz like a second-order high-pass at
+ * 100 Hz (-8 dB at 62 Hz, -2 dB at 112 Hz), identically in every mode, where
+ * the TIA-102.BABA synthesis passes it flat. DVSI's harmonics also carry that
+ * filter's phase: with it, the phase DVSI renders on held-out speech differs
+ * from ours by a median 6.6-8.9 degrees (4-5 below 300 Hz) where it differed by
+ * 10.0-12.1 (12.1-14.3), per harmonic of steady voiced frames once each
+ * frame's time shift and common phase are removed. It is a property of the
+ * output, not of the spectral envelope, so it changes only the harmonics being
+ * rendered: the model, its regenerated phase and the stored state keep the
+ * envelope and phases as decoded.
+ */
+#define MBE_LOW_BAND_CORNER_HZ 100.0f
+
+float
+mbe_low_band_gain(float hz) {
+    /* 1 / sqrt(1 + (corner / hz)^4), written so that hz near or at zero gives
+     * zero instead of overflowing. */
+    if (!(hz > 0.0f)) {
+        return 0.0f;
+    }
+    const float hz2 = hz * hz;
+    const float corner2 = MBE_LOW_BAND_CORNER_HZ * MBE_LOW_BAND_CORNER_HZ;
+    return hz2 / sqrtf((hz2 * hz2) + (corner2 * corner2));
+}
+
+float
+mbe_low_band_phase(float hz) {
+    /* arg of H(s) = s^2 / (s^2 + sqrt2 s + 1) at s = j hz / corner, in double:
+     * atan2f's last bit differs between C libraries (glibc 2.39 and 2.44 render
+     * different PCM from it), while double atan2 rounded to float agrees. */
+    if (!(hz > 0.0f)) {
+        return 0.0f;
+    }
+    const double x = (double)hz / (double)MBE_LOW_BAND_CORNER_HZ;
+    return (float)(M_PI - atan2(M_SQRT2 * x, 1.0 - (x * x)));
+}
+
+/* A model's decoded amplitudes and phases, kept while it is rendered. */
+struct mbe_render_saved {
+    float Ml[57];
+    float PHIl[57];
+};
+
+/* Give Ml[1..56] and PHIl[1..56] what the output renders: the low-band
+ * roll-off's magnitude and phase and the voiced or unvoiced gain. */
+static void
+mbe_render_prepare(mbe_parms* restrict mp, struct mbe_render_saved* restrict saved, int maxl, float voiced_gain) {
+    const float hz_per_harmonic = mp->w0 * (8000.0f / (2.0f * (float)M_PI));
+    for (int l = 1; l <= 56; l++) {
+        const float hz = hz_per_harmonic * (float)l;
+        const int voiced = (l <= mp->L) && (mp->Vl[l] == 1);
+        saved->Ml[l] = mp->Ml[l];
+        saved->PHIl[l] = mp->PHIl[l];
+        mp->Ml[l] *= mbe_low_band_gain(hz) * (voiced ? voiced_gain : MBE_RENDER_UNVOICED_GAIN);
+#if !defined(MBE_VF_WIDTH)
+        /* Preserve the scalar expression's rounding, including x87 excess
+         * precision; only skip phases that no oscillator will read. */
+        if (l <= maxl && mp->Vl[l] == 1) {
+            mp->PHIl[l] += mbe_low_band_phase(hz);
+        }
+#endif
+    }
+#if defined(MBE_VF_WIDTH)
+    /* Only voiced oscillators read PHIl; the unvoiced FFT uses Ml. Keep
+     * the transcendental calls separate so the amplitude loop can vectorize.
+     * Include harmonics fading between different model lengths. */
+    for (int l = 1; l <= maxl; l++) {
+        if (mp->Vl[l] == 1) {
+            mp->PHIl[l] += mbe_low_band_phase(hz_per_harmonic * (float)l);
+        }
+    }
+#endif
+}
+
+static void
+mbe_render_restore(mbe_parms* mp, const struct mbe_render_saved* saved) {
+    for (int l = 1; l <= 56; l++) {
+        mp->Ml[l] = saved->Ml[l];
+        mp->PHIl[l] = saved->PHIl[l];
+    }
+}
+
+/*
+ * The enhancement's energy sums square the amplitudes: in float they overflow
+ * for a peak amplitude above about 2^63 and lose the envelope below 2^-63
+ * (decoded models stay within 2^-30..2^49). A model with a peak beyond 2^60 or
+ * 2^-60 is enhanced in double precision instead, as is one whose weights float
+ * cannot resolve (mbe_spectral_float_unresolved()).
+ */
+static int
+mbe_spectral_needs_wide_range(const mbe_parms* cur_mp) {
+    float peak = 0.0f;
+    for (int l = 1; l <= cur_mp->L; l++) {
+        const float magnitude = fabsf(cur_mp->Ml[l]);
+        if (magnitude > peak) {
+            peak = magnitude;
+        }
+    }
+    return (peak > 0x1p60f) || (peak > 0.0f && peak < 0x1p-60f);
+}
+
+/*
+ * Whether float cannot resolve mbe_apply_spectral_weights(): its denominator,
+ * w0 (1 - r^2), or the numerator 1 + r^2 - 2 r cos(w0 l) of a weighted
+ * harmonic comes too close to 0, where the float cosines' error (about 1e-6)
+ * and rounding dominate. Decoded models keep 1 - r^2 above 2.5e-3 and every
+ * numerator above 1.5e-3 (energy in harmonic 1 at the lowest pitch).
+ */
+static int
+mbe_spectral_float_unresolved(const mbe_parms* cur_mp, const float cos_tab[57], float Rm0, float Rm1) {
+    if (!(Rm0 > 0.0f) || !(cur_mp->w0 > 0.0f)) {
+        return 0;
+    }
+    const float r = Rm1 / Rm0;
+    if (!(((float)1 - (r * r)) > 0x1p-14f)) {
+        return 1;
+    }
+    for (int l = 1; l <= cur_mp->L; l++) {
+        const float spread = ((float)1 + (r * r)) - ((float)2 * r * cos_tab[l]);
+        if ((8 * l) > cur_mp->L && cur_mp->Ml[l] != 0.0f && !(spread > 0x1p-12f)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* One weighted amplitude of mbe_apply_spectral_weights(), in double precision.
+ * As |r| reaches 1 (all the energy at cos(w0 l) = r = +-1) the numerator and
+ * the denominator both vanish and W_l tends to
+ * sqrt(M_l / sqrt(Rm0)) (0.96 pi / w0)^(1/4), which is used where even double
+ * rounding leaves no positive denominator. */
+static double
+mbe_wide_weighted_amplitude(const mbe_parms* cur_mp, int l, double cos_w0l, double rm0, double r, int singular) {
+    const double w0 = (double)cur_mp->w0;
+    const double ml = (double)cur_mp->Ml[l];
+    const double spread = singular ? 1.0 : fmax((1.0 + (r * r)) - (2.0 * r * cos_w0l), 0.0);
+    const double shape = (0.96 * M_PI) / (singular ? w0 : w0 * (1.0 - (r * r)));
+    const double weight = sqrt(ml / sqrt(rm0)) * sqrt(sqrt(shape * spread));
+    if ((8 * l) <= cur_mp->L) {
+        return ml;
+    }
+    return ml * ((weight > 1.2) ? 1.2 : ((weight < 0.5) ? 0.5 : weight));
+}
+
+/* mbe_spectralAmpEnhanceWithRm0() in double precision, its cosines too (a
+ * float cosine of -1 can round past it), amplitudes held to the float range;
+ * returns Rm0, held to it too. */
+static float
+mbe_spectral_enhance_wide_range(mbe_parms* cur_mp, float high_band_gain) {
+    const int L = cur_mp->L;
+    double rm0 = 0.0, rm1 = 0.0, sum = 0.0;
+    double enhanced[57], cosines[57];
+    for (int l = 1; l <= L; l++) {
+        const double power = (double)cur_mp->Ml[l] * (double)cur_mp->Ml[l];
+        cosines[l] = cos((double)cur_mp->w0 * (double)l);
+        rm0 += power;
+        rm1 += power * cosines[l];
+    }
+    const int weighted = (rm0 > 0.0) && (cur_mp->w0 > 0.0f);
+    const double r = weighted ? rm1 / rm0 : 0.0;
+    const int singular = weighted && !((double)cur_mp->w0 * (1.0 - (r * r)) > 0.0);
+    for (int l = 1; l <= L; l++) {
+        enhanced[l] = (weighted && cur_mp->Ml[l] != 0.0f)
+                          ? mbe_wide_weighted_amplitude(cur_mp, l, cosines[l], rm0, r, singular)
+                          : (double)cur_mp->Ml[l];
+        sum += enhanced[l] * enhanced[l];
+    }
+    const double gamma = (sum > 0.0) ? sqrt(rm0 / sum) : 1.0;
+    const float hz_per_harmonic = cur_mp->w0 * (8000.0f / (2.0f * (float)M_PI));
+    for (int l = 1; l <= L; l++) {
+        const double value =
+            enhanced[l] * gamma * (double)mbe_high_band_gain(hz_per_harmonic * (float)l, high_band_gain);
+        cur_mp->Ml[l] = (value > (double)FLT_MAX) ? FLT_MAX : (float)value;
+    }
+    return (rm0 > (double)FLT_MAX) ? FLT_MAX : (float)rm0;
+}
+
 /**
  * @brief Apply spectral amplitude enhancement to the current parameters.
  * @param cur_mp In/out parameter set to enhance.
@@ -636,7 +831,7 @@ mbe_scale_spectral_magnitudes(mbe_parms* cur_mp, float gamma) {
  * Uses SIMD optimizations for accumulation and scaling loops when available.
  */
 float
-mbe_spectralAmpEnhanceWithRm0(mbe_parms* cur_mp) {
+mbe_spectralAmpEnhanceWithRm0(mbe_parms* cur_mp, float high_band_gain) {
 
     float Rm0, Rm1;
     float cos_tab[57];
@@ -646,90 +841,117 @@ mbe_spectralAmpEnhanceWithRm0(mbe_parms* cur_mp) {
     }
 
     mbe_precompute_harmonic_cosines(cos_tab, cur_mp->L, cur_mp->w0);
+    if (MBE_UNLIKELY(mbe_spectral_needs_wide_range(cur_mp))) {
+        return mbe_spectral_enhance_wide_range(cur_mp, high_band_gain);
+    }
     mbe_accumulate_spectral_energy(cur_mp, cos_tab, &Rm0, &Rm1);
+    if (MBE_UNLIKELY(mbe_spectral_float_unresolved(cur_mp, cos_tab, Rm0, Rm1))) {
+        return mbe_spectral_enhance_wide_range(cur_mp, high_band_gain);
+    }
 
     mbe_apply_spectral_weights(cur_mp, cos_tab, Rm0, Rm1);
 
     float sum = mbe_sum_spectral_magnitudes_squared(cur_mp);
     float gamma = (sum == 0.0f) ? 1.0f : sqrtf(Rm0 / sum);
     mbe_scale_spectral_magnitudes(cur_mp, gamma);
+    mbe_apply_high_band_gain(cur_mp, high_band_gain);
 
     return Rm0;
 }
 
 void
 mbe_spectralAmpEnhance(mbe_parms* cur_mp) {
-    (void)mbe_spectralAmpEnhanceWithRm0(cur_mp);
+    (void)mbe_spectralAmpEnhanceWithRm0(cur_mp, MBE_HIGH_BAND_GAIN_IMBE);
 }
 
-/* JMBE float-domain soft clip translated to this library's float scale. */
-#define MBE_AUDIO_SOFT_CLIP_FLOAT   ((32767.0f * 0.95f) / 7.0f)
-#define MBE_TONE_PHASE_SCALE        4294967296.0
-#define MBE_TONE_PHASE_RAD_PER_TICK ((2.0 * M_PI) / MBE_TONE_PHASE_SCALE)
+/* Library output headroom and phase-accumulator policies; independently implemented. */
+#define MBE_FLOAT_LIMIT ((32767.0f * 0.95f) / 7.0f)
 
-static inline float
+static float
 mbe_clipFloatSample(float sample) {
-    if (sample > MBE_AUDIO_SOFT_CLIP_FLOAT) {
-        return MBE_AUDIO_SOFT_CLIP_FLOAT;
-    }
-    if (sample < -MBE_AUDIO_SOFT_CLIP_FLOAT) {
-        return -MBE_AUDIO_SOFT_CLIP_FLOAT;
+    uint32_t bits;
+    uint32_t limit_bits;
+    const float limit = MBE_FLOAT_LIMIT;
+    memcpy(&bits, &sample, sizeof(bits));
+    memcpy(&limit_bits, &limit, sizeof(limit_bits));
+    /* Volatile integer classification remains observable under finite-math assumptions. */
+    const volatile uint32_t magnitude = bits & UINT32_C(0x7fffffff);
+    if (magnitude > limit_bits && magnitude <= UINT32_C(0x7f800000)) {
+        return (bits & UINT32_C(0x80000000)) != 0 ? -limit : limit;
     }
     return sample;
 }
 
 static void
 mbe_clipFloatBuffer(float* samples, int count) {
-    for (int i = 0; i < count; i++) {
+    if (samples == NULL || count <= 0) {
+        return;
+    }
+    for (int i = 0; i < count; ++i) {
         samples[i] = mbe_clipFloatSample(samples[i]);
     }
 }
 
 #ifndef DISABLE_AMBE_TONES
-static inline uint32_t
-mbe_tonePhaseStep(double freq_hz) {
-    double step = (freq_hz / 8000.0) * MBE_TONE_PHASE_SCALE;
-    if (step <= 0.0) {
-        return 0u;
-    }
-    return (uint32_t)(step + 0.5);
+static int
+finite_frequency(float value) {
+    uint32_t bits;
+    memcpy(&bits, &value, sizeof(bits));
+    return (bits & UINT32_C(0x7fffffff)) <= UINT32_C(0x7f7fffff);
 }
 
-static inline float
-mbe_toneSampleFromPhase(uint32_t phase) {
-    float angle = (float)(((double)phase * MBE_TONE_PHASE_RAD_PER_TICK) - (M_PI / 2.0));
+static uint32_t
+frequency_increment(float frequency) {
+    const double fraction = fmod((double)frequency, 8000.0) / 8000.0;
+    return (uint32_t)(uint64_t)floor(fraction * 4294967296.0 + 0.5);
+}
+
+static float
+phase_sine(uint32_t phase) {
+    const float angle = (float)((double)phase * (2.0 * M_PI / 4294967296.0) - M_PI / 2.0);
     return sinf(angle);
 }
 
+static float
+mbe_toneAmplitude(double level_db) {
+    return (float)(sqrt(2.0) * 32768.0 * pow(10.0, level_db / 20.0) / 7.0);
+}
+
+/* A tone whose gain moves linearly from from_gain to gain over the first
+ * `ramp` samples (none for 0), clipped after the gain is applied. */
 static void
-mbe_renderTonef(float* aout_buf, mbe_parms* cur_mp, float freq1, float freq2, int amplitude_id) {
-    if (!aout_buf || !cur_mp || freq1 <= 0.0f) {
-        mbe_synthesizeSilencef(aout_buf);
+mbe_renderToneRampf(float* out, mbe_parms* mp, float f1, float f2, float from_gain, float gain, int ramp) {
+    if (out == NULL) {
         return;
     }
-
-    const int dual_tone = (freq2 > 0.0f) && (fabsf(freq2 - freq1) > 1e-6f);
-    const float gain = (((amplitude_id < 0) ? 0.0f : (float)amplitude_id) / 127.0f) * MBE_AUDIO_SOFT_CLIP_FLOAT;
-    const uint32_t step1 = mbe_tonePhaseStep((double)freq1);
-    const uint32_t step2 = dual_tone ? mbe_tonePhaseStep((double)freq2) : 0u;
-    uint32_t phase1 = (uint32_t)cur_mp->swn;
-    uint32_t phase2 = cur_mp->tonePhase;
-
-    for (int n = 0; n < 160; n++) {
-        phase1 += step1;
-        float s1 = mbe_toneSampleFromPhase(phase1);
-
-        if (dual_tone) {
-            phase2 += step2;
-            float s2 = mbe_toneSampleFromPhase(phase2);
-            aout_buf[n] = (0.5f * gain * s1) + (0.5f * gain * s2);
-        } else {
-            aout_buf[n] = gain * s1;
-        }
+    if (mp == NULL || !finite_frequency(f1) || !finite_frequency(f2) || !finite_frequency(gain)
+        || !finite_frequency(from_gain) || f1 <= 0.0f) {
+        memset(out, 0, 160 * sizeof(*out));
+        return;
     }
+    const int dual = f2 > 0.0f && fabsf(f2 - f1) > 1.0e-6f;
+    uint32_t phase1;
+    memcpy(&phase1, &mp->swn, sizeof(phase1));
+    uint32_t phase2 = mp->tonePhase;
+    const uint32_t step1 = frequency_increment(f1);
+    const uint32_t step2 = dual ? frequency_increment(f2) : 0;
+    for (int n = 0; n < 160; ++n) {
+        const float g = (n < ramp) ? from_gain + ((gain - from_gain) * ((float)n / (float)ramp)) : gain;
+        phase1 += step1;
+        float value = g * phase_sine(phase1);
+        if (dual) {
+            phase2 += step2;
+            value += g * phase_sine(phase2);
+        }
+        out[n] = mbe_clipFloatSample(value);
+    }
+    memcpy(&mp->swn, &phase1, sizeof(phase1));
+    mp->tonePhase = phase2;
+}
 
-    cur_mp->swn = (int)phase1;
-    cur_mp->tonePhase = phase2;
+static void
+mbe_renderTonef(float* out, mbe_parms* mp, float f1, float f2, float gain) {
+    mbe_renderToneRampf(out, mp, f1, f2, gain, gain, 0);
 }
 #endif
 
@@ -782,7 +1004,7 @@ mbe_synthesizeTonef(float* aout_buf, const char* ambe_d, mbe_parms* cur_mp) {
     ID0 = 0;
     ID1 = ((u1 & 0xfff) >> 4);
     ID2 = ((u1 & 0xf) << 4) + ((u2 >> 7) & 0xf);
-    ID3 = ((u2 & 0x7f) << 1) + ((u2 >> 13) & 0x1);
+    ID3 = ((u2 & 0x7f) << 1) + ((u3 >> 13) & 0x1);
     ID4 = ((u3 & 0x1fe0) >> 5);
 
     float freq1, freq2;
@@ -796,7 +1018,24 @@ mbe_synthesizeTonef(float* aout_buf, const char* ambe_d, mbe_parms* cur_mp) {
         return;
     }
 
-    mbe_renderTonef(aout_buf, cur_mp, freq1, freq2, AD);
+    mbe_renderTonef(aout_buf, cur_mp, freq1, freq2, mbe_toneAmplitude(mbe_tone_ambe2450_level_db(AD)));
+#endif
+}
+
+void
+mbe_renderToneAmbe2450f(float* aout_buf, mbe_parms* mp, int id, int ad) {
+#ifdef DISABLE_AMBE_TONES
+    (void)mp;
+    (void)id;
+    (void)ad;
+    mbe_synthesizeSilencef(aout_buf);
+#else
+    float freq1, freq2;
+    if (!mbe_tone_lookup_freqs(id, &freq1, &freq2)) {
+        mbe_synthesizeSilencef(aout_buf);
+        return;
+    }
+    mbe_renderTonef(aout_buf, mp, freq1, freq2, mbe_toneAmplitude(mbe_tone_ambe2450_level_db(ad)));
 #endif
 }
 
@@ -816,39 +1055,50 @@ mbe_synthesizeTonefdstar(float* aout_buf, const char* ambe_d, mbe_parms* cur_mp,
     mbe_synthesizeSilencef(aout_buf);
     return;
 #else
-    int AD = 103; /* JMBE nominal D-STAR tone amplitude */
+    if (!cur_mp || mbe_validate_bits(ambe_d, 49u) < 0) {
+        mbe_synthesizeSilencef(aout_buf);
+        return;
+    }
+    mbe_renderToneDstarf(aout_buf, cur_mp, ID1, mbe_tone_dstar_volume(ambe_d));
+#endif
+}
+
+void
+mbe_renderToneDstarf(float* aout_buf, mbe_parms* mp, int index, int volume) {
+#ifdef DISABLE_AMBE_TONES
+    (void)mp;
+    (void)index;
+    (void)volume;
+    mbe_synthesizeSilencef(aout_buf);
+#else
     float freq1 = 0, freq2 = 0;
-    (void)ambe_d;
 
-    if (!cur_mp) {
+    if (!mp || !mbe_tone_lookup_dstar_freqs(index, &freq1, &freq2)) {
         mbe_synthesizeSilencef(aout_buf);
         return;
     }
+    mbe_renderTonef(aout_buf, mp, freq1, freq2, mbe_toneAmplitude(mbe_tone_dstar_level_db(volume)));
+#endif
+}
 
-    switch (ID1) {
-        // single tones, set frequency
-        case 5:
-            freq1 = 156.25;
-            freq2 = freq1;
-            break;
-        case 6:
-            freq1 = 187.5;
-            freq2 = freq1;
-            break;
-        // single tones, calculated frequency
-        default:
-            if ((ID1 >= 7) && (ID1 <= 122)) {
-                freq1 = 31.25f * (float)ID1;
-                freq2 = freq1;
-            }
-    }
+void
+mbe_renderToneDstarFromf(float* aout_buf, mbe_parms* mp, int index, int from_volume, int volume, int ramp) {
+#ifdef DISABLE_AMBE_TONES
+    (void)mp;
+    (void)index;
+    (void)from_volume;
+    (void)volume;
+    (void)ramp;
+    mbe_synthesizeSilencef(aout_buf);
+#else
+    float freq1 = 0, freq2 = 0;
 
-    if (freq1 <= 0.0f) {
+    if (!mp || !mbe_tone_lookup_dstar_freqs(index, &freq1, &freq2)) {
         mbe_synthesizeSilencef(aout_buf);
         return;
     }
-
-    mbe_renderTonef(aout_buf, cur_mp, freq1, freq2, AD);
+    mbe_renderToneRampf(aout_buf, mp, freq1, freq2, mbe_toneAmplitude(mbe_tone_dstar_level_db(from_volume)),
+                        mbe_toneAmplitude(mbe_tone_dstar_level_db(volume)), (ramp > 0 && ramp <= 160) ? ramp : 0);
 #endif
 }
 
@@ -901,17 +1151,16 @@ mbe_should_mute_speech(const mbe_parms* cur_mp) {
     return mbe_isMaxFrameRepeat(cur_mp) || (mbe_uses_imbe_muting(cur_mp) && mbe_requiresMuting(cur_mp));
 }
 
-static void
-mbe_regenerate_harmonic_phases(const mbe_parms* cur_mp, float phi[57]) {
+void
+mbe_regenerate_phases(const float Ml[57], int L, float phi[57]) {
     const int D = MBE_PHASE_KERNEL_HALF_LEN;
-    const int L = cur_mp->L; /* Validated by the synthesis core. */
     static const float inv_odd[10] = {
         1.0f, 1.0f / 3, 1.0f / 5, 1.0f / 7, 1.0f / 9, 1.0f / 11, 1.0f / 13, 1.0f / 15, 1.0f / 17, 1.0f / 19,
     };
     float B[56 + 2 * MBE_PHASE_KERNEL_HALF_LEN + 1];
     B[D] = 0.0f;
     for (int l = 1; l <= L; ++l) {
-        B[D + l] = log2f(fmaxf(cur_mp->Ml[l], MBE_PHASE_MIN_MAGNITUDE));
+        B[D + l] = log2f(fmaxf(Ml[l], MBE_PHASE_MIN_MAGNITUDE));
     }
     /* Define the tail for all 56 phases, including harmonics fading out. */
     for (int l = L + 1; l <= 56 + D; ++l) {
@@ -920,6 +1169,19 @@ mbe_regenerate_harmonic_phases(const mbe_parms* cur_mp, float phi[57]) {
     for (int l = 1; l <= D; ++l) {
         B[D - l] = B[D + l];
     }
+#if defined(MBE_VF_WIDTH)
+    /* Independent harmonics in each lane: retain each phase's tap order
+     * instead of horizontally reducing (and reassociating) its ten terms. */
+    for (int l = 1; l <= 56; l += MBE_VF_WIDTH) {
+        mbe_vf acc = mbe_vf_set(0.0f);
+        for (int k = 0; k < 10; ++k) {
+            int m = 2 * k + 1;
+            mbe_vf delta = mbe_vf_sub(mbe_vf_load(B + D + l + m), mbe_vf_load(B + D + l - m));
+            acc = mbe_vf_add(acc, mbe_vf_mul(delta, mbe_vf_set(inv_odd[k])));
+        }
+        mbe_vf_store(phi + l, mbe_vf_mul(mbe_vf_set(MBE_PHASE_KERNEL_SCALE), acc));
+    }
+#else
     for (int l = 1; l <= 56; ++l) {
         float acc = 0.0f;
         for (int k = 0; k < 10; ++k) {
@@ -928,6 +1190,7 @@ mbe_regenerate_harmonic_phases(const mbe_parms* cur_mp, float phi[57]) {
         }
         phi[l] = MBE_PHASE_KERNEL_SCALE * acc;
     }
+#endif
 }
 
 static int
@@ -949,16 +1212,46 @@ mbe_reconcile_speech_model_lengths(mbe_parms* cur_mp, mbe_parms* prev_mp) {
     return maxl;
 }
 
+void
+mbe_set_frame_mark(mbe_parms* mp, enum mbe_frame_mark mark) {
+    mp->PHIl[0] = (float)mark;
+}
+
+enum mbe_frame_mark
+mbe_frame_mark(const mbe_parms* mp) {
+    /* Compare the stored bits: only an exact mark counts, so any other value
+     * a caller left there (NaN included, even under fast-math) means none. */
+    uint32_t bits;
+    memcpy(&bits, &mp->PHIl[0], sizeof(bits));
+    switch (bits) {
+        case UINT32_C(0x3F800000): return MBE_FRAME_MARK_PITCH_CARRIES; /* 1.0f */
+        case UINT32_C(0x40000000): return MBE_FRAME_MARK_PITCH_ABSENT;  /* 2.0f */
+        case UINT32_C(0x42A00000): return MBE_FRAME_MARK_LATE_ONSET;    /* 80.0f */
+        default: return MBE_FRAME_MARK_NONE;
+    }
+}
+
+void
+mbe_set_voicing_onset_delay(mbe_parms* mp, int late) {
+    mbe_set_frame_mark(mp, late ? MBE_FRAME_MARK_LATE_ONSET : MBE_FRAME_MARK_NONE);
+}
+
+int
+mbe_voicing_onset_delay(const mbe_parms* mp) {
+    return (mbe_frame_mark(mp) == MBE_FRAME_MARK_LATE_ONSET) ? MBE_VOICING_ONSET_LATE : 0;
+}
+
 /**
- * PSIl is integrated linear phase (pulse position). PHIl is the phase at the
- * end of the frame: PSIl plus the regenerated spectral-envelope phase.
+ * PSIl is integrated linear phase (pulse position, TIA-102.BABA eq 139). PHIl
+ * is the phase at the end of the frame: PSIl plus the regenerated
+ * spectral-envelope phase.
  */
 static void
 mbe_update_speech_phases(mbe_parms* cur_mp, mbe_parms* prev_mp, int N) {
     const float cw0 = cur_mp->w0;
     const float pw0 = prev_mp->w0;
     float phi[57];
-    mbe_regenerate_harmonic_phases(cur_mp, phi);
+    mbe_regenerate_phases(cur_mp->Ml, cur_mp->L, phi); /* L validated by the synthesis core */
 
     for (int l = 1; l <= 56; l++) {
         float prev_psil_wrapped = fmodf(prev_mp->PSIl[l], MBE_TWO_PI);
@@ -972,6 +1265,25 @@ mbe_update_speech_phases(mbe_parms* cur_mp, mbe_parms* prev_mp, int N) {
     }
 }
 
+#if defined(MBE_VOICED_KERNELS)
+static void
+mbe_render_voiced_interpolated(float* aout_buf, const mbe_parms* cur_mp, const mbe_parms* prev_mp, int l, int N,
+                               float cw0, float pw0, float pw0l) {
+    float deltaphil = cur_mp->PHIl[l] - prev_mp->PHIl[l] - (((pw0 + cw0) * (float)(l * N)) / 2.0f);
+    float deltawl = (1.0f / (float)N)
+                    * (deltaphil - (2.0f * (float)M_PI * floorf((deltaphil + (float)M_PI) / (2.0f * (float)M_PI))));
+    mbe_voiced_interpolated(aout_buf, prev_mp->PHIl[l], prev_mp->Ml[l], cur_mp->Ml[l], pw0l + deltawl, cw0 - pw0, l);
+}
+
+static void
+mbe_render_voiced_windowed(float* aout_buf, const mbe_parms* cur_mp, const mbe_parms* prev_mp, int l, int N, float cw0l,
+                           float pw0l, int cur_voiced, int prev_voiced) {
+    const struct mbe_voiced_component prev = {prev_mp->PHIl[l], pw0l, 2.0f * prev_mp->Ml[l], prev_voiced};
+    const struct mbe_voiced_component cur = {cur_mp->PHIl[l] - cw0l * (float)N, cw0l, 2.0f * cur_mp->Ml[l], cur_voiced};
+    mbe_voiced_windowed(aout_buf, Ws, &prev, &cur);
+}
+
+#else
 static void
 mbe_render_voiced_interpolated(float* aout_buf, const mbe_parms* cur_mp, const mbe_parms* prev_mp, int l, int N,
                                float cw0, float pw0, float pw0l) {
@@ -1038,7 +1350,10 @@ mbe_render_voiced_windowed(float* aout_buf, const mbe_parms* cur_mp, const mbe_p
         }
     }
 }
+#endif
 
+/* The voiced part as TIA-102.BABA renders it (the public synthesis; the codec
+ * paths render DVSI's subframes, mbe_subframe.h). */
 static void
 mbe_render_voiced_speech(float* aout_buf, const mbe_parms* cur_mp, const mbe_parms* prev_mp, int maxl, int N) {
     const float cw0 = cur_mp->w0;
@@ -1054,6 +1369,8 @@ mbe_render_voiced_speech(float* aout_buf, const mbe_parms* cur_mp, const mbe_par
         int prev_voiced = (prev_mp->Vl[l] == 1) && (pw0l < (float)M_PI);
 
         if (cur_voiced || prev_voiced) {
+            /* Phase/amplitude interpolation (Algorithms #134-138) for harmonics
+             * 1..7 at steady pitch, the windowed oscillators otherwise. */
             int use_interpolation = (l < 8) && cur_voiced && prev_voiced && (fabsf(cw0 - pw0) < (0.1f * cw0));
             if (use_interpolation) {
                 mbe_render_voiced_interpolated(aout_buf, cur_mp, prev_mp, l, N, cw0, pw0, pw0l);
@@ -1071,11 +1388,71 @@ enum mbe_speech_smoothing {
     MBE_SMOOTHING_NONE,        /* frame repeat: synthesize the model unchanged */
 };
 
+/* A frame the core mutes: noise in place of speech (P25 IMBE uses the
+ * TIA-102.BABA 7.8 level, [-5, 5] on s(n); D-STAR, ProVoice and direct callers
+ * the library comfort-noise level), with the model's progression kept. On the
+ * codec paths DVSI's pulse train and noise generator also run through it, so
+ * the next audible frame continues from where they stand. */
+static void
+mbe_render_muted_frame(float* aout_buf, mbe_parms* cur_mp, const mbe_parms* prev_mp, enum mbe_mute_noise mute_noise,
+                       enum mbe_voiced_synthesis voiced) {
+    if (voiced == MBE_VOICED_SYNTHESIS_DVSI) {
+        mbe_advance_subframes(cur_mp, prev_mp);
+    }
+    if (mute_noise == MBE_MUTE_NOISE_SPEC) {
+        mbe_synthesizeUniformNoisef(aout_buf, MBE_SPEC_MUTE_NOISE_AMPLITUDE * MBE_SPEECH_OUTPUT_GAIN);
+    } else {
+        mbe_synthesizeComfortNoisef(aout_buf);
+    }
+}
+
+/* The frame as TIA-102.BABA synthesizes it: s(n) before the output scale. */
+static void
+mbe_render_spec_frame(float* aout_buf, mbe_parms* cur_mp, mbe_parms* prev_mp, int N) {
+    /* Algorithm #117: generate the unvoiced noise buffer first, preserving
+     * per-stream overlap and LCG consumption independently of voiced phase. */
+    float noise_buffer[256];
+    const int subframe_overlap = mbe_spec_frame_noise(noise_buffer, cur_mp, prev_mp);
+
+    /* eq 128 and 129: Handle different L values between frames */
+    int maxl = mbe_reconcile_speech_model_lengths(cur_mp, prev_mp);
+
+    /* Integrate pulse position and regenerate phase from the spectral envelope. */
+    mbe_update_speech_phases(cur_mp, prev_mp, N);
+
+    /* Render with the low-band roll-off and the voicing gains; both models
+     * keep their decoded amplitudes and phases. A caller may pass one model as
+     * both frames: prepare it once. */
+    struct mbe_render_saved cur_saved, prev_saved;
+    const int shared_model = prev_mp == cur_mp;
+    mbe_render_prepare(cur_mp, &cur_saved, maxl, MBE_RENDER_VOICED_GAIN);
+    if (!shared_model) {
+        mbe_render_prepare(prev_mp, &prev_saved, maxl, MBE_RENDER_VOICED_GAIN);
+    }
+
+    mbe_render_voiced_speech(aout_buf, cur_mp, prev_mp, maxl, N);
+
+    /* Unvoiced components from the same per-frame noise buffer (TIA-102.BABA
+     * equations 117-126). */
+    mbe_fft_plan* plan = mbe_get_fft_plan();
+    if (plan) {
+        mbe_synthesizeUnvoicedFFTFrom(aout_buf, cur_mp, prev_mp, plan, noise_buffer, subframe_overlap);
+    }
+
+    mbe_render_restore(cur_mp, &cur_saved);
+    if (!shared_model) {
+        mbe_render_restore(prev_mp, &prev_saved);
+    }
+}
+
 static void
 mbe_synthesizeSpeechCore(float* aout_buf, mbe_parms* cur_mp, mbe_parms* prev_mp, enum mbe_speech_smoothing smoothing,
-                         float pre_enh_rm0, enum mbe_mute_noise mute_noise) {
+                         float pre_enh_rm0, enum mbe_mute_noise mute_noise, enum mbe_voiced_synthesis voiced,
+                         enum mbe_amplitude_limit limit) {
 
-    const int N = 160;
+    /* One frame length for the phase arithmetic, the window Ws and the
+     * voiced kernels, which process exactly MBE_VOICED_FRAME samples. */
+    const int N = MBE_VOICED_FRAME;
 
     if (MBE_UNLIKELY(!aout_buf)) {
         return;
@@ -1086,76 +1463,55 @@ mbe_synthesizeSpeechCore(float* aout_buf, mbe_parms* cur_mp, mbe_parms* prev_mp,
         return;
     }
 
-    /* Apply adaptive smoothing (Algorithms #111-116) before muting checks.
-     * JMBE computes/update smoothing state during parameter preparation even
-     * for frames that are subsequently muted. */
+    /* TIA-102.BABA equations 111-116: advance smoothing state before the
+     * mute decision so a muted frame retains its parameter progression. */
     if (smoothing == MBE_SMOOTHING_PRE_ENH_RM0) {
-        mbe_applyAdaptiveSmoothingWithRm0(cur_mp, prev_mp, pre_enh_rm0);
+        mbe_applyAdaptiveSmoothingWithRm0Limit(cur_mp, prev_mp, pre_enh_rm0, limit);
     } else if (smoothing == MBE_SMOOTHING_FROM_MODEL) {
         mbe_applyAdaptiveSmoothing(cur_mp, prev_mp);
     }
 
-    /* Frame muting:
-     * - JMBE IMBE path mutes on max repeats OR error-rate threshold.
-     * - JMBE AMBE path mutes on max repeats only (error-rate muting is not applied in AMBE synth path). */
+    /* The shared core checks repeat count and the IMBE error-rate threshold.
+     * AMBE codec paths apply their own additional muting rules. */
     if (mbe_should_mute_speech(cur_mp)) {
-        /* Muted frames output noise while preserving model progression: P25
-         * IMBE uses the TIA-102.BABA 7.8 level ([-5, 5] on s(n)); D-STAR,
-         * ProVoice and direct callers keep JMBE's comfort-noise level. */
-        if (mute_noise == MBE_MUTE_NOISE_SPEC) {
-            mbe_synthesizeUniformNoisef(aout_buf, MBE_SPEC_MUTE_NOISE_AMPLITUDE);
-        } else {
-            mbe_synthesizeComfortNoisef(aout_buf);
-        }
+        mbe_render_muted_frame(aout_buf, cur_mp, prev_mp, mute_noise, voiced);
         return;
     }
 
-    /* Algorithm #117: generate the unvoiced noise buffer first, preserving
-     * per-stream overlap and LCG consumption independently of voiced phase. */
-    float noise_buffer[256];
-    mbe_generate_noise_with_overlap(noise_buffer, &cur_mp->noiseSeed, cur_mp->noiseOverlap);
-
-    /* Initialize output buffer to zero */
     memset(aout_buf, 0, N * sizeof(float));
-
-    /* eq 128 and 129: Handle different L values between frames */
-    int maxl = mbe_reconcile_speech_model_lengths(cur_mp, prev_mp);
-
-    /* Integrate pulse position and regenerate phase from the spectral envelope. */
-    mbe_update_speech_phases(cur_mp, prev_mp, N);
-
-    /* Synthesize voiced components
-     * Use phase/amplitude interpolation (Algorithms #134-138) for low harmonics
-     * when pitch is stable, otherwise use windowed oscillator approach
-     */
-    mbe_render_voiced_speech(aout_buf, cur_mp, prev_mp, maxl, N);
-
-    /* Synthesize unvoiced components from the same per-frame noise buffer
-     * (JMBE Algorithms #117-126). */
-    mbe_fft_plan* plan = mbe_get_fft_plan();
-    if (plan) {
-        mbe_synthesizeUnvoicedFFTWithNoise(aout_buf, cur_mp, prev_mp, plan, noise_buffer);
+    if (voiced == MBE_VOICED_SYNTHESIS_DVSI) {
+        /* The codec paths render the frame in DVSI's subframes. */
+        mbe_synthesize_subframes(aout_buf, cur_mp, prev_mp, mbe_get_fft_plan(), MBE_RENDER_VOICED_GAIN_DVSI);
+    } else {
+        mbe_render_spec_frame(aout_buf, cur_mp, prev_mp, N);
     }
 
-    /* Match JMBE float-path soft clipping semantics for synthesized speech. */
+    /* Convert s(n) to output scale, then limit overloads to 95% headroom. */
+    for (int i = 0; i < N; i++) {
+        aout_buf[i] *= MBE_SPEECH_OUTPUT_GAIN;
+    }
     mbe_clipFloatBuffer(aout_buf, N);
 }
 
 void
 mbe_synthesizeSpeechWithPreEnhRm0f(float* aout_buf, mbe_parms* cur_mp, mbe_parms* prev_mp, float rm0,
-                                   enum mbe_mute_noise mute_noise) {
-    mbe_synthesizeSpeechCore(aout_buf, cur_mp, prev_mp, MBE_SMOOTHING_PRE_ENH_RM0, rm0, mute_noise);
+                                   enum mbe_mute_noise mute_noise, enum mbe_voiced_synthesis voiced,
+                                   enum mbe_amplitude_limit limit) {
+    mbe_synthesizeSpeechCore(aout_buf, cur_mp, prev_mp, MBE_SMOOTHING_PRE_ENH_RM0, rm0, mute_noise, voiced, limit);
 }
 
 void
-mbe_synthesizeRepeatedSpeechf(float* aout_buf, mbe_parms* cur_mp, mbe_parms* prev_mp) {
-    /* AMBE 3600x2450 repeat path, which never mutes inside synthesis. */
-    mbe_synthesizeSpeechCore(aout_buf, cur_mp, prev_mp, MBE_SMOOTHING_NONE, 0.0f, MBE_MUTE_NOISE_SPEC);
+mbe_synthesizeRepeatedSpeechf(float* aout_buf, mbe_parms* cur_mp, mbe_parms* prev_mp,
+                              enum mbe_voiced_synthesis voiced) {
+    /* Repeat paths, which never mute inside synthesis. */
+    mbe_synthesizeSpeechCore(aout_buf, cur_mp, prev_mp, MBE_SMOOTHING_NONE, 0.0f, MBE_MUTE_NOISE_SPEC, voiced,
+                             MBE_AMPLITUDE_LIMIT_SPEC);
 }
 
 void
 mbe_synthesizeSpeechf(float* aout_buf, mbe_parms* cur_mp, mbe_parms* prev_mp) {
-    mbe_synthesizeSpeechCore(aout_buf, cur_mp, prev_mp, MBE_SMOOTHING_FROM_MODEL, 0.0f, MBE_MUTE_NOISE_COMFORT);
+    mbe_synthesizeSpeechCore(aout_buf, cur_mp, prev_mp, MBE_SMOOTHING_FROM_MODEL, 0.0f, MBE_MUTE_NOISE_COMFORT,
+                             MBE_VOICED_SYNTHESIS_SPEC, MBE_AMPLITUDE_LIMIT_SPEC);
 }
 
 /**

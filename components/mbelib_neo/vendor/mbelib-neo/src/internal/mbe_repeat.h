@@ -26,11 +26,15 @@ mbe_copy_error_state(mbe_parms* dst, const mbe_parms* src) {
     dst->errorCount4 = src->errorCount4;
     dst->repeatCount = src->repeatCount;
     dst->mutingThreshold = src->mutingThreshold;
+    /* D-STAR keeps its error level for the mute in element 0 of PSIl. */
+    dst->PSIl[0] = src->PSIl[0];
 }
 
 /**
  * Tone oscillator phases and unvoiced-noise generator state, which must
- * continue rather than replay the previous frame's.
+ * continue rather than replay the previous frame's. The overlap buffers go
+ * together: noiseOverlap says, in its last element, which rendering wrote
+ * previousUw (mbe_unvoiced_fft.h).
  */
 static inline void
 mbe_copy_generator_state(mbe_parms* dst, const mbe_parms* src) {
@@ -38,6 +42,7 @@ mbe_copy_generator_state(mbe_parms* dst, const mbe_parms* src) {
     dst->tonePhase = src->tonePhase;
     dst->noiseSeed = src->noiseSeed;
     memcpy(dst->noiseOverlap, src->noiseOverlap, sizeof(dst->noiseOverlap));
+    memcpy(dst->previousUw, src->previousUw, sizeof(dst->previousUw));
 }
 
 /**

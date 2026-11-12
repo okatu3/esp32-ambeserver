@@ -1,7 +1,8 @@
 /* dstar_pc: a software-only D-STAR station for reflectors, with a window (README.md).
  * Settings are kept in dstar_pc.ini next to the program. F2 toggles PTT like the button.
- * Look: a dark theme drawn over the standard Windows controls - the main window shows the station (summary cards,
- * the yellow PTT pill, meters, last heard, log); every setting is in the 設定 window, the encoder tuning in its own. */
+ * Look: a dark theme drawn over the standard Windows controls, after a radio's display - the main window shows a
+ * black panel with what we are linked to in green, the connection fields, last heard, the log, the yellow PTT key
+ * and the meters; every other setting is in the 設定 window. */
 #define WIN32_LEAN_AND_MEAN
 #define UNICODE
 #define _UNICODE
@@ -18,27 +19,26 @@
 
 #include "audio_win.h"
 #include "engine.h"
-#include "telegram.h"
+#include "version.h"
 #include "mic_win.h"
 
 enum {
     ID_NAME = 100, ID_HOST, ID_MODULE, ID_PROTO, ID_CONNECT, ID_MYCALL, ID_SUFFIX, ID_UR, ID_MSG, ID_MIC, ID_SPK,
     ID_TXGAIN, ID_RXGAIN, ID_JITTER, ID_PTT, ID_STATUS, ID_RXINFO, ID_HEARD, ID_LOG,
-    ID_SAVEWAV, ID_MODE, ID_COMPORT, ID_RPLAY, ID_RMON, ID_RNET, ID_RADIOSTAT, ID_COMHINT, ID_TUNEBTN, ID_CODER,
-    ID_CODERADDR, ID_SETBTN, ID_SETCLOSE, ID_COMPICK, ID_REFLPICK, ID_REFLHINT, ID_URKIND, ID_TGON, ID_TGFILTER,
-    ID_TGTOKEN, ID_TGCHAT, ID_TGOWN, ID_TGTEST, ID_TGREMOTE, ID_TGNOCONF, ID_TIMER = 1
+    ID_SAVEWAV, ID_MODE, ID_COMPORT, ID_RPLAY, ID_RMON, ID_RNET, ID_RADIOSTAT, ID_COMHINT, ID_CODER,
+    ID_CODERADDR, ID_SETBTN, ID_SETCLOSE, ID_COMPICK, ID_REFLPICK, ID_REFLHINT, ID_URKIND,
+    ID_TIMER = 1
 };
 #define WM_APP_LOG (WM_APP + 1)
 #define WM_APP_HOSTS (WM_APP + 2)   /* the list download finished (wp = files fetched) */
 
 static HWND s_wnd, s_set_wnd, s_ctl[64];
-static HFONT s_font, s_small, s_val, s_title, s_big, s_ptt;
+static HFONT s_font, s_small, s_val, s_big, s_ptt, s_mono, s_hero;
 static int s_dpi = 96;
 static wchar_t s_ini[MAX_PATH];
 static bool s_connected, s_tx_warned;
 static int s_heard_shown = -1;
 static char s_heard_top[32];
-static char s_tune[256];           /* encoder tuning that differs from the defaults (tuning window) */
 static bool s_loading;             /* settings being filled in: no auto-fill, hints or completion */
 
 static int S(int v)
@@ -52,27 +52,35 @@ static HWND ctl(int id)
 }
 
 /* ------------------------------------------------------------------ look: colours, drawing helpers */
-/* No pure white text or lines: soft violet-grey text on a dark violet-black, the one strong colour is the PTT. */
-#define C_BG        RGB(0x15, 0x14, 0x1c)
-#define C_CARD      RGB(0x22, 0x20, 0x2d)
-#define C_FIELD     RGB(0x30, 0x2d, 0x3f)
-#define C_FIELD_OFF RGB(0x1c, 0x1a, 0x25)
-#define C_TEXT      RGB(0xd9, 0xd6, 0xf2)
-#define C_LABEL     RGB(0x8f, 0x8b, 0xc0)
-#define C_MUTED     RGB(0x6c, 0x68, 0x94)
-#define C_LINE      RGB(0x34, 0x31, 0x3f)
-#define C_BTN       RGB(0x34, 0x31, 0x46)
-#define C_BTN_DOWN  RGB(0x44, 0x40, 0x5a)
-#define C_BTN_TEXT  RGB(0xd0, 0xcc, 0xf0)
-#define C_ON        RGB(0xb8, 0xb2, 0xef)
-#define C_PTT       RGB(0xff, 0xc4, 0x00)
-#define C_PTT_DOWN  RGB(0xe6, 0xad, 0x00)
-#define C_PTT_TEXT  RGB(0x3a, 0x2a, 0x00)
+/* A radio's display: neutral near-black surfaces, black panels with a thin rim for what the station shows
+ * (reflector, log), phosphor green for live values, and one strong colour, the yellow PTT. */
+#define C_BG        RGB(0x16, 0x18, 0x1d)
+#define C_CARD      RGB(0x1e, 0x20, 0x26)
+#define C_PANEL     RGB(0x05, 0x05, 0x06)
+#define C_RIM       RGB(0x2c, 0x2f, 0x36)
+#define C_FIELD     RGB(0x10, 0x11, 0x15)
+#define C_FIELD_OFF RGB(0x19, 0x1b, 0x20)
+#define C_TEXT      RGB(0xe4, 0xe6, 0xea)
+#define C_LABEL     RGB(0x9a, 0x9e, 0xa8)
+#define C_MUTED     RGB(0x6a, 0x6e, 0x78)
+#define C_LINE      RGB(0x34, 0x37, 0x3e)
+#define C_BTN       RGB(0x24, 0x26, 0x2c)
+#define C_BTN_DOWN  RGB(0x32, 0x35, 0x3c)
+#define C_BTN_RIM   RGB(0x38, 0x3b, 0x42)
+#define C_BTN_TEXT  RGB(0xe4, 0xe6, 0xea)
+#define C_GREEN     RGB(0x7d, 0xfc, 0x9a)
+#define C_GREEN_DIM RGB(0x5f, 0xc9, 0x7e)
+#define C_ON        C_GREEN
+#define C_PTT       RGB(0xf2, 0xb7, 0x05)
+#define C_PTT_DOWN  RGB(0xd9, 0xa4, 0x04)
+#define C_PTT_EDGE  RGB(0xa4, 0x7a, 0x02)
+#define C_PTT_TEXT  RGB(0x1a, 0x16, 0x08)
 #define C_TX        RGB(0xe5, 0x48, 0x4d)
+#define C_TX_EDGE   RGB(0x9c, 0x2a, 0x2e)
 #define C_TX_TEXT   RGB(0x2c, 0x07, 0x08)
 #define C_TX_LABEL  RGB(0xff, 0x8f, 0x8f)
-#define C_RX        RGB(0x7f, 0xd0, 0xb0)
-#define C_RX_LABEL  RGB(0x9f, 0xe1, 0xb0)
+#define C_RX        C_GREEN
+#define C_RX_LABEL  C_GREEN
 
 enum { K_BUTTON = 1, K_PTT, K_TOGGLE };   /* owner-drawn button kinds (property "kind") */
 
@@ -425,17 +433,26 @@ static bool draw_item(const DRAWITEMSTRUCT *d)
         DrawTextW(dc, t, -1, &tr, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
         return true;
     }
-    COLORREF fill, fg;
-    if (kind == K_PTT) {
+    if (kind == K_PTT) {                       /* a key: the pill stands on a darker edge and sinks when pressed */
         bool tx = GetPropW(b, L"tx") != NULL;
-        fill = !en ? C_FIELD : (tx ? C_TX : (down ? C_PTT_DOWN : C_PTT));
-        fg = !en ? C_MUTED : (tx ? C_TX_TEXT : C_PTT_TEXT);
-    } else {
-        fill = down ? C_BTN_DOWN : C_BTN;
-        fg = en ? (focus ? C_ON : C_BTN_TEXT) : C_MUTED;
+        COLORREF fill = !en ? C_BTN : (tx ? C_TX : (down ? C_PTT_DOWN : C_PTT));
+        COLORREF edge = !en ? C_FIELD : (tx ? C_TX_EDGE : C_PTT_EDGE);
+        int depth = S(6), sink = down && en ? S(3) : 0;
+        RECT base = r, top = r;
+        base.top += depth;
+        top.top += sink;
+        top.bottom -= depth - sink;
+        fill_round(dc, base, (base.bottom - base.top) / 2, edge);
+        fill_round(dc, top, (top.bottom - top.top) / 2, fill);
+        SetTextColor(dc, !en ? C_MUTED : (tx ? C_TX_TEXT : C_PTT_TEXT));
+        DrawTextW(dc, t, -1, &top, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
+        return true;
     }
-    fill_round(dc, r, (r.bottom - r.top) / 2, fill);
-    SetTextColor(dc, fg);
+    RECT in = r;                               /* a flat key with a thin rim */
+    InflateRect(&in, -1, -1);
+    fill_round(dc, r, S(7), focus ? C_GREEN_DIM : C_BTN_RIM);
+    fill_round(dc, in, S(6), down ? C_BTN_DOWN : C_BTN);
+    SetTextColor(dc, en ? C_BTN_TEXT : C_MUTED);
     DrawTextW(dc, t, -1, &r, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
     return true;
 }
@@ -452,7 +469,7 @@ static LRESULT ctl_color(UINT msg, HDC dc, HWND c)
         if (!GetPropW(c, L"bg")) {
             bg = C_FIELD;                        /* a drop-down's list */
         }
-        SetTextColor(dc, C_TEXT);
+        SetTextColor(dc, get_color(c, L"fg", C_TEXT));
         SetBkColor(dc, bg);
         return (LRESULT)brush(bg);
     }
@@ -477,6 +494,7 @@ typedef struct {
     RECT cards[8];                           /* logical */
     const wchar_t *titles[8];
     int n;
+    bool panel[8];                           /* a black panel with a rim instead of a card */
 } card_set_t;
 
 /* Background, cards and the rounded boxes behind the input fields of a window. */
@@ -488,7 +506,14 @@ static void paint_surface(HWND h, HDC dc, const card_set_t *cs)
     for (int i = 0; cs && i < cs->n; ++i) {
         RECT r = rect_s(cs->cards[i].left, cs->cards[i].top, cs->cards[i].right - cs->cards[i].left,
                         cs->cards[i].bottom - cs->cards[i].top);
-        fill_round(dc, r, S(14), C_CARD);
+        if (cs->panel[i]) {
+            RECT in = r;
+            InflateRect(&in, -1, -1);
+            fill_round(dc, r, S(12), C_RIM);
+            fill_round(dc, in, S(11), C_PANEL);
+        } else {
+            fill_round(dc, r, S(12), C_CARD);
+        }
         if (cs->titles[i]) {
             text_at(dc, s_small, C_LABEL, cs->cards[i].left + 16, cs->cards[i].top + 10, 300, 18, cs->titles[i], 0);
         }
@@ -732,11 +757,6 @@ static void load_settings(void)
 {
     GetPrivateProfileStringW(L"station", L"com_port", L"COM21", s_port_rs, 300, s_ini);
     GetPrivateProfileStringW(L"station", L"radio_port", L"", s_port_radio, 300, s_ini);
-    {
-        wchar_t w[256];
-        GetPrivateProfileStringW(L"station", L"tune", L"", w, 256, s_ini);
-        WideCharToMultiByte(CP_ACP, 0, w, -1, s_tune, sizeof(s_tune), NULL, NULL);
-    }
     tg_set(ctl(ID_RPLAY), GetPrivateProfileIntW(L"station", L"radio_play", 1, s_ini) != 0);
     tg_set(ctl(ID_RMON), GetPrivateProfileIntW(L"station", L"radio_monitor", 0, s_ini) != 0);
     tg_set(ctl(ID_RNET), GetPrivateProfileIntW(L"station", L"radio_net", 1, s_ini) != 0);
@@ -761,18 +781,6 @@ static void load_settings(void)
     SendMessageW(ctl(ID_MIC), CB_SETCURSEL, GetPrivateProfileIntW(L"station", L"mic", -1, s_ini) + 1, 0);
     SendMessageW(ctl(ID_SPK), CB_SETCURSEL, GetPrivateProfileIntW(L"station", L"speaker", -1, s_ini) + 1, 0);
     tg_set(ctl(ID_SAVEWAV), GetPrivateProfileIntW(L"station", L"save_wav", 0, s_ini) != 0);
-    tg_set(ctl(ID_TGON), GetPrivateProfileIntW(L"telegram", L"on", 0, s_ini) != 0);
-    tg_set(ctl(ID_TGOWN), GetPrivateProfileIntW(L"telegram", L"own_tx", 0, s_ini) != 0);
-    tg_set(ctl(ID_TGREMOTE), GetPrivateProfileIntW(L"telegram", L"remote", 0, s_ini) != 0);
-    tg_set(ctl(ID_TGNOCONF), GetPrivateProfileIntW(L"telegram", L"no_confirm", 0, s_ini) != 0);
-    SendMessageW(ctl(ID_TGFILTER), CB_SETCURSEL, GetPrivateProfileIntW(L"telegram", L"to_me_only", 0, s_ini) != 0, 0);
-    {
-        wchar_t w[130];
-        GetPrivateProfileStringW(L"telegram", L"token", L"", w, 130, s_ini);
-        SetWindowTextW(ctl(ID_TGTOKEN), w);
-        GetPrivateProfileStringW(L"telegram", L"chat_id", L"", w, 130, s_ini);
-        SetWindowTextW(ctl(ID_TGCHAT), w);
-    }
 }
 
 static void save_settings(void)
@@ -801,19 +809,6 @@ static void save_settings(void)
     ini_put_int(L"mic", (int)SendMessageW(ctl(ID_MIC), CB_GETCURSEL, 0, 0) - 1);
     ini_put_int(L"speaker", (int)SendMessageW(ctl(ID_SPK), CB_GETCURSEL, 0, 0) - 1);
     ini_put_int(L"save_wav", tg_get(ctl(ID_SAVEWAV)));
-    {
-        wchar_t w[130];
-        WritePrivateProfileStringW(L"telegram", L"on", tg_get(ctl(ID_TGON)) ? L"1" : L"0", s_ini);
-        WritePrivateProfileStringW(L"telegram", L"own_tx", tg_get(ctl(ID_TGOWN)) ? L"1" : L"0", s_ini);
-        WritePrivateProfileStringW(L"telegram", L"remote", tg_get(ctl(ID_TGREMOTE)) ? L"1" : L"0", s_ini);
-        WritePrivateProfileStringW(L"telegram", L"no_confirm", tg_get(ctl(ID_TGNOCONF)) ? L"1" : L"0", s_ini);
-        WritePrivateProfileStringW(L"telegram", L"to_me_only",
-                                   SendMessageW(ctl(ID_TGFILTER), CB_GETCURSEL, 0, 0) == 1 ? L"1" : L"0", s_ini);
-        GetWindowTextW(ctl(ID_TGTOKEN), w, 130);
-        WritePrivateProfileStringW(L"telegram", L"token", w, s_ini);
-        GetWindowTextW(ctl(ID_TGCHAT), w, 130);
-        WritePrivateProfileStringW(L"telegram", L"chat_id", w, s_ini);
-    }
 }
 
 static void get_a(int id, char *out, int size)
@@ -851,6 +846,17 @@ static void append_logw(const wchar_t *w)
     }
     LRESULT i = SendMessageW(lb, LB_ADDSTRING, 0, (LPARAM)w);
     SendMessageW(lb, LB_SETTOPINDEX, i, 0);
+    static int widest;                       /* a bar to scroll sideways only once a line is wider than the panel */
+    HDC dc = GetDC(lb);
+    HGDIOBJ old = SelectObject(dc, (HFONT)SendMessageW(lb, WM_GETFONT, 0, 0));
+    SIZE sz = { 0, 0 };
+    GetTextExtentPoint32W(dc, w, (int)wcslen(w), &sz);
+    SelectObject(dc, old);
+    ReleaseDC(lb, dc);
+    if (sz.cx + S(12) > widest) {
+        widest = sz.cx + S(12);
+        SendMessageW(lb, LB_SETHORIZONTALEXTENT, (WPARAM)widest, 0);
+    }
 }
 
 static void append_log(const char *line)   /* the engine's lines (ANSI) */
@@ -871,21 +877,35 @@ static void engine_log(const char *line)    /* engine thread: hand the line to t
 }
 
 /* ------------------------------------------------------------------ main window: layout and summary */
-/* Logical layout (96 dpi units), two columns so it fits a 1080-line screen at 150 %:
- * left = the connection fields used most (as in the earlier window) and the PTT, right = station summary
- * (callsign, radio, encoder; click = 設定), last heard, log. */
-#define MAIN_W   956
-#define MAIN_H   520
-static const RECT QUICK_R = { 12, 88, 472, 348 }, PTT_R = { 12, 360, 472, 508 };
-static const RECT INFO_R = { 484, 88, 944, 196 }, HEARD_R = { 484, 208, 944, 340 }, LOG_R = { 484, 352, 944, 508 };
-static const RECT METER_R = { 226, 424, 460, 460 };
+/* Logical layout (96 dpi units), 960 x 600 (fits a 1080-line screen at 150 %):
+ *   header  name and version; 設定, 接続 / 切断
+ *   left    the display panel (what we are linked to), the connection fields in two cards with their hint line,
+ *           the log, the PTT key with the status beside it
+ *   right   the station card (callsign, radio, encoder; click = 設定), the level card (meters, under them last
+ *           heard and the details of the station), the radio's state */
+#define MAIN_W   960
+#define MAIN_H   600
+static const RECT HERO_R = { 18, 68, 657, 210 };
+static const RECT FORM_R = { 18, 224, 325, 384 }, CONN_R = { 339, 224, 657, 384 };
+static const RECT LOG_R = { 18, 410, 657, 492 };
+static const RECT HEARD_R = { 672, 288, 942, 426 };   /* inside the level card, under the meters */
+static const RECT INFO_R = { 672, 68, 942, 172 }, LEVEL_R = { 672, 186, 942, 522 };
+/* The LIST button stands right after the word it belongs to: リフレクター (the reflector list) or, with RS-MS3W,
+ * UR（宛先） (the JARL repeaters as destinations). */
+#define LIST_X       116
+#define LIST_Y_REFL  (224 + 12 + 3)
+#define LIST_Y_UR    (224 + 12 + 3 + 3 * 36)
+static const RECT METER_R = { 688, 224, 926, 276 };
 static card_set_t s_main_cards = {
-    { { 12, 88, 472, 348 }, { 12, 360, 472, 508 }, { 484, 88, 944, 196 }, { 484, 208, 944, 340 }, { 484, 352, 944, 508 } },
-    { L"接続", NULL, NULL, L"ラストハード", L"ログ" }, 5 };
+    { { 18, 68, 657, 210 }, { 18, 224, 325, 384 }, { 339, 224, 657, 384 }, { 18, 410, 657, 492 },
+      { 672, 68, 942, 172 }, { 672, 186, 942, 522 } },
+    { NULL }, 6, { true, false, false, true, false, false } };
 
 typedef struct {
-    wchar_t title[80], sub[160];
-    wchar_t row[3][220];
+    bool live;                               /* connected: the panel is lit */
+    wchar_t label[16], title[80], sub[160];  /* the display panel */
+    wchar_t row[3][80];                      /* station card: callsign, radio, encoder */
+    wchar_t detail[3][220];                  /* level card: message, radio options */
 } summary_t;
 static summary_t s_sum;
 static int s_mic_pos, s_rx_pos;            /* meters, 0..60 */
@@ -893,7 +913,7 @@ static int s_mic_pos, s_rx_pos;            /* meters, 0..60 */
 /* What the running connection is (set by 接続): the status and title show this, not the fields edited since. */
 static struct {
     LRESULT mode;
-    char name[16], mod[4], port[16], ur[16], proto[8];
+    char name[16], mod[4], port[16], ur[16], proto[8], host[128];
 } s_live;
 
 static void make_summary(summary_t *s)
@@ -915,74 +935,143 @@ static void make_summary(summary_t *s)
     if (sp) {
         *sp = 0;                                 /* "COM15  USB Serial Port" -> "COM15" */
     }
+    s->live = s_connected;
+    LRESULT shown = s_connected ? s_live.mode : mi;
+    wcscpy(s->label, shown == 1 ? L"RS-MS3W" : (shown == 2 ? L"LOCAL" : L"REFLECTOR"));
     if (s_connected) {                           /* the running connection */
         if (s_live.mode == 1) {
-            swprintf(s->title, 80, L"RS-MS3W  %hs", s_live.ur[0] ? s_live.ur : "CQCQCQ");
+            swprintf(s->title, 80, L"%hs", s_live.ur[0] ? s_live.ur : "CQCQCQ");
             swprintf(s->sub, 160, L"接続中  ·  JARL 網・ターミナルモード  ·  %hs", s_live.port);
         } else if (s_live.mode == 2) {
-            swprintf(s->title, 80, L"ローカル");
-            swprintf(s->sub, 160, L"接続中  ·  ネットなし、無線機とだけ  ·  %hs", s_live.port);
+            swprintf(s->title, 80, L"%hs", s_live.port);
+            swprintf(s->sub, 160, L"接続中  ·  ネットなし、無線機とだけ");
         } else {
             swprintf(s->title, 80, L"%hs %hs", s_live.name, s_live.mod);
-            swprintf(s->sub, 160, L"接続中  ·  リフレクター  ·  %hs", s_live.proto);
+            swprintf(s->sub, 160, L"接続中  ·  %hs  ·  %hs", s_live.proto, s_live.host);
         }
     } else if (mi == 1) {
-        swprintf(s->title, 80, L"RS-MS3W  %ls", ur[0] ? ur : L"CQCQCQ");
+        swprintf(s->title, 80, L"%ls", ur[0] ? ur : L"CQCQCQ");
         swprintf(s->sub, 160, L"未接続  ·  JARL 網・ターミナルモード  ·  %ls", port[0] ? port : L"COM なし");
     } else if (mi == 2) {
-        swprintf(s->title, 80, L"ローカル");
-        swprintf(s->sub, 160, L"未接続  ·  ネットなし、無線機とだけ  ·  %ls", port[0] ? port : L"無線機なし");
+        swprintf(s->title, 80, L"%ls", port[0] ? port : L"------");
+        swprintf(s->sub, 160, L"未接続  ·  ネットなし、無線機とだけ%ls", port[0] ? L"" : L"  ·  無線機なし");
     } else {
-        swprintf(s->title, 80, L"%ls %ls", name[0] ? name : L"（リフレクター）", mod);
-        swprintf(s->sub, 160, L"未接続  ·  リフレクター  ·  %ls  ·  %ls", proto, host[0] ? host : L"ホスト未設定");
+        swprintf(s->title, 80, L"%ls %ls", name[0] ? name : L"------", mod);
+        swprintf(s->sub, 160, L"未接続  ·  %ls  ·  %ls", proto, host[0] ? host : L"ホスト未設定");
     }
-    swprintf(s->row[0], 220, L"%ls%ls%ls%ls%ls%ls%ls", call[0] ? call : L"（コールサイン未設定）", sfx[0] ? L" / " : L"", sfx,
-             msg[0] ? L"   ·   " : L"", msg,
-             !tg_get(ctl(ID_TGON)) ? L""
-             : SendMessageW(ctl(ID_TGFILTER), CB_GETCURSEL, 0, 0) == 1 ? L"   ·   Telegram（自分あて）"
-                                                                        : L"   ·   Telegram",
-             tg_get(ctl(ID_TGREMOTE)) ? L"   ·   スマホから送信" : L"");
+    swprintf(s->row[0], 80, L"%ls%ls%ls", call[0] ? call : L"未設定", sfx[0] ? L" / " : L"", sfx);
     if (mi == 1) {
-        swprintf(s->row[1], 220, L"RS-MS3W が相手（この PC が無線機の役）");
-    } else if (!port[0]) {
-        swprintf(s->row[1], 220, L"使わない");
-    } else if (mi == 2) {
-        swprintf(s->row[1], 220, L"%ls  ·  送受信とも無線機と", port);
+        swprintf(s->row[1], 80, L"RS-MS3W が相手");
     } else {
-        swprintf(s->row[1], 220, L"%ls  ·  %ls%ls%ls", port, tg_get(ctl(ID_RPLAY)) ? L"受信を鳴らす  " : L"",
-                 tg_get(ctl(ID_RMON)) ? L"自分の送信も  " : L"", tg_get(ctl(ID_RNET)) ? L"送信をリフレクターへ" : L"");
+        swprintf(s->row[1], 80, L"%ls", port[0] ? port : L"使わない");
     }
-    swprintf(s->row[2], 220, L"%ls  ·  調整：%ls%hs",
-             SendMessageW(ctl(ID_CODER), CB_GETCURSEL, 0, 0) == 1 ? addr : L"内蔵（この PC）",
-             s_tune[0] ? L"既定から変更 " : L"既定のまま", s_tune);   /* (s_tune is ASCII) */
+    swprintf(s->row[2], 80, L"%ls", SendMessageW(ctl(ID_CODER), CB_GETCURSEL, 0, 0) == 1 ? addr : L"内蔵（この PC）");
+
+    if (msg[0]) {
+        swprintf(s->detail[0], 220, L"メッセージ  %ls", msg);
+    }
+    if (mi == 1) {
+        swprintf(s->detail[1], 220, L"無線機  この PC が RS-MS3W の無線機の役");
+    } else if (port[0] && mi == 2) {
+        swprintf(s->detail[1], 220, L"無線機  送受信とも無線機と");
+    } else if (port[0]) {
+        bool play = tg_get(ctl(ID_RPLAY)), mon = tg_get(ctl(ID_RMON)), net = tg_get(ctl(ID_RNET));
+        swprintf(s->detail[1], 220, L"無線機  %ls%ls%ls%ls", play ? L"受信を鳴らす　" : L"", mon ? L"自分の送信も　" : L"",
+                 net ? L"送信をリフレクターへ" : L"", play || mon || net ? L"" : L"つなぐだけ");
+    }
+}
+
+/* Small capitals with wide letter spacing: the panel and card headings. */
+static void caps_at(HDC dc, COLORREF c, int x, int y, int w, const wchar_t *t)
+{
+    int old = SetTextCharacterExtra(dc, S(3));
+    text_at(dc, s_small, c, x, y, w, 18, t, 0);
+    SetTextCharacterExtra(dc, old);
+}
+
+/* The display's big line: lit (green with a halo) while connected, dark otherwise. The halo is the text drawn
+ * in three darkening rings around its place. */
+static void hero_text(HDC dc, bool lit, int x, int y, int w, int h, const wchar_t *t)
+{
+    static const signed char DIR[12][2] = { { 10, 0 }, { 9, 5 }, { 5, 9 }, { 0, 10 }, { -5, 9 }, { -9, 5 },
+                                            { -10, 0 }, { -9, -5 }, { -5, -9 }, { 0, -10 }, { 5, -9 }, { 9, -5 } };
+    static const COLORREF RING[3] = { RGB(0x08, 0x1c, 0x10), RGB(0x10, 0x36, 0x1d), RGB(0x1d, 0x5c, 0x32) };
+    static const int RADIUS[3] = { 50, 32, 15 };       /* tenths of a logical pixel */
+    RECT r = rect_s(x, y, w, h);
+    SelectObject(dc, s_hero);
+    SetBkMode(dc, TRANSPARENT);
+    UINT fmt = DT_NOPREFIX | DT_SINGLELINE | DT_END_ELLIPSIS | DT_VCENTER;
+    for (int ring = 0; lit && ring < 3; ++ring) {
+        SetTextColor(dc, RING[ring]);
+        for (int i = 0; i < 12; ++i) {
+            RECT o = r;
+            OffsetRect(&o, MulDiv(DIR[i][0] * RADIUS[ring], s_dpi, 9600), MulDiv(DIR[i][1] * RADIUS[ring], s_dpi, 9600));
+            DrawTextW(dc, t, -1, &o, fmt);
+        }
+    }
+    SetTextColor(dc, lit ? C_GREEN : C_MUTED);
+    DrawTextW(dc, t, -1, &r, fmt);
+}
+
+/* A level bar in four segments (the gaps are marks on the scale), lit from the left up to pos (0..60). */
+static void meter_bar(HDC dc, int x, int y, int w, int pos, COLORREF lit)
+{
+    static const int EDGE[5] = { 0, 36, 60, 73, 100 };
+    int fill = w * pos / 60;
+    for (int i = 0; i < 4; ++i) {
+        int a = w * EDGE[i] / 100, b = w * EDGE[i + 1] / 100 - (i < 3 ? 2 : 0);
+        fill_round(dc, rect_s(x + a, y, b - a, 6), S(2), C_LINE);
+        if (fill > a + 2) {
+            fill_round(dc, rect_s(x + a, y, (fill < b ? fill : b) - a, 6), S(2), lit);
+        }
+    }
 }
 
 static void main_extra(HDC dc)
 {
     static const wchar_t *const LAB[3] = { L"自局", L"無線機", L"符号化" };
-    text_at(dc, s_small, C_LABEL, 20, 14, 300, 16, L"dstar_pc", 0);
-    text_at(dc, s_title, C_TEXT, 20, 30, 440, 30, s_sum.title, 0);
-    text_at(dc, s_small, C_MUTED, 20, 62, 680, 16, s_sum.sub, 0);
+    /* header */
+    caps_at(dc, C_LABEL, 18, 29, 70, L"D-STAR");
+    text_at(dc, s_val, C_TEXT, 92, 26, 70, 22, L"dstar_pc", DT_VCENTER);
+    text_at(dc, s_small, C_MUTED, 160, 29, 400, 18, L"ソフトウェア AMBE   ·   " DSTAR_PC_VERSION_W, 0);
+
+    /* the display */
+    caps_at(dc, s_sum.live ? C_GREEN_DIM : C_MUTED, HERO_R.left + 21, HERO_R.top + 18, 300, s_sum.label);
+    hero_text(dc, s_sum.live, HERO_R.left + 19, HERO_R.top + 36, HERO_R.right - HERO_R.left - 38, 64, s_sum.title);
+    text_at(dc, s_mono, s_sum.live ? C_GREEN_DIM : C_MUTED, HERO_R.left + 21, HERO_R.top + 108,
+            HERO_R.right - HERO_R.left - 42, 22, s_sum.sub, DT_VCENTER);
+
+    /* the station */
     for (int i = 0; i < 3; ++i) {
-        int y = INFO_R.top + 12 + i * 32;
-        text_at(dc, s_small, C_LABEL, INFO_R.left + 16, y + 3, 60, 18, LAB[i], 0);
-        text_at(dc, s_font, C_TEXT, INFO_R.left + 80, y, i == 2 ? 286 : 364, 22, s_sum.row[i], DT_VCENTER);
+        int y = INFO_R.top + 14 + i * 28;
+        text_at(dc, s_font, C_LABEL, INFO_R.left + 16, y, 60, 22, LAB[i], DT_VCENTER);
+        text_at(dc, i == 0 ? s_mono : s_font, i == 0 ? C_GREEN : C_TEXT, INFO_R.left + 78, y,
+                INFO_R.right - INFO_R.left - 94, 22, s_sum.row[i], DT_VCENTER | DT_RIGHT);
     }
-    /* meters: thin rounded bars */
+
+    /* levels, then what else the station is set to */
+    caps_at(dc, C_LABEL, LEVEL_R.left + 16, LEVEL_R.top + 14, 120, L"LEVEL");
     const wchar_t *ml[2] = { L"マイク", L"受信" };
     int pos[2] = { s_mic_pos, s_rx_pos };
-    COLORREF col[2] = { C_ON, C_RX };
     for (int i = 0; i < 2; ++i) {
-        int y = METER_R.top + i * 18;
-        text_at(dc, s_small, C_LABEL, METER_R.left, y, 44, 16, ml[i], 0);
-        RECT track = rect_s(METER_R.left + 48, y + 6, METER_R.right - METER_R.left - 48, 6);
-        fill_round(dc, track, S(3), C_LINE);
-        RECT bar = track;
-        bar.right = bar.left + (track.right - track.left) * pos[i] / 60;
-        if (bar.right - bar.left >= S(6)) {
-            fill_round(dc, bar, S(3), col[i]);
-        }
+        int y = METER_R.top + 4 + i * 30;
+        text_at(dc, s_font, C_LABEL, METER_R.left, y, 52, 20, ml[i], DT_VCENTER);
+        meter_bar(dc, METER_R.left + 56, y + 7, METER_R.right - METER_R.left - 56, pos[i], C_GREEN);
     }
+    caps_at(dc, C_LABEL, HEARD_R.left + 16, HEARD_R.top, 200, L"LAST HEARD");
+    int dy = HEARD_R.bottom + 8;
+    for (int i = 0; i < 3; ++i) {
+        if (!s_sum.detail[i][0] || dy > LEVEL_R.bottom - 22) {
+            continue;
+        }
+        RECT r = rect_s(LEVEL_R.left + 16, dy, LEVEL_R.right - LEVEL_R.left - 32, LEVEL_R.bottom - 6 - dy);
+        SelectObject(dc, s_small);
+        SetTextColor(dc, C_MUTED);
+        SetBkMode(dc, TRANSPARENT);
+        dy += MulDiv(DrawTextW(dc, s_sum.detail[i], -1, &r, DT_WORDBREAK | DT_NOPREFIX | DT_END_ELLIPSIS), 96, s_dpi) + 4;
+    }
+
+    caps_at(dc, C_LABEL, LOG_R.left + 16, LOG_R.top + 8, 200, L"LOG");
 }
 
 /* ------------------------------------------------------------------ status */
@@ -1068,7 +1157,7 @@ static void update_status(void)
     if ((IsWindowEnabled(ptt) != 0) != (st.link == LINK_UP)) {
         EnableWindow(ptt, st.link == LINK_UP);
     }
-    set_text_if(ptt, st.tx ? L"送信をやめる (F2)" : L"送信 PTT (F2)");
+    set_text_if(ptt, st.tx ? L"送信をやめる（F2）" : L"送信 PTT（F2）");
 
     int mp = meter_fall(s_mic_pos, st.tx ? bar_pos(st.mic_dbfs) : 0);   /* only what is sent / heard */
     int rp = meter_fall(s_rx_pos, st.rx ? rx_bar_pos(st.rx_dbfs) : 0);
@@ -1110,9 +1199,10 @@ static void update_status(void)
         SendMessageW(lb, LB_RESETCONTENT, 0, 0);
         for (int i = 0; i < st.heard_n; ++i) {
             const heard_t *h = &st.heard[i];
-            swprintf(s, 300, L"%hs  %-12hs  %5.1f 秒   UR %-8hs  RPT1 %hs", h->time, h->call, h->seconds, h->ur, h->rpt1);
+            swprintf(s, 300, L"%hs %hs %.1f秒   UR %hs  RPT1 %hs", h->time, h->call, h->seconds, h->ur, h->rpt1);
             SendMessageW(lb, LB_ADDSTRING, 0, (LPARAM)s);
         }
+        SendMessageW(lb, LB_SETHORIZONTALEXTENT, st.heard_n ? S(470) : 0, 0);   /* UR and RPT1 are to the right */
         s_heard_shown = st.heard_n;
         snprintf(s_heard_top, sizeof(s_heard_top), "%s", st.heard_n ? st.heard[0].time : "");
     }
@@ -1120,10 +1210,11 @@ static void update_status(void)
     make_summary(&sum);
     if (memcmp(&sum, &s_sum, sizeof(sum)) != 0) {
         s_sum = sum;
-        RECT r = rect_s(0, 0, 720, 84), info = rect_s(INFO_R.left, INFO_R.top, INFO_R.right - INFO_R.left,
-                                                    INFO_R.bottom - INFO_R.top);
-        InvalidateRect(s_wnd, &r, FALSE);
-        InvalidateRect(s_wnd, &info, FALSE);
+        const RECT *part[3] = { &HERO_R, &INFO_R, &LEVEL_R };
+        for (int i = 0; i < 3; ++i) {
+            RECT r = rect_s(part[i]->left, part[i]->top, part[i]->right - part[i]->left, part[i]->bottom - part[i]->top);
+            InvalidateRect(s_wnd, &r, FALSE);
+        }
     }
 }
 
@@ -1156,7 +1247,6 @@ static void do_connect(void)
     if (mi != 1) {
         get_port(ID_COMPORT, c.radio_port, sizeof(c.radio_port));     /* the radio (ID-31 ...) */
     }
-    snprintf(c.tune, sizeof(c.tune), "%s", s_tune);
     if (SendMessageW(ctl(ID_CODER), CB_GETCURSEL, 0, 0) == 1) {     /* encoding on the ESP32 */
         get_a(ID_CODERADDR, c.vocoder, sizeof(c.vocoder));
         if (!c.vocoder[0]) {
@@ -1197,37 +1287,6 @@ static void do_connect(void)
         CreateDirectoryW(dir, NULL);
         WideCharToMultiByte(CP_ACP, 0, dir, -1, c.wav_dir, sizeof(c.wav_dir), NULL, NULL);
     }
-    if (tg_get(ctl(ID_TGON)) || tg_get(ctl(ID_TGREMOTE))) {
-        c.tg_no_send = !tg_get(ctl(ID_TGON));
-        c.tg_remote = tg_get(ctl(ID_TGREMOTE));
-        c.tg_no_confirm = tg_get(ctl(ID_TGNOCONF));
-        get_a(ID_TGTOKEN, c.tg_token, sizeof(c.tg_token));
-        get_a(ID_TGCHAT, c.tg_chat, sizeof(c.tg_chat));
-        c.tg_to_me_only = SendMessageW(ctl(ID_TGFILTER), CB_GETCURSEL, 0, 0) == 1;
-        c.tg_own_tx = tg_get(ctl(ID_TGOWN));
-        c.tg_min_ms = (unsigned)GetPrivateProfileIntW(L"telegram", L"min_ms", 1000, s_ini);
-        if (!c.tg_token[0] || !c.tg_chat[0]) {
-            MessageBoxW(s_wnd, L"Telegram へ送るときは、設定の「Bot トークン」と「チャット ID」を入れてください。",
-                        L"dstar_pc", MB_ICONINFORMATION);
-            settings_open();
-            SetFocus(ctl(!c.tg_token[0] ? ID_TGTOKEN : ID_TGCHAT));
-            return;
-        }
-        if (c.tg_remote && !s_tx_warned) {
-            wchar_t warn[600];
-            swprintf(warn, 600,
-                L"「スマホから送信」が入です。Telegram のチャット（設定のチャット ID、あなただけ）から送ったボイスメッセージを、"
-                L"この PC が D-STAR で送信します（%ls）。\n\n"
-                L"無線機を使わない送信を、離れた場所から行うことになります。あなたの免許と JARL などの規約で認められていることを"
-                L"確かめ、あなたの判断と責任で使ってください。\n\n接続しますか？",
-                c.tg_no_confirm ? L"確認なし：届いたらすぐ" : L"スマホの［送信］を押したときだけ");
-            int r = MessageBoxW(s_wnd, warn, L"dstar_pc - 送信の前に", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2);
-            if (r != IDYES) {
-                return;
-            }
-            s_tx_warned = true;
-        }
-    }
     if (!c.refl.mycall[0]) {
         MessageBoxW(s_wnd, L"設定の「自局」にコールサインを入れてください。", L"dstar_pc", MB_ICONINFORMATION);
         settings_open();
@@ -1259,6 +1318,7 @@ static void do_connect(void)
     snprintf(s_live.port, sizeof(s_live.port), "%s", mi == 1 ? c.com_port : c.radio_port);
     snprintf(s_live.ur, sizeof(s_live.ur), "%s", c.ur);
     snprintf(s_live.proto, sizeof(s_live.proto), "%s", c.refl.proto == REFL_DCS ? "DCS" : "DExtra");
+    snprintf(s_live.host, sizeof(s_live.host), "%s", c.host);
     if (engine_start(&c, engine_log)) {
         s_connected = true;
         update_status();
@@ -1294,7 +1354,8 @@ static void update_mode_fields(void)
     EnableWindow(ctl(ID_RNET), refl);
     EnableWindow(ctl(ID_CODERADDR), SendMessageW(ctl(ID_CODER), CB_GETCURSEL, 0, 0) == 1);
     /* 一覧: reflectors (Pi-Star) in reflector mode, JARL repeaters as the UR destination in RS-MS3W mode */
-    SetWindowTextW(ctl(ID_REFLPICK), rs ? L"宛先を一覧から" : L"一覧から選ぶ");
+    SetWindowPos(ctl(ID_REFLPICK), NULL, S(LIST_X), S(rs ? LIST_Y_UR : LIST_Y_REFL), 0, 0,
+                 SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);     /* beside the row it fills in */
     EnableWindow(ctl(ID_REFLPICK), refl || (rs && SendMessageW(ctl(ID_URKIND), CB_GETCURSEL, 0, 0) != 1));
     InvalidateRect(ctl(ID_REFLPICK), NULL, FALSE);
     if (rs) {
@@ -1384,293 +1445,10 @@ static void toggle_ptt(void)
     engine_set_ptt(true);
 }
 
-/* ------------------------------------------------------------------ encoder tuning window */
-/* One row per DV3000 F2 tuning id (main/dv3000_protocol.c handle_control). Defaults are the values the encoder
- * starts with (dv3000_protocol_init, mbelib-neo ambe3600x2400_enc.c). Changes take effect only with 確定: then
- * the values differing from the defaults are kept in s_tune (dstar_pc.ini "tune", same form as dstar_cli --tune)
- * and, while connected, all values are sent to the encoder at once. */
-typedef struct {
-    int id;
-    bool toggle;
-    int def, min, max;
-    const wchar_t *name, *hint;
-} tune_param_t;
-
-static const tune_param_t TUNE[] = {
-    { 0 },  /* heading */
-    { 7, false, 8, -20, 30, L"符号化の前の音量", L"dB（大きいと割れる）" },
-    { 27, false, 16, 0, 40, L"声の大きさをそろえる AGC", L"目標 -dBFS（0＝切）" },
-    { 28, false, 24, 0, 40, L"AGC の最大増幅", L"dB" },
-    { 29, false, -6, -20, 20, L"低音（250 Hz 以下）", L"dB（0＝なし）" },
-    { 30, false, 6, -20, 20, L"中音（1.7 kHz 付近）", L"dB（0＝なし）" },
-    { 20, true, 1, 0, 1, L"自動イコライザー", L"" },
-    { 21, false, 20, 0, 20, L"イコライザーの最大補正", L"dB" },
-    { 22, false, 50, 0, 100, L"イコライザーの目標", L"0 自分の声…100 他局" },
-    { 4, false, 0, 0, 20, L"高音の強調", L"dB" },
-    { 9, false, 100, 1, 100, L"エンコーダーの AGC", L"×0.01（100＝なし）" },
-    { 0 },
-    { 8, false, 15, 10, 100, L"ゲートが開く強さ", L"×0.1（20＝+6 dB）" },
-    { 10, false, 10, 0, 100, L"ゲートの余韻", L"×20 ms" },
-    { 11, true, 1, 0, 1, L"ゲートが閉じたら無音を送る", L"" },
-    { 5, true, 1, 0, 1, L"雑音除去を周波数方向にならす", L"" },
-    { -1, false, 0, 0, 0, NULL, NULL },  /* heading of the right column */
-    { 26, true, 1, 0, 1, L"本物のチップに合わせる", L"" },
-    { 31, false, 2, 0, 2, L"低すぎるピッチ（69 Hz 未満）", L"0 そのまま 1 下限 2 1 オクターブ上" },
-    { 32, false, 1, 0, 1, L"言葉の合間", L"0 無音フレーム 1 チップと同じ小さな雑音" },
-    { 6, false, 50, 0, 100, L"スペクトルを時間方向にならす", L"×0.01" },
-    { 1, true, 1, 0, 1, L"倍音の振幅をメインローブで求める", L"" },
-    { 19, true, 1, 0, 1, L"ピッチを雑音除去の前に探す", L"" },
-    { 2, false, 60, 0, 100, L"有声の判定（上）", L"×0.01" },
-    { 3, false, 40, 0, 100, L"有声の判定（下）", L"×0.01" },
-    { 13, false, 2, 0, 7, L"有声にする帯域（上）", L"500 Hz 単位" },
-    { 14, false, 1, 0, 7, L"有声にする帯域（下）", L"500 Hz 単位" },
-    { 15, true, 0, 0, 1, L"それより上の帯域は無声にする", L"" },
-    { 16, false, 95, 0, 100, L"オクターブ補正の比", L"×0.01（0 しない）" },
-    { 18, false, 50, 0, 100, L"オクターブ補正をする強さ", L"×0.01" },
-    { 17, false, 45, 0, 100, L"これより弱いと無声", L"×0.01" },
-    { 23, false, 65, 0, 100, L"小さい音はこれより弱いと無声", L"×0.01（語尾の息）" },
-    { 24, false, 10, 3, 40, L"「小さい音」＝最大より", L"dB 下" },
-};
-#define TUNE_N        ((int)(sizeof(TUNE) / sizeof(TUNE[0])))
-#define TUNE_CTL      2000             /* control ids: TUNE_CTL + row */
-#define ID_TUNE_RESET 1990
-#define TUNE_ROW      34
-static const wchar_t *const TUNE_HEADINGS[] = { L"音の大きさ・音色", L"雑音・無音（ゲート）", L"エンコーダー" };
-
-static HWND s_tune_wnd;
-static card_set_t s_tune_cards;
-
-/* s_tune -> one value per row (defaults for the rest) */
-static void tune_values(int v[TUNE_N])
-{
-    for (int i = 0; i < TUNE_N; ++i) {
-        v[i] = TUNE[i].def;
-    }
-    const char *p = s_tune;
-    int id, value, used;
-    while (*p) {
-        while (*p == ' ' || *p == ',' || *p == ';') {
-            ++p;
-        }
-        if (sscanf(p, "%d = %d%n", &id, &value, &used) != 2) {
-            break;
-        }
-        for (int i = 0; i < TUNE_N; ++i) {
-            if (TUNE[i].id == id && id > 0) {
-                v[i] = value;
-            }
-        }
-        p += used;
-    }
-}
-
-static void tune_summary(void)
-{
-    update_status();                           /* the 符号化 card shows the tuning */
-}
-
-static void tune_show(const int v[TUNE_N])
-{
-    for (int i = 0; i < TUNE_N; ++i) {
-        HWND c = GetDlgItem(s_tune_wnd, TUNE_CTL + i);
-        if (TUNE[i].id <= 0 || !c) {
-            continue;
-        }
-        if (TUNE[i].toggle) {
-            tg_set(c, v[i] != 0);
-        } else {
-            wchar_t b[16];
-            swprintf(b, 16, L"%d", v[i]);
-            SetWindowTextW(c, b);
-        }
-    }
-}
-
-/* The window's values -> v; false (and the field focused) if one is not a number in its range. */
-static bool tune_read(int v[TUNE_N], bool complain)
-{
-    for (int i = 0; i < TUNE_N; ++i) {
-        v[i] = TUNE[i].def;
-        HWND c = GetDlgItem(s_tune_wnd, TUNE_CTL + i);
-        if (TUNE[i].id <= 0 || !c) {
-            continue;
-        }
-        if (TUNE[i].toggle) {
-            v[i] = tg_get(c);
-            continue;
-        }
-        wchar_t b[32], *end;
-        GetWindowTextW(c, b, 32);
-        long n = wcstol(b, &end, 10);
-        while (*end == L' ') {
-            ++end;
-        }
-        if (end == b || *end || n < TUNE[i].min || n > TUNE[i].max) {
-            if (complain) {
-                wchar_t m[200];
-                swprintf(m, 200, L"「%ls」は %d から %d の整数で入れてください。", TUNE[i].name, TUNE[i].min, TUNE[i].max);
-                MessageBoxW(s_tune_wnd, m, L"音質の調整", MB_OK | MB_ICONWARNING);
-                SetFocus(c);
-                SendMessageW(c, EM_SETSEL, 0, -1);
-            }
-            return false;
-        }
-        v[i] = (int)n;
-    }
-    return true;
-}
-
-static void tune_confirm(void)
-{
-    int v[TUNE_N];
-    if (!tune_read(v, true)) {
-        return;
-    }
-    char diff[256] = "", all[512] = "";
-    for (int i = 0; i < TUNE_N; ++i) {
-        if (TUNE[i].id <= 0) {
-            continue;
-        }
-        char one[24];
-        snprintf(one, sizeof(one), "%d=%d", TUNE[i].id, v[i]);
-        if (v[i] != TUNE[i].def) {
-            if (diff[0]) {
-                strcat(diff, ",");
-            }
-            strcat(diff, one);
-        }
-        if (all[0]) {
-            strcat(all, ",");
-        }
-        strcat(all, one);
-    }
-    strcpy(s_tune, diff);
-    wchar_t w[256];
-    MultiByteToWideChar(CP_ACP, 0, s_tune, -1, w, 256);
-    WritePrivateProfileStringW(L"station", L"tune", w, s_ini);   /* kept at once, not only when the window closes */
-    tune_summary();
-    wchar_t line[400];
-    SYSTEMTIME st;
-    GetLocalTime(&st);
-    swprintf(line, 400, L"%02u:%02u:%02u  調整を確定：%ls（%ls）", st.wHour % 24u, st.wMinute % 60u, st.wSecond % 60u,
-             s_tune[0] ? w : L"既定のまま", engine_running() ? L"次の送信から使います" : L"次の接続から使います");
-    append_logw(line);
-    if (engine_running()) {
-        engine_set_tune(all);                  /* every value: going back to a default works too */
-    }
-}
-
-static LRESULT CALLBACK tune_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
-{
-    LRESULT res;
-    if (theme_message(h, msg, wp, lp, &res)) {
-        return res;
-    }
-    switch (msg) {
-    case WM_PAINT:
-        paint_buffered(h, &s_tune_cards, NULL);
-        return 0;
-    case WM_COMMAND:
-        if (LOWORD(wp) == IDOK) {
-            tune_confirm();
-        } else if (LOWORD(wp) == ID_TUNE_RESET) {
-            int v[TUNE_N];
-            for (int i = 0; i < TUNE_N; ++i) {
-                v[i] = TUNE[i].def;
-            }
-            tune_show(v);                      /* shown only: 確定 applies it */
-        } else if (LOWORD(wp) == IDCANCEL) {
-            SendMessageW(h, WM_CLOSE, 0, 0);
-        }
-        return 0;
-    case WM_CLOSE: {
-        int now[TUNE_N], was[TUNE_N];
-        tune_values(was);
-        if (!tune_read(now, false) || memcmp(now, was, sizeof(now)) != 0) {
-            if (MessageBoxW(h, L"確定していない変更があります。捨てて閉じますか？", L"音質の調整",
-                            MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES) {
-                return 0;
-            }
-        }
-        DestroyWindow(h);
-        s_tune_wnd = NULL;
-        return 0;
-    }
-    }
-    return DefWindowProcW(h, msg, wp, lp);
-}
-
-static void tune_open(void)
-{
-    if (s_tune_wnd) {
-        SetForegroundWindow(s_tune_wnd);
-        return;
-    }
-    /* two columns (one would be taller than a 1080-line screen at 150 %); the right one starts at the { -1 } row */
-    int col_h[2] = { 0, 0 }, col = 0;
-    for (int i = 0; i < TUNE_N; ++i) {
-        col += TUNE[i].id < 0;
-        col_h[col] += TUNE[i].id > 0 ? TUNE_ROW : 44;
-    }
-    int bottom = 12 + (col_h[0] > col_h[1] ? col_h[0] : col_h[1]) + 12;
-    s_tune_wnd = make_window(L"dstar_pc_tune", tune_proc, L"音質の調整（送信の符号化）",
-                             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, 1000, bottom + 76, s_wnd, CW_USEDEFAULT, 0);
-    place_beside(s_tune_wnd);
-    s_parent = s_tune_wnd;
-    s_tune_cards.n = 0;
-    int y = 12, head = 0, cx = 0, card_top = 12;
-    for (int i = 0; i <= TUNE_N; ++i) {
-        bool new_card = i == TUNE_N || TUNE[i].id <= 0;
-        if (new_card && i > 0) {               /* close the card above */
-            RECT r = { cx + 12, card_top, cx + 492, y + 6 };
-            s_tune_cards.cards[s_tune_cards.n] = r;
-            s_tune_cards.titles[s_tune_cards.n++] = TUNE_HEADINGS[head - 1];
-            y += 14;
-        }
-        if (i == TUNE_N) {
-            break;
-        }
-        const tune_param_t *p = &TUNE[i];
-        if (p->id <= 0) {
-            if (p->id < 0) {
-                cx = 500;
-                y = 12;
-            }
-            card_top = y;
-            head++;
-            y += 32;
-            continue;
-        }
-        s_cur_bg = C_CARD;
-        wchar_t def[80];
-        if (p->toggle) {
-            toggle(TUNE_CTL + i, p->name, cx + 28, y + 2, 270);
-            swprintf(def, 80, L"既定 %ls　[%d]", p->def ? L"入" : L"切", p->id);
-        } else {
-            add(L"STATIC", p->name, SS_LEFT | SS_NOPREFIX, cx + 28, y + 7, 200, 18, -1);
-            field(TUNE_CTL + i, cx + 228, y, 60, 5, false, true);
-            swprintf(def, 80, L"%ls　既定 %d　[%d]", p->hint, p->def, p->id);
-        }
-        note(def, cx + 298, y + 8, 186, 18, -1);
-        y += TUNE_ROW;
-    }
-    s_cur_bg = C_BG;
-    note(L"確定すると、接続中なら次の送信から（送信中ならその場で）使います。[ ] の数字は dstar_cli --tune の id。",
-         16, bottom + 4, 960, 18, -1);
-    button(IDOK, L"確定", K_BUTTON, 12, bottom + 30, 130, 36);
-    button(ID_TUNE_RESET, L"既定の値を入れる", K_BUTTON, 152, bottom + 30, 170, 36);
-    button(IDCANCEL, L"閉じる", K_BUTTON, 858, bottom + 30, 130, 36);
-    s_parent = s_wnd;
-    int v[TUNE_N];
-    tune_values(v);
-    tune_show(v);
-    ShowWindow(s_tune_wnd, SW_SHOW);
-}
-
 /* ------------------------------------------------------------------ reflector list */
 /* The Pi-Star host files in hosts\ next to the program (XLXHosts.txt "745;host;..", DExtra_Hosts.txt and
  * DCS_Hosts.txt "XRF080<tab>host"), merged by name. A name typed in the settings fills in its host and protocol;
- * 「一覧から選ぶ」 searches the list; 「一覧を更新」 downloads the three files again from pistar.uk. */
+ * 「LIST」 searches the list; 「一覧を更新」 downloads the three files again from pistar.uk. */
 typedef struct {
     char name[16], host[64];
     bool dextra, dcs;
@@ -1789,7 +1567,7 @@ static void refl_autofill(bool fill)
             swprintf(hint, 200, L"一覧より：%hs  %hs（%ls）", e->name, e->host, refl_protos(e));
         }
     } else if (name[0] && !s_refl_n) {
-        wcscpy(hint, L"一覧がありません。「一覧から選ぶ」→「一覧を更新」");
+        wcscpy(hint, L"一覧がありません。「LIST」→「一覧を更新」");
     } else if (name[0]) {
         wcscpy(hint, L"一覧にない名前です。ホストを入れてください");
     }
@@ -2019,7 +1797,7 @@ static void rpt_hint(bool complete)
     if (!_stricmp(call, "CQCQCQ")) {
         wcscpy(hint, L"ターミナルモードに山かけ（CQCQCQ）はありません。CQ もレピーター宛て（例 /JP4YEFA）");
     } else if (!call[0]) {
-        wcscpy(hint, L"「宛先を一覧から」で JARL のレピーターを選べます（/JP4YEFA の形）");
+        wcscpy(hint, L"UR（宛先）の「LIST」で JARL のレピーターを選べます（/JP4YEFA の形）");
     } else if (!mods[0]) {
         swprintf(hint, 220, L"JARL の一覧にない宛先です（一覧 %ls 現在）", s_rpt_date);
     } else {
@@ -2070,7 +1848,7 @@ static bool ur_from_fields(char *out, size_t size)
         normalize_ur(ur);
         if (ur[0] != '/' || strlen(ur) != 8 || ur[7] == ' ') {
             bad = L"「レピーター」では、UR（宛先）を「/JP4YEFA」の形（/ ＋ レピーター ＋ 8 文字目にモジュール）にしてください。"
-                  L"「宛先を一覧から」で選べます。\n\nターミナルモードは常にゲート越えで、山かけ（CQCQCQ）はありません。"
+                  L"UR（宛先）の「LIST」で選べます。\n\nターミナルモードは常にゲート越えで、山かけ（CQCQCQ）はありません。"
                   L"CQ を出すときも、出したいレピーターを宛先にします。";
         } else {
             char call[8];
@@ -2348,7 +2126,7 @@ static void settings_open(void)
 static void create_settings(void)
 {
     s_set_wnd = make_window(L"dstar_pc_settings", settings_proc, L"dstar_pc - 設定",
-                            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, 996, 530, s_wnd, CW_USEDEFAULT, 0);
+                            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, 996, 428, s_wnd, CW_USEDEFAULT, 0);
     s_parent = s_set_wnd;
     s_set_cards.n = 0;
 
@@ -2370,27 +2148,7 @@ static void create_settings(void)
     y += 40;
     label(L"アドレス", 28, y, 90);
     field(ID_CODERADDR, 122, y, 170, 60, false, false);
-    note(L"IP なら Wi-Fi（UDP 2460）、COM5 なら USB。調整の値もそちらへ", 302, y + 1, 176, 32, -1);
-
-    y = card(12, 276, 200, L"Telegram（交信を WAV でスマホへ・スマホから送信）");
-    toggle(ID_TGON, L"Telegram へ送る", 28, y + 2, 170);
-    label(L"送る交信", 210, y, 70);
-    HWND tf = combo(ID_TGFILTER, 284, y, 192, CBS_DROPDOWNLIST);
-    SendMessageW(tf, CB_ADDSTRING, 0, (LPARAM)L"受信をすべて");
-    SendMessageW(tf, CB_ADDSTRING, 0, (LPARAM)L"自分あて（UR＝自局）だけ");
-    SendMessageW(tf, CB_SETCURSEL, 0, 0);
-    y += 40;
-    label(L"Bot トークン", 28, y, 90);
-    HWND tk = field(ID_TGTOKEN, 122, y, 354, 120, false, false);
-    SendMessageW(tk, EM_SETPASSWORDCHAR, L'●', 0);
-    y += 40;
-    label(L"チャット ID", 28, y, 90);
-    field(ID_TGCHAT, 122, y, 120, 60, false, false);
-    toggle(ID_TGOWN, L"自分の送信も", 252, y + 2, 120);
-    button(ID_TGTEST, L"試しに送る", K_BUTTON, 380, y + 1, 96, 30);
-    y += 40;
-    toggle(ID_TGREMOTE, L"スマホから送信（ボイスメッセージ）", 28, y + 2, 260);
-    toggle(ID_TGNOCONF, L"確認なしで送る", 300, y + 2, 176);
+    note(L"IP なら Wi-Fi（UDP 2460）、COM5 なら USB", 302, y + 1, 176, 32, -1);
 
     /* right column */
     y = card(504, 12, 200, L"音声");
@@ -2431,9 +2189,9 @@ static void create_settings(void)
     toggle(ID_RNET, L"無線機の送信をリフレクターへ", 520, y + 68, 440);
 
     s_cur_bg = C_BG;
-    note(L"接続のしかた・COM ポート・リフレクター・UR は主画面で。変更は次の「接続」から使います（閉じると保存）。", 16, 488,
+    note(L"接続のしかた・COM ポート・リフレクター・UR は主画面で。変更は次の「接続」から使います（閉じると保存）。", 16, 386,
          820, 18, -1);
-    button(ID_SETCLOSE, L"閉じる", K_BUTTON, 854, 480, 130, 36);
+    button(ID_SETCLOSE, L"閉じる", K_BUTTON, 854, 378, 130, 36);
     s_parent = s_wnd;
 }
 
@@ -2442,61 +2200,85 @@ static void create_main(void)
 {
     s_parent = s_wnd;
     s_cur_bg = C_BG;
-    button(ID_SETBTN, L"設定", K_BUTTON, 720, 22, 100, 36);
-    button(ID_CONNECT, L"接続", K_BUTTON, 830, 22, 114, 36);
+    button(ID_SETBTN, L"設定", K_BUTTON, 786, 18, 73, 36);
+    button(ID_CONNECT, L"接続", K_BUTTON, 869, 18, 73, 36);
 
-    /* left: the connection, as in the earlier window */
+    /* left card: where to (the fields of the earlier window, one to a row) */
     s_cur_bg = C_CARD;
-    int y = QUICK_R.top + 34;
-    label(L"接続のしかた", 28, y, 84);
-    HWND md = combo(ID_MODE, 114, y, 342, CBS_DROPDOWNLIST);
+    int y = FORM_R.top + 12;
+    label(L"リフレクター", 34, y, 80);
+    HWND lb = button(ID_REFLPICK, L"LIST", K_BUTTON, LIST_X, LIST_Y_REFL, 36, 26);
+    SendMessageW(lb, WM_SETFONT, (WPARAM)s_small, TRUE);
+    field(ID_NAME, 156, y, 153, 8, true, false);
+    y += 36;
+    label(L"モジュール", 34, y, 110);
+    field(ID_MODULE, 156, y, 153, 1, true, false);
+    y += 36;
+    label(L"ホスト", 34, y, 110);
+    field(ID_HOST, 156, y, 153, 120, false, false);
+    y += 36;
+    label(L"UR（宛先）", 34, y, 80);
+    field(ID_UR, 156, y, 153, 9, true, false);    /* 9: "/JP4YEF A" is accepted and made "/JP4YEFA" */
+    for (int id = ID_NAME; id <= ID_UR; ++id) {
+        if (id == ID_NAME || id == ID_MODULE || id == ID_HOST || id == ID_UR) {
+            SendMessageW(ctl(id), WM_SETFONT, (WPARAM)s_mono, TRUE);
+        }
+    }
+
+    /* middle card: how (the kind of connection, the COM port, the protocol, the kind of UR) */
+    y = CONN_R.top + 12;
+    label(L"接続のしかた", 355, y, 84);
+    HWND md = combo(ID_MODE, 441, y, 200, CBS_DROPDOWNLIST);
     SendMessageW(md, CB_ADDSTRING, 0, (LPARAM)L"リフレクター（XRF・XLX・DCS）");
     SendMessageW(md, CB_ADDSTRING, 0, (LPARAM)L"RS-MS3W（JARL 網・ターミナルモード、UR で宛先）");
     SendMessageW(md, CB_ADDSTRING, 0, (LPARAM)L"ローカル（ネットなし。無線機とだけ）");
-    y += 40;
-    label(L"COM ポート", 28, y, 84);
-    port_box(ID_COMPORT, 114, y, 214);
-    note(L"", 338, y + 8, 120, 18, ID_COMHINT);
-    y += 40;
-    label(L"リフレクター", 28, y, 84);
-    field(ID_NAME, 114, y, 96, 8, true, false);
-    label(L"モジュール", 220, y, 62);
-    field(ID_MODULE, 284, y, 40, 1, true, false);
-    HWND p = combo(ID_PROTO, 332, y, 124, CBS_DROPDOWNLIST);
+    SendMessageW(md, CB_SETDROPPEDWIDTH, S(330), 0);
+    y += 36;
+    label(L"COM ポート", 355, y, 84);
+    port_box(ID_COMPORT, 441, y, 200);
+    y += 36;
+    label(L"方式", 355, y, 84);
+    HWND p = combo(ID_PROTO, 441, y, 200, CBS_DROPDOWNLIST);
     SendMessageW(p, CB_ADDSTRING, 0, (LPARAM)L"DExtra");
     SendMessageW(p, CB_ADDSTRING, 0, (LPARAM)L"DCS");
-    y += 40;
-    label(L"ホスト", 28, y, 84);
-    field(ID_HOST, 114, y, 200, 120, false, false);
-    button(ID_REFLPICK, L"一覧から選ぶ", K_BUTTON, 322, y + 1, 134, 30);
-    y += 40;
-    label(L"UR（宛先）", 28, y, 84);
-    HWND uk = combo(ID_URKIND, 114, y, 196, CBS_DROPDOWNLIST);
+    y += 36;
+    label(L"UR の種類", 355, y, 84);
+    HWND uk = combo(ID_URKIND, 441, y, 200, CBS_DROPDOWNLIST);
     SendMessageW(uk, CB_ADDSTRING, 0, (LPARAM)L"レピーター（ゲート越え）");
     SendMessageW(uk, CB_ADDSTRING, 0, (LPARAM)L"個人局（コールサイン指定）");
     SetPropW(uk, L"ph", (HANDLE)L"山かけ・リフレクター");
-    field(ID_UR, 318, y, 138, 9, true, false);    /* 9: "/JP4YEF A" is accepted and made "/JP4YEFA" */
-    y += 36;
-    note(L"", 28, y, 428, 18, ID_REFLHINT);
 
-    HWND ptt = button(ID_PTT, L"送信 PTT (F2)", K_PTT, 28, PTT_R.top + 18, 184, 92);
-    SendMessageW(ptt, WM_SETFONT, (WPARAM)s_val, TRUE);
-    HWND st = add(L"STATIC", L"未接続", SS_LEFT | SS_NOPREFIX | SS_ENDELLIPSIS, 226, PTT_R.top + 14, 234, 28, ID_STATUS);
-    SendMessageW(st, WM_SETFONT, (WPARAM)s_big, TRUE);
-    note(L"", 226, PTT_R.top + 42, 234, 18, ID_RXINFO);
-    note(L"", 28, PTT_R.top + 120, 432, 18, ID_RADIOSTAT);
-    set_color(ctl(ID_RADIOSTAT), L"fg", C_LABEL);
+    /* under the two cards: what the fields mean right now */
+    s_cur_bg = C_BG;
+    note(L"", 22, FORM_R.bottom + 5, 446, 18, ID_REFLHINT);
+    HWND ch = add(L"STATIC", L"", SS_RIGHT | SS_NOPREFIX, 474, FORM_R.bottom + 5, 180, 18, ID_COMHINT);
+    SendMessageW(ch, WM_SETFONT, (WPARAM)s_small, TRUE);
+    set_color(ch, L"fg", C_MUTED);
 
-    /* right: summary (click = 設定), last heard, log */
-    button(ID_TUNEBTN, L"調整", K_BUTTON, INFO_R.right - 82, INFO_R.top + 72, 70, 28);
-    HWND hd = add(L"LISTBOX", L"", WS_VSCROLL | LBS_NOINTEGRALHEIGHT | LBS_NOSEL, HEARD_R.left + 12, HEARD_R.top + 30,
-                  HEARD_R.right - HEARD_R.left - 20, HEARD_R.bottom - HEARD_R.top - 38, ID_HEARD);
-    HWND lg = add(L"LISTBOX", L"", WS_VSCROLL | WS_HSCROLL | LBS_NOINTEGRALHEIGHT | LBS_NOSEL, LOG_R.left + 12,
-                  LOG_R.top + 30, LOG_R.right - LOG_R.left - 20, LOG_R.bottom - LOG_R.top - 38, ID_LOG);
-    SendMessageW(lg, LB_SETHORIZONTALEXTENT, S(1200), 0);
+    /* last heard (green, as on the display; in the level card) and the log (a black panel) */
+    s_cur_bg = C_CARD;
+    HWND hd = add(L"LISTBOX", L"", WS_VSCROLL | WS_HSCROLL | LBS_NOINTEGRALHEIGHT | LBS_NOSEL, HEARD_R.left + 14,
+                  HEARD_R.top + 24, HEARD_R.right - HEARD_R.left - 22, HEARD_R.bottom - HEARD_R.top - 24, ID_HEARD);
+    set_color(hd, L"fg", C_GREEN);
+    s_cur_bg = C_PANEL;
+    HWND lg = add(L"LISTBOX", L"", WS_VSCROLL | WS_HSCROLL | LBS_NOINTEGRALHEIGHT | LBS_NOSEL, LOG_R.left + 14,
+                  LOG_R.top + 28, LOG_R.right - LOG_R.left - 22, LOG_R.bottom - LOG_R.top - 34, ID_LOG);
+    set_color(lg, L"fg", C_LABEL);
+    SendMessageW(hd, WM_SETFONT, (WPARAM)s_mono, TRUE);
+    SendMessageW(lg, WM_SETFONT, (WPARAM)s_mono, TRUE);
     dark_control(hd, L"DarkMode_Explorer");
     dark_control(lg, L"DarkMode_Explorer");
+
+    /* the PTT key, the state beside it, the radio's state at the right */
     s_cur_bg = C_BG;
+    HWND ptt = button(ID_PTT, L"送信 PTT（F2）", K_PTT, 18, 502, 318, 88);
+    SendMessageW(ptt, WM_SETFONT, (WPARAM)s_ptt, TRUE);
+    HWND st = add(L"STATIC", L"未接続", SS_LEFT | SS_NOPREFIX | SS_ENDELLIPSIS, 358, 532, 300, 26, ID_STATUS);
+    SendMessageW(st, WM_SETFONT, (WPARAM)s_big, TRUE);
+    note(L"", 358, 560, 300, 34, ID_RXINFO);
+    HWND rs = add(L"STATIC", L"", SS_RIGHT | SS_NOPREFIX, 672, 534, 270, 54, ID_RADIOSTAT);
+    SendMessageW(rs, WM_SETFONT, (WPARAM)s_small, TRUE);
+    set_color(rs, L"fg", C_MUTED);
 }
 
 static void handle_command(WPARAM wp, LPARAM lp)
@@ -2508,17 +2290,6 @@ static void handle_command(WPARAM wp, LPARAM lp)
     case ID_SETBTN:
         settings_open();
         break;
-    case ID_TUNEBTN:
-        tune_open();
-        break;
-    case ID_TGTEST: {                          /* a text message with the fields as they are now */
-        char token[128], chat[64];
-        get_a(ID_TGTOKEN, token, sizeof(token));
-        get_a(ID_TGCHAT, chat, sizeof(chat));
-        engine_log("Telegram: sending a test message ...");
-        tg_send_text(token, chat, "dstar_pc: Telegram test (calls will arrive here as WAV files)", engine_log);
-        break;
-    }
     case ID_PTT:
         toggle_ptt();
         break;
@@ -2528,7 +2299,7 @@ static void handle_command(WPARAM wp, LPARAM lp)
     case ID_URKIND:
         if (HIWORD(wp) == CBN_SELCHANGE) {
             s_ur_kind = SendMessageW(ctl(ID_URKIND), CB_GETCURSEL, 0, 0) == 1;
-            update_mode_fields();              /* 「宛先を一覧から」 is for repeaters */
+            update_mode_fields();              /* UR（宛先）の「LIST」 is for repeaters */
             SetFocus(ctl(ID_UR));
         }
         break;
@@ -2668,11 +2439,18 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
     s_font = make_font(&ncm.lfMessageFont, 13, FW_NORMAL);
     s_small = make_font(&ncm.lfMessageFont, 12, FW_NORMAL);
     s_val = make_font(&ncm.lfMessageFont, 15, FW_MEDIUM);
-    s_title = make_font(&ncm.lfMessageFont, 22, FW_SEMIBOLD);
     s_big = make_font(&ncm.lfMessageFont, 17, FW_SEMIBOLD);
-    s_ptt = make_font(&ncm.lfMessageFont, 22, FW_SEMIBOLD);
+    s_ptt = make_font(&ncm.lfMessageFont, 25, FW_BOLD);
+    {   /* the display's own face: fixed pitch, the big line bold italic */
+        LOGFONTW mono = ncm.lfMessageFont;
+        wcscpy(mono.lfFaceName, L"Consolas");
+        mono.lfPitchAndFamily = FIXED_PITCH | FF_MODERN;
+        s_mono = make_font(&mono, 14, FW_NORMAL);
+        mono.lfItalic = TRUE;
+        s_hero = make_font(&mono, 58, FW_BOLD);
+    }
 
-    HWND w = make_window(L"dstar_pc", wndproc, L"dstar_pc - D-STAR（ソフトウェア AMBE）",
+    HWND w = make_window(L"dstar_pc", wndproc, L"dstar_pc " DSTAR_PC_VERSION_W L" - D-STAR（ソフトウェア AMBE）",
                          WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, MAIN_W, MAIN_H, NULL,
                          CW_USEDEFAULT, CW_USEDEFAULT);
     ShowWindow(w, show);
@@ -2684,9 +2462,6 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
             continue;
         }
         if (s_pick_wnd && IsDialogMessageW(s_pick_wnd, &m)) {   /* Enter = 選ぶ, Esc = 閉じる */
-            continue;
-        }
-        if (s_tune_wnd && IsDialogMessageW(s_tune_wnd, &m)) {   /* Tab, Enter = 確定, Esc = 閉じる */
             continue;
         }
         if (s_set_wnd && IsWindowVisible(s_set_wnd) && IsDialogMessageW(s_set_wnd, &m)) {

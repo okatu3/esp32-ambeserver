@@ -1,4 +1,5 @@
 #include "engine.h"
+#include "version.h"
 
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
@@ -17,8 +18,6 @@
 #include "itap_radio.h"
 #include "mic_win.h"
 #include "serial_win.h"
-#include "telegram.h"
-#include "tg_remote.h"
 #include "vocoder.h"
 #include "wav.h"
 
@@ -34,24 +33,8 @@ static HANDLE s_thread;
 static volatile LONG s_stop, s_ptt, s_running;
 static CRITICAL_SECTION s_cs;
 static char s_ur_new[9];           /* UR changed in the window, taken at the next transmission (under s_cs) */
-static char s_tune_new[512];       /* tuning confirmed in the window, applied by the thread (under s_cs) */
 static engine_status_t s_st;
 static LARGE_INTEGER s_freq;
-
-/* ---- a transmission handed in from Telegram (under s_cs; pcm/pos are read by the thread while sending) */
-#define REM_WAIT_MAX_MS  180000   /* give up when the channel is never free for 3 min */
-#define REM_QUIET_MS     1500     /* the channel must be quiet this long before we start */
-static struct {
-    remote_state_t state;
-    unsigned id;
-    int16_t *pcm;
-    uint32_t n, pos;
-    double queued;
-    float seconds;
-    char why[120];
-    bool cancel;
-} s_rem;
-static double s_last_busy;        /* last time something was heard or sent */
 
 static double now_ms(void)
 {
@@ -111,7 +94,6 @@ void engine_default_cfg(engine_cfg_t *c)
     c->tot_s = 180;
     c->radio_play_rx = true;
     c->radio_to_net = true;
-    c->tg_min_ms = 1000;
 }
 
 static void set_link(link_state_t l)
@@ -125,7 +107,7 @@ static void set_link(link_state_t l)
 static int16_t *s_wav_pcm;
 static size_t s_wav_n, s_wav_pos;
 #define PRE_FRAMES 50                      /* microphone kept from before PTT: 1 s */
-static int16_t s_pre[PRE_FRAMES * 160];    /* ring of the latest idle frames, for the noise gate's start */
+static int16_t s_pre[PRE_FRAMES * 160];    /* ring of the latest idle frames: the start of a recorded transmission */
 static int s_pre_n, s_pre_at;
 
 /* tests: a .ambe file (9-byte frames, e.g. a radio's own transmission saved with --wav) is sent as it is, so a
@@ -221,91 +203,7 @@ static struct {
     char call[14], ur[9], rpt1[9];
     bool to_radio;                        /* this call is being played by the real radio too */
     unsigned radio_seq;
-    int16_t *tg_pcm;                      /* Telegram: the call as played (NULL = not kept) */
-    uint32_t tg_n, tg_cap;
-    SYSTEMTIME tg_when;
 } R;
-
-/* ---------------------------------------------------------------- Telegram */
-#define TG_MAX_SAMPLES (8000u * 600u)    /* 10 min per call at most */
-
-static bool tg_on(void) { return s_cfg.tg_token[0] && s_cfg.tg_chat[0] && !s_cfg.tg_no_send; }
-
-static void tg_keep(int16_t **buf, uint32_t *n, uint32_t *cap, const int16_t *pcm)
-{
-    if (!*buf || *n + 160 > TG_MAX_SAMPLES) {
-        return;
-    }
-    if (*n + 160 > *cap) {
-        uint32_t c = *cap * 2 > TG_MAX_SAMPLES ? TG_MAX_SAMPLES : *cap * 2;
-        int16_t *p = realloc(*buf, (size_t)c * sizeof(int16_t));
-        if (!p) {
-            return;
-        }
-        *buf = p;
-        *cap = c;
-    }
-    memcpy(*buf + *n, pcm, 160 * sizeof(int16_t));
-    *n += 160;
-}
-
-/* "JO4NIK", "JO4NIK B", "JO4NIK  B" -> "JO4NIK": the callsign without the module (at position 8) */
-static void base_call(char *out, const char *in)
-{
-    size_t n = 0;
-    while (in[n] && in[n] != ' ' && n < 7) {
-        out[n] = in[n];
-        n++;
-    }
-    out[n] = 0;
-}
-
-static bool to_me(const char *ur)
-{
-    char a[9], b[9];
-    base_call(a, ur);
-    base_call(b, s_cfg.refl.mycall);
-    return a[0] && _stricmp(a, b) == 0;
-}
-
-static void tg_where(char *out, size_t n, const char *rpt1)
-{
-    if (s_cfg.mode == MODE_REFLECTOR) {
-        snprintf(out, n, "%s %c", s_cfg.refl.reflector, s_cfg.refl.module);
-    } else if (s_cfg.mode == MODE_RSMS3W) {
-        snprintf(out, n, "JARL (RS-MS3W)%s%s", rpt1 && rpt1[0] ? ", RPT1 " : "", rpt1 ? rpt1 : "");
-    } else {
-        snprintf(out, n, "local");
-    }
-}
-
-/* Hands the kept PCM over (it is freed by the sender). */
-static void tg_send_call(int16_t **buf, uint32_t n, const SYSTEMTIME *st, const char *from, const char *ur,
-                         const char *rpt1, const char *msg)
-{
-    char where[64], caption[400], file[80], who[16];
-    snprintf(who, sizeof(who), "%s", from[0] ? from : "unknown");
-    for (char *c = who; *c; ++c) {
-        if (!((*c >= '0' && *c <= '9') || (*c >= 'A' && *c <= 'Z') || (*c >= 'a' && *c <= 'z'))) {
-            *c = '_';
-        }
-    }
-    tg_where(where, sizeof(where), rpt1);
-    char m[21];
-    snprintf(m, sizeof(m), "%s", msg ? msg : "");
-    for (char *c = m; *c; ++c) {                  /* the slow-data message: printable ASCII only (UTF-8 caption) */
-        if ((unsigned char)*c < 0x20 || (unsigned char)*c > 0x7e) {
-            *c = ' ';
-        }
-    }
-    snprintf(caption, sizeof(caption), "%s \xe2\x86\x92 %s\n%s\n%04u-%02u-%02u %02u:%02u:%02u  %.1f s%s%s%s", from, ur,
-             where, st->wYear, st->wMonth % 13u, st->wDay % 32u, st->wHour % 24u, st->wMinute % 60u,
-             st->wSecond % 60u, n / 8000.0, m[0] ? "\n\"" : "", m, m[0] ? "\"" : "");
-    snprintf(file, sizeof(file), "%04u%02u%02u_%02u%02u%02u_%s.wav", st->wYear, st->wMonth % 13u, st->wDay % 32u,
-             st->wHour % 24u, st->wMinute % 60u, st->wSecond % 60u, who);
-    tg_send_wav(s_cfg.tg_token, s_cfg.tg_chat, *buf, n, caption, file, s_log);
-    *buf = NULL;
-}
 
 static void rx_finish(const char *why)
 {
@@ -320,15 +218,6 @@ static void rx_finish(const char *why)
     char msg[21];
     dstar_rx_message(&R.sd, msg);
     wav_close(&R.wav);
-    if (R.tg_pcm) {
-        if (R.tg_n >= s_cfg.tg_min_ms * 8u && R.tg_n > 0) {
-            tg_send_call(&R.tg_pcm, R.tg_n, &R.tg_when, R.call, R.ur, R.rpt1, msg);
-        } else {
-            logf_("    Telegram: not sent (shorter than %.1f s)", s_cfg.tg_min_ms / 1000.0);
-        }
-        free(R.tg_pcm);
-        R.tg_pcm = NULL;
-    }
     unsigned under = 0, stretched = 0;
     if (s_spk) {
         audio_end_of_call(s_spk);
@@ -379,14 +268,6 @@ static void rx_start(const dstar_header_t *h, uint16_t sid, double t)
     if (s_spk) {
         R.at_start = *audio_stats(s_spk);
     }
-    free(R.tg_pcm);
-    R.tg_pcm = NULL;
-    R.tg_n = 0;
-    if (tg_on() && (!s_cfg.tg_to_me_only || to_me(R.ur))) {
-        R.tg_cap = 8000u * 30u;
-        R.tg_pcm = malloc((size_t)R.tg_cap * sizeof(int16_t));
-        GetLocalTime(&R.tg_when);
-    }
     if (s_cfg.wav_dir[0]) {
         SYSTEMTIME st;
         GetLocalTime(&st);
@@ -431,8 +312,6 @@ static void rx_voice(const uint8_t frame[DSTAR_FRAME_LEN], double t)
         audio_push(s_spk, pcm);
     }
     wav_write(&R.wav, pcm, 160);
-    tg_keep(&R.tg_pcm, &R.tg_n, &R.tg_cap, pcm);
-    s_last_busy = t;
     dstar_rx_frame(&R.sd, frame);
     R.frames++;
     float lv = level_dbfs(pcm, 160);
@@ -456,7 +335,6 @@ static struct {
     bool to_radio;
     wav_t mic;                            /* the microphone as it went into the encoder: replay it with --tx-wav */
     SYSTEMTIME when;
-    bool remote;                          /* the source is s_rem (Telegram), not the microphone */
     char base[400];                       /* recordings: "<dir>\<time>_tx" (empty = not saving) */
 } T;
 /* Kept during a transmission for <time>_tx_ab.wav: stereo, left = what was sent, decoded; right = the input */
@@ -523,35 +401,7 @@ static void tx_start(double t)
         }
     }
     vocoder_tx_start();
-    if (T.remote) {                              /* a phone recording: its quietest 10 frames stand for the room */
-        static int16_t pre[10 * 160];
-        uint32_t frames = s_rem.n / 160, pick[10];
-        float lv[10];
-        int k = 0;
-        for (uint32_t f = 0; f < frames; ++f) {
-            float l = level_dbfs(s_rem.pcm + f * 160, 160);
-            int at = -1;
-            if (k < 10) {
-                at = k++;
-            } else {
-                int worst = 0;
-                for (int i = 1; i < 10; ++i) {
-                    worst = lv[i] > lv[worst] ? i : worst;
-                }
-                at = l < lv[worst] ? worst : -1;
-            }
-            if (at >= 0) {
-                lv[at] = l;
-                pick[at] = f;
-            }
-        }
-        for (int i = 0; i < k; ++i) {
-            memcpy(pre + i * 160, s_rem.pcm + pick[i] * 160, 160 * sizeof(int16_t));
-        }
-        if (k) {
-            vocoder_seed_noise(pre, k);
-        }
-    } else if (s_wav_pcm) {                      /* test source: its first part plays the room before PTT */
+    if (s_wav_pcm) {                             /* test source: its first part plays the room before PTT */
         size_t n = (size_t)(s_cfg.tx_wav_noise_ms / 20) * 160;
         vocoder_seed_noise(s_wav_pcm, (int)((n < s_wav_n ? n : s_wav_n) / 160));
     } else if (s_pre_n > 0) {                    /* the microphone's last second, oldest first */
@@ -629,33 +479,9 @@ static void tx_finish(double t)
         logf_("[W] %u frames came back from the encoder too late or not at all (sent as silence)", vocoder_lost());
     }
     tx_save_ab();
-    uint32_t kept = T.count < TX_KEEP_FRAMES ? T.count : TX_KEEP_FRAMES;
-    if (tg_on() && s_cfg.tg_own_tx && !T.remote && kept * 20u >= s_cfg.tg_min_ms && kept) {
-        int16_t *pcm = malloc((size_t)kept * 160 * sizeof(int16_t));   /* the microphone as it was encoded */
-        if (pcm) {
-            memcpy(pcm, s_tx_pcm, (size_t)kept * 160 * sizeof(int16_t));
-            char from[14], ur[9];
-            snprintf(from, sizeof(from), "%s%s%s", s_cfg.refl.mycall, s_cfg.suffix[0] ? "/" : "", s_cfg.suffix);
-            dstar_get_field(ur, T.h.ur, 8);
-            tg_send_call(&pcm, kept * 160, &T.when, from, ur, NULL, s_cfg.message);
-        }
-    }
     EnterCriticalSection(&s_cs);
     s_st.tx = false;
-    if (T.remote) {
-        s_rem.seconds = T.count * 0.02f;
-        if (s_rem.pos + 160 > s_rem.n) {
-            s_rem.state = REM_DONE;
-        } else {
-            s_rem.state = REM_FAILED;
-            snprintf(s_rem.why, sizeof(s_rem.why), s_stop ? "disconnected" : "stopped after %.1f s", s_rem.seconds);
-        }
-        free(s_rem.pcm);
-        s_rem.pcm = NULL;
-        T.remote = false;
-    }
     LeaveCriticalSection(&s_cs);
-    s_last_busy = t;
 }
 
 /* ---------------------------------------------------------------- a real radio on radio_port (we are its PC) */
@@ -897,17 +723,15 @@ static DWORD WINAPI run(LPVOID arg)
 {
     (void)arg;
     timeBeginPeriod(1);
+    logf_("dstar_pc %s (built %s %s)", DSTAR_PC_VERSION, __DATE__, __TIME__);
     memset(&R, 0, sizeof(R));
     memset(&T, 0, sizeof(T));
     memset(&RT, 0, sizeof(RT));
     s_link = LINK_OFF;
-    s_last_busy = now_ms();
     EnterCriticalSection(&s_cs);
-    s_tune_new[0] = 0;                           /* s_cfg.tune already holds the confirmed values */
     s_ur_new[0] = 0;                             /* (and s_cfg.ur the destination) */
     LeaveCriticalSection(&s_cs);
     bool coder_ok = vocoder_connect(s_cfg.vocoder, s_log);   /* (logs the error itself) */
-    vocoder_tune(s_cfg.tune, s_log);
     bool ok = coder_ok &&
               (s_cfg.mode == MODE_RSMS3W ? open_rsms3w() : (s_cfg.mode == MODE_REFLECTOR ? open_reflector() : true));
     if (ok && s_cfg.radio_port[0]) {
@@ -1060,48 +884,8 @@ static DWORD WINAPI run(LPVOID arg)
             rx_finish(" (no end frame)");
         }
 
-        /* ---- tuning confirmed while running (the vocoder belongs to this thread) */
-        if (s_tune_new[0]) {
-            char spec[sizeof(s_tune_new)];
-            EnterCriticalSection(&s_cs);
-            memcpy(spec, s_tune_new, sizeof(spec));
-            s_tune_new[0] = 0;
-            LeaveCriticalSection(&s_cs);
-            vocoder_tune(spec, NULL);           /* the window logs what was confirmed */
-        }
-
-        /* ---- a transmission from Telegram: when the channel has been quiet for a moment */
-        if (R.active || RT.active) {
-            s_last_busy = t;
-        }
-        if (!T.active && s_rem.state == REM_WAITING) {
-            EnterCriticalSection(&s_cs);
-            bool cancel = s_rem.cancel;
-            bool late = t - s_rem.queued > REM_WAIT_MAX_MS;
-            if (cancel || late) {
-                s_rem.state = REM_FAILED;
-                snprintf(s_rem.why, sizeof(s_rem.why), "%s", cancel ? "cancelled" :
-                         (link != LINK_UP ? "not connected for 3 min" : "the channel was busy for 3 min"));
-                free(s_rem.pcm);
-                s_rem.pcm = NULL;
-            }
-            LeaveCriticalSection(&s_cs);
-            if (!cancel && !late && link == LINK_UP && !s_ptt && t - s_last_busy > REM_QUIET_MS) {
-                EnterCriticalSection(&s_cs);
-                s_rem.state = REM_SENDING;
-                s_rem.pos = 0;
-                LeaveCriticalSection(&s_cs);
-                logf_("Telegram: transmitting a %.1f s recording", s_rem.n / 8000.0);
-                T.remote = true;
-                tx_start(t);
-            }
-        }
-
         /* ---- transmit */
         bool want = s_ptt && link == LINK_UP;
-        if (T.active && T.remote) {
-            want = link == LINK_UP && !s_rem.cancel;
-        }
         if (want && !T.active) {
             if (!mic && !s_wav_pcm) {
                 InterlockedExchange(&s_ptt, 0);
@@ -1116,22 +900,7 @@ static DWORD WINAPI run(LPVOID arg)
         }
         int16_t pcm[160];
         bool have = false;
-        if (T.active && T.remote) {
-            if (mic) {
-                int16_t drop[160];
-                mic_read(mic, drop);                   /* (keep the microphone drained) */
-            }
-            if (t >= T.next) {                         /* real time from the recording */
-                if (s_rem.pos + 160 <= s_rem.n) {
-                    memcpy(pcm, s_rem.pcm + s_rem.pos, sizeof(pcm));
-                    s_rem.pos += 160;
-                    have = true;
-                } else {
-                    want = false;                      /* the recording is over */
-                }
-                T.next += 20.0;
-            }
-        } else if (mic) {
+        if (mic) {
             have = mic_read(mic, pcm);
         } else if (T.active && s_wav_pcm && t >= T.next) {   /* test source: real time from the WAV */
             if (s_wav_pos + 160 <= s_wav_n) {
@@ -1145,15 +914,13 @@ static DWORD WINAPI run(LPVOID arg)
             T.next += 20.0;
         }
         if (have) {
-            if (!T.remote) {
-                apply_gain(pcm, 160, s_cfg.tx_gain_db);   /* (a recording is already at speech level) */
-            }
+            apply_gain(pcm, 160, s_cfg.tx_gain_db);
             float lv = level_dbfs(pcm, 160);
             EnterCriticalSection(&s_cs);
             s_st.mic_dbfs = lv;
             LeaveCriticalSection(&s_cs);
         }
-        if (T.active && have && want && (s_ptt || T.remote)) {
+        if (T.active && have && want && s_ptt) {
             tx_voice(pcm, t);
         } else if (have && !T.active) {
             if (RT.active && RT.mic.f) {
@@ -1163,7 +930,7 @@ static DWORD WINAPI run(LPVOID arg)
             s_pre_at = (s_pre_at + 1) % PRE_FRAMES;
             s_pre_n += s_pre_n < PRE_FRAMES;
         }
-        if (T.active && (!want || (!s_ptt && !T.remote) || s_stop)) {
+        if (T.active && (!want || !s_ptt || s_stop)) {
             tx_finish(t);
         }
 
@@ -1177,14 +944,6 @@ static DWORD WINAPI run(LPVOID arg)
 
     tx_finish(now_ms());
     rx_finish("");
-    EnterCriticalSection(&s_cs);
-    if (s_rem.state == REM_WAITING || s_rem.state == REM_SENDING) {
-        s_rem.state = REM_FAILED;
-        snprintf(s_rem.why, sizeof(s_rem.why), "disconnected");
-        free(s_rem.pcm);
-        s_rem.pcm = NULL;
-    }
-    LeaveCriticalSection(&s_cs);
     if (s_cfg.mode == MODE_REFLECTOR) {
         if (link == LINK_UP) {
             udp_send(pkt, refl_disconnect(rc, pkt));
@@ -1254,16 +1013,9 @@ bool engine_start(const engine_cfg_t *c, engine_log_fn log)
     InterlockedExchange(&s_stop, 0);
     InterlockedExchange(&s_ptt, 0);
     InterlockedExchange(&s_running, 1);
-    EnterCriticalSection(&s_cs);
-    free(s_rem.pcm);
-    memset(&s_rem, 0, sizeof(s_rem));
-    LeaveCriticalSection(&s_cs);
     s_thread = CreateThread(NULL, 0, run, NULL, 0, NULL);
     if (s_thread) {
         SetThreadPriority(s_thread, THREAD_PRIORITY_TIME_CRITICAL);
-        if (c->tg_remote && c->tg_token[0] && c->tg_chat[0]) {
-            tg_remote_start(c->tg_token, c->tg_chat, !c->tg_no_confirm, log);
-        }
     }
     return s_thread != NULL;
 }
@@ -1273,7 +1025,6 @@ void engine_stop(void)
     if (!s_thread) {
         return;
     }
-    tg_remote_stop();
     InterlockedExchange(&s_ptt, 0);
     InterlockedExchange(&s_stop, 1);
     WaitForSingleObject(s_thread, 5000);
@@ -1299,92 +1050,10 @@ void engine_set_ur(const char *ur)
     LeaveCriticalSection(&s_cs);
 }
 
-void engine_set_tune(const char *spec)
-{
-    init_once();
-    EnterCriticalSection(&s_cs);
-    snprintf(s_tune_new, sizeof(s_tune_new), "%s", spec);
-    LeaveCriticalSection(&s_cs);
-}
-
 void engine_get_status(engine_status_t *s)
 {
     init_once();
     EnterCriticalSection(&s_cs);
     *s = s_st;
     LeaveCriticalSection(&s_cs);
-}
-
-bool engine_remote_tx(int16_t *pcm, uint32_t samples, unsigned id)
-{
-    bool ok = false;
-    if (s_running && samples >= 160) {
-        EnterCriticalSection(&s_cs);
-        if (s_rem.state != REM_WAITING && s_rem.state != REM_SENDING) {
-            s_rem.pcm = pcm;
-            s_rem.n = samples;
-            s_rem.pos = 0;
-            s_rem.id = id;
-            s_rem.state = REM_WAITING;
-            s_rem.queued = now_ms();
-            s_rem.seconds = 0;
-            s_rem.why[0] = 0;
-            s_rem.cancel = false;
-            ok = true;
-        }
-        LeaveCriticalSection(&s_cs);
-    }
-    if (!ok) {
-        free(pcm);
-    }
-    return ok;
-}
-
-remote_state_t engine_remote_state(unsigned *id, float *seconds, char *why, size_t why_n)
-{
-    if (!s_freq.QuadPart) {
-        return REM_NONE;
-    }
-    EnterCriticalSection(&s_cs);
-    remote_state_t st = s_rem.state;
-    if (id) {
-        *id = s_rem.id;
-    }
-    if (seconds) {
-        *seconds = st == REM_SENDING ? s_rem.pos / 8000.0f : (st == REM_WAITING ? s_rem.n / 8000.0f : s_rem.seconds);
-    }
-    if (why && why_n) {
-        snprintf(why, why_n, "%s", s_rem.why);
-    }
-    LeaveCriticalSection(&s_cs);
-    return st;
-}
-
-void engine_remote_cancel(void)
-{
-    if (!s_freq.QuadPart) {
-        return;
-    }
-    EnterCriticalSection(&s_cs);
-    s_rem.cancel = true;
-    LeaveCriticalSection(&s_cs);
-}
-
-void engine_target(char *out, size_t n)
-{
-    char ur[9];
-    if (!s_freq.QuadPart) {
-        snprintf(out, n, "?");
-        return;
-    }
-    EnterCriticalSection(&s_cs);
-    snprintf(ur, sizeof(ur), "%s", s_ur_new[0] ? s_ur_new : (s_cfg.ur[0] ? s_cfg.ur : "CQCQCQ"));
-    LeaveCriticalSection(&s_cs);
-    if (s_cfg.mode == MODE_REFLECTOR) {
-        snprintf(out, n, "%s %c, UR %s", s_cfg.refl.reflector, s_cfg.refl.module, ur);
-    } else if (s_cfg.mode == MODE_RSMS3W) {
-        snprintf(out, n, "RS-MS3W (JARL), UR %s", ur);
-    } else {
-        snprintf(out, n, "local (radio only), UR %s", ur);
-    }
 }

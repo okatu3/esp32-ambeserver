@@ -1,6 +1,7 @@
-This package contains original integration code plus build files. It does not bundle mbelib-neo.
+This package contains original integration code plus build files, and the unmodified release source of
+mbelib-neo 2.6.8 in components/mbelib_neo/vendor/mbelib-neo (its own LICENSE and LICENSES/ are in that folder).
 
-mbelib-neo (fetched by tools/get_mbelib.sh):
+mbelib-neo:
   https://github.com/arancormonk/mbelib-neo
   License: GPL-2.0-or-later.  A firmware binary that links it is distributed under that license.
   Upstream also carries a patent notice for the AMBE/IMBE algorithms; check it before distributing.

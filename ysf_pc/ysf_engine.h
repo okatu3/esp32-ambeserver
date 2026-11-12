@@ -1,7 +1,7 @@
 #pragma once
 /* The YSF (C4FM) station: one thread links to a YSF reflector (YSFP polls every 5 s), plays received DN and VW calls
  * (AMBE+2 2450 decoded here, adaptive jitter buffer of vradio/audio_win.c) and, while PTT is on, encodes the
- * microphone with the firmware's encoder chain in 2450 mode (noise gate, noise reduction, equaliser, limiter)
+ * microphone with the firmware's codec in 2450 mode (unmodified mbelib-neo behind the fixed audio processing of main/audio_pre.c)
  * and sends V/D mode 2 frames (header, 5 x 20 ms per frame, terminator). Half duplex: received streams are
  * ignored while transmitting. Used by the window (ysf_gui.c) and the command line (ysf_cli.c). */
 #include <stdbool.h>
@@ -23,7 +23,6 @@ typedef struct {
     char tx_wav[260];              /* tests: transmit this WAV (8 kHz mono 16 bit) instead of the microphone */
     int tx_wav_noise_ms;           /* tests: its first ms stand for the room noise before PTT (gate seed) */
     bool no_speaker;               /* tests */
-    char tune[256];                /* encoder tuning "id=value,..." (DV3000 private F2, main/dv3000_protocol.c) */
 } ye_cfg_t;
 
 typedef enum { YL_OFF, YL_CONNECTING, YL_UP } ye_link_t;

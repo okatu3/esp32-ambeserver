@@ -32,6 +32,34 @@ int mbe_eccAmbe3600C0_common(char fr[4][24]);
 int mbe_eccAmbe3600C0Soft_common(mbe_soft_bit fr[4][24]);
 
 /**
+ * @brief Correct C0 and count its errors as TIA-102.BABA-1 5.5 does.
+ *
+ * Corrects the Golay(23,12) codeword in `fr[0][1..23]`, parity bits
+ * included, and counts every bit that differs from the corrected codeword;
+ * the extended parity bit `fr[0][0]` is checked against that codeword and
+ * counted when it disagrees, so three corrected errors plus a parity
+ * disagreement give 4, a detected uncorrectable pattern.
+ *
+ * @param fr AMBE frame as 4x24 bitplanes (modified).
+ * @return Bit errors corrected or detected in C0 (0..4).
+ */
+int mbe_eccAmbe3600C0Counted_common(char fr[4][24]);
+
+/**
+ * @brief Soft-decision twin of mbe_eccAmbe3600C0Counted_common().
+ *
+ * The count is the soft decoder's own cost: the summed reliability, in units
+ * of a fully reliable bit (255) and rounded, of the received bits that
+ * disagree with the chosen codeword and of a disagreeing extended parity bit.
+ * Fully reliable input counts as hard input does; a flip the channel already
+ * marked unreliable counts little, as in DVSI's soft-decision decoding.
+ *
+ * @param fr AMBE frame as 4x24 soft bitplanes (bits modified).
+ * @return Weighted bit errors corrected or detected in C0.
+ */
+int mbe_eccAmbe3600C0SoftCounted_common(mbe_soft_bit fr[4][24]);
+
+/**
  * @brief Demodulate AMBE 3600x{2400,2450} C1 in-place.
  *
  * Uses a pseudo-random sequence derived from the C0 payload to remove
@@ -55,6 +83,17 @@ void mbe_demodulateAmbe3600DataSoft_common(mbe_soft_bit fr[4][24]);
 int mbe_eccAmbe3600Data_common(char fr[4][24], char* out49);
 int mbe_eccAmbe3600DataSoft_common(mbe_soft_bit fr[4][24], char* out49);
 
+/**
+ * @brief As mbe_eccAmbe3600Data_common(), counting C1's errors as
+ *        TIA-102.BABA-1 5.5 does: every bit of the received (demodulated)
+ *        codeword that differs from the corrected one, parity bits included.
+ * @return Bit errors corrected in C1 (0..3).
+ */
+int mbe_eccAmbe3600DataCounted_common(char fr[4][24], char* out49);
+/** @brief Soft-decision twin of mbe_eccAmbe3600DataCounted_common(), counting as
+ *         mbe_eccAmbe3600C0SoftCounted_common() does. */
+int mbe_eccAmbe3600DataSoftCounted_common(mbe_soft_bit fr[4][24], char* out49);
+
 /** AMBE+2 silence-frame fundamental 2*pi/32, TIA-102.BABA-1 4.1 eq 1 (radians/sample). */
 #define MBE_AMBE_SILENCE_W0 ((float)0.19634954084936207)
 /** AMBE+2 silence-frame harmonic count, TIA-102.BABA-1 4.1 eq 2. */
@@ -65,8 +104,7 @@ int mbe_eccAmbe3600DataSoft_common(mbe_soft_bit fr[4][24], char* out49);
  * gamma(-1) = 0, L(-1) = 15 and a constant log magnitude (a constant cancels
  * exactly in eq 43, so 0 is equivalent to the spec's 1). The initial
  * fundamental is unspecified; the silence fundamental keeps every initial
- * harmonic below Nyquist (15 * 2*pi/32 < pi). JMBE's W124 default used
- * w0 = (pi/32) * 2*pi, which put harmonics 6..15 above Nyquist.
+ * harmonic below Nyquist (15 * 2*pi/32 < pi).
  */
 #define MBE_AMBE_INIT_W0    MBE_AMBE_SILENCE_W0
 #define MBE_AMBE_INIT_L     15
@@ -74,8 +112,8 @@ int mbe_eccAmbe3600DataSoft_common(mbe_soft_bit fr[4][24], char* out49);
 /**
  * @brief Set the initial AMBE model: w0, L, K = 0, gamma = 0, unit unvoiced amplitudes.
  *
- * Shared by the AMBE decode paths and the AMBE 2400 encoder, whose silence
- * reset mirrors the decoder's state.
+ * Used by mbe_initAmbeParms_common() for the initial state of the AMBE
+ * decode paths.
  *
  * @param mp Parameter set to rewrite (phase, error and synthesis state untouched).
  */
@@ -93,19 +131,6 @@ void mbe_setAmbeDefaultModel_common(mbe_parms* mp);
  * @param prev_mp_enhanced Output enhanced previous parameter state.
  */
 void mbe_initAmbeParms_common(mbe_parms* cur_mp, mbe_parms* prev_mp, mbe_parms* prev_mp_enhanced);
-
-/**
- * @brief Set AMBE parameters to JMBE-style ERASURE defaults (W120).
- *
- * Mirrors AMBEModelParameters.setDefaults(FrameType.ERASURE): w0=0,
- * L=9, unvoiced bands, unit amplitudes, zero gain term. Keeps phase and
- * unvoiced overlap/noise state from `state_src` to preserve synthesizer
- * continuity behavior.
- *
- * @param mp Target parameter set to rewrite.
- * @param state_src Source state for phase/noise continuity (may be NULL).
- */
-void mbe_setAmbeErasureParms_common(mbe_parms* mp, const mbe_parms* state_src);
 
 /**
  * @brief Ensure AMBE parameter state is initialized with AMBE defaults.

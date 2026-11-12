@@ -93,7 +93,7 @@ static void set_link(ye_link_t l)
 /* ---------------------------------------------------------------- test transmission from a WAV file */
 static int16_t *s_wav_pcm;
 static size_t s_wav_n, s_wav_pos;
-#define PRE_FRAMES 50                      /* microphone kept from before PTT: 1 s (noise gate start) */
+#define PRE_FRAMES 50                      /* microphone kept from before PTT: 1 s */
 static int16_t s_pre[PRE_FRAMES * 160];
 static int s_pre_n, s_pre_at;
 
@@ -438,7 +438,6 @@ static DWORD WINAPI run(LPVOID arg)
     s_pre_n = s_pre_at = 0;
     bool ok = vocoder_connect("", s_log);        /* the encoder runs here (the ESP32 servers speak 2400 only) */
     ambe_codec_set_2450(true);
-    vocoder_tune(s_cfg.tune, s_log);
     ok = ok && open_socket();
     if (!ok) {
         set_link(YL_OFF);

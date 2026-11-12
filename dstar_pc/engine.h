@@ -35,16 +35,6 @@ typedef struct {
     bool radio_monitor_tx;         /* our own (software-encoded) transmissions are also sent to the radio */
     bool radio_to_net;             /* the radio's own transmissions (its PTT) go out on the reflector */
     char vocoder[80];              /* where encoding runs: "" = built in, "192.168.0.100[:2460]" = ESP32 over UDP */
-    char tune[256];                /* encoder tuning, "id=value,..." as the DV3000 private F2 command (main/dv3000_protocol.c) */
-    /* Telegram: each received call (and, if asked, our own transmissions) is sent as a WAV to a chat.
-     * "" token = off. tg_to_me_only: only calls whose UR is our callsign (any module). */
-    char tg_token[128], tg_chat[64];
-    bool tg_to_me_only, tg_own_tx;
-    unsigned tg_min_ms;            /* shorter calls are not sent (a key-up, a kerchunk), e.g. 1000 */
-    /* Telegram -> D-STAR: voice messages / WAV from tg_chat only are transmitted (tg_remote.c). */
-    bool tg_remote;
-    bool tg_no_send;               /* only receive from Telegram: do not upload calls (the token is for tg_remote) */
-    bool tg_no_confirm;            /* false: a [送信] [やめる] question on the phone before each one */
 } engine_cfg_t;
 
 typedef enum { LINK_OFF, LINK_CONNECTING, LINK_UP, LINK_REFUSED } link_state_t;
@@ -77,13 +67,6 @@ void engine_stop(void);                                         /* ends a transm
 bool engine_running(void);
 void engine_set_ptt(bool on);
 void engine_set_ur(const char *ur);                             /* UR for the next transmission (running only) */
-void engine_set_tune(const char *spec);                         /* applies "id=value,..." between frames (running only) */
 void engine_get_status(engine_status_t *s);
 
-/* A transmission from a file (Telegram): waits until nothing is heard or sent for a moment, then sends the
- * PCM (8 kHz mono, taken over) as a normal transmission (UR, message, TOT as for PTT). One at a time. */
-typedef enum { REM_NONE, REM_WAITING, REM_SENDING, REM_DONE, REM_FAILED } remote_state_t;
-bool engine_remote_tx(int16_t *pcm, uint32_t samples, unsigned id);   /* false: not running or one pending */
-remote_state_t engine_remote_state(unsigned *id, float *seconds, char *why, size_t why_n);
-void engine_remote_cancel(void);
-void engine_target(char *out, size_t n);      /* "XLX080 B, UR CQCQCQ" / "RS-MS3W (JARL), UR /JP4YEFA" */
+      /* "XLX080 B, UR CQCQCQ" / "RS-MS3W (JARL), UR /JP4YEFA" */

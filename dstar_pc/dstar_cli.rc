@@ -1,0 +1,25 @@
+// dstar_cli.exe: version information only (see version.h).
+
+#include <winver.h>
+#include "version.h"
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION DSTAR_PC_FILEVERSION
+PRODUCTVERSION DSTAR_PC_FILEVERSION
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "FileDescription", "dstar_pc - software AMBE D-STAR station"
+            VALUE "ProductName", "dstar_pc"
+            VALUE "FileVersion", DSTAR_PC_VERSION
+            VALUE "ProductVersion", DSTAR_PC_VERSION
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

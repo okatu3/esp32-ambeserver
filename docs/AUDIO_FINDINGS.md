@@ -1,5 +1,10 @@
 # 音質の調査記録と未解決の課題 / Audio findings and open problems
 
+> **VERSION 2 (2026-11-11)**: this is the record of VERSION 1 (branch `esp32`, tag `v1-final`: mbelib-neo 2.2.0 with a
+> modified encoder and pre-processing). VERSION 2 uses an unmodified mbelib-neo 2.6.8 with no pre-processing, so the
+> fixes, tuning ids and source lines below do not describe it. / VERSION 2 は無改造の mbelib-neo 2.6.8 を使うので、
+> 以下は VERSION 1 の記録です。
+
 > **English summary — help wanted.** Receive audio (AMBE → PCM) is fine. Transmit audio (PCM → AMBE, the
 > mbelib-neo *encoder*) is intelligible but clearly worse than a DVSI chip when heard on a real receiver (Peanut):
 > warble on background noise, a chirp at word onsets, "croaks" from octave errors inside words, muffled tone.

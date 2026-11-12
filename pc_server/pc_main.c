@@ -1,5 +1,5 @@
 /* PC (Windows) version of the DV3000 / AMBE-3000R compatible server: the same codec and protocol code as the
- * ESP32 firmware (main/ambe_codec.c, main/dv3000_protocol.c, main/noise_reduce.c), served over UDP like
+ * ESP32 firmware (main/ambe_codec.c, main/dv3000_protocol.c, unmodified mbelib-neo), served over UDP like
  * AMBEserver, so BlueDV's "AMBE server" works with no vocoder hardware at all.
  *
  *   ambe_pc_server [-p port] [-b bind-address]      defaults: port 2460, 127.0.0.1 (this PC only)
@@ -17,7 +17,6 @@
 
 #include "ambe_codec.h"
 #include "dv3000_protocol.h"
-#include "esp_timer.h"
 
 #ifndef SIO_UDP_CONNRESET                    /* not in MinGW's headers */
 #define SIO_UDP_CONNRESET _WSAIOW(IOC_VENDOR, 12)
@@ -29,7 +28,7 @@ static SOCKET s_udp = INVALID_SOCKET;
 static struct sockaddr_in s_peer;
 static LARGE_INTEGER s_qpc_freq, s_qpc_start;
 
-int64_t esp_timer_get_time(void)
+static int64_t now_us(void)
 {
     LARGE_INTEGER now;
     QueryPerformanceCounter(&now);
@@ -102,7 +101,7 @@ int main(int argc, char **argv)
     fprintf(stderr, "[I] DV3000 compatible server listening on UDP %s:%u (Ctrl+C to stop)\n", bind_addr, port);
 
     uint8_t buf[2048];
-    int64_t next_stats = esp_timer_get_time() + STATS_INTERVAL_MS * 1000LL;
+    int64_t next_stats = now_us() + STATS_INTERVAL_MS * 1000LL;
     for (;;) {
         struct sockaddr_in pa;
         int pl = sizeof(pa);
@@ -121,13 +120,12 @@ int main(int argc, char **argv)
             Sleep(100);
         }
 
-        if (esp_timer_get_time() >= next_stats) {
+        if (now_us() >= next_stats) {
             next_stats += STATS_INTERVAL_MS * 1000LL;
-            uint32_t frames, avg, max, nr, enc;
-            dv3000_get_proc_stats(&frames, &avg, &max, &nr, &enc);
+            uint32_t frames, avg, max;
+            dv3000_get_proc_stats(&frames, &avg, &max);
             if (frames) {
-                fprintf(stderr, "[I] encoded %u frames: avg %u us (NR %u, encoder %u), max %u us\n",
-                        (unsigned)frames, (unsigned)avg, (unsigned)nr, (unsigned)enc, (unsigned)max);
+                fprintf(stderr, "[I] encoded %u frames\n", (unsigned)frames);
             }
         }
     }

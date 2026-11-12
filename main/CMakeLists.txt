@@ -1,4 +1,4 @@
-set(srcs main.c dv3000_protocol.c noise_reduce.c ambe_codec.c)
+set(srcs main.c dv3000_protocol.c audio_pre.c noise_reduce.c ambe_codec.c)
 
 # REQUIRES must not depend on CONFIG_ values: ESP-IDF resolves component requirements before
 # sdkconfig is loaded, so the Wi-Fi components are always listed (unused ones are dropped at link time).

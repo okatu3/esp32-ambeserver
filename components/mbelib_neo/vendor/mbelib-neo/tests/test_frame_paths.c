@@ -441,9 +441,11 @@ test_fixture_ecc(void) {
                     memcpy(damaged, frame, (size_t)count);
                     damaged[row * fixture_modes[mode].columns + column] ^= 1;
                     /* Golay reports corrected data bits, not parity-bit damage.
-                     * AMBE C0 additionally reports its overall parity correction. */
+                     * Both AMBE rates count every damaged bit of either
+                     * codeword (TIA-102.BABA-1 5.5; D-STAR's error-level
+                     * mute adds them up, #155). */
                     int errors = row >= 4 || column - first >= 11;
-                    if (mode >= AMBE2450 && row == 0) {
+                    if (mode >= AMBE2450) {
                         errors = 1;
                     }
                     assert_decoded_fixture((enum fixture_mode)mode, damaged, data, row == 0 ? errors : 0,
@@ -672,14 +674,13 @@ test_ambe2400_accepted_tones(void) {
         int protected;
         int accepted;
     } cases[] = {
-        {0, 0, 1},
-        {1, 1, 1}, /* Both error counts immediately below their rejection gates. */
-        {2, 0, 0},
-        {1, 2, 0},
+        /* A tone frame with any correctable errors plays, as on DVSI's
+         * AMBE-3000 (#155). */
+        {0, 0, 1}, {1, 1, 1}, {2, 0, 1}, {1, 2, 1}, {3, 0, 1}, {0, 3, 1},
     };
 
     char data[49], frame[96], damaged[96], decoded[49];
-    float tone[20][160], noise[20][160], pcm[20][160];
+    float tone[20][160], pcm[20][160];
     mbe_process_result context, result, frame_result[20];
     mbe_parms cur, prev, enh;
 
@@ -696,7 +697,6 @@ test_ambe2400_accepted_tones(void) {
         double tone_energy = 0.0;
         for (int n = 0; n < 20; ++n) {
             mbe_synthesizeTonefdstar(tone[n], data, &cur, id);
-            mbe_synthesizeComfortNoisef(noise[n]);
             for (int i = 0; i < 160; ++i) {
                 tone_energy += (double)tone[n][i] * tone[n][i];
             }
@@ -734,10 +734,25 @@ test_ambe2400_accepted_tones(void) {
                     assert_result_total(&result, ret);
                     assert(ret == total);
                     assert(memcmp(decoded, data, sizeof(data)) == 0);
+                    /* A rejected tone plays as a lost frame: a repeat, muted from the 4th in a
+                     * row on, after the 4th's fade-out to DVSI-level noise (int16 0 or +-1). */
+                    const unsigned lost = MBE_PROCESS_FLAG_TONE | MBE_PROCESS_FLAG_ERASURE | MBE_PROCESS_FLAG_REPEAT
+                                          | ((n >= 3) ? MBE_PROCESS_FLAG_MUTE : 0u);
                     assert(result.flags
-                           == (MBE_PROCESS_FLAG_C0_VALID | (cases[c].accepted ? MBE_PROCESS_FLAG_TONE : 0u)));
+                           == (MBE_PROCESS_FLAG_C0_VALID | (cases[c].accepted ? MBE_PROCESS_FLAG_TONE : lost)));
                     assert_float_pcm_sane(pcm[n]);
-                    assert(float_array_equal_exact(pcm[n], cases[c].accepted ? tone[n] : noise[n], 160));
+                    if (cases[c].accepted) {
+                        /* The first tone frame fades the tone in over its first 80
+                         * samples (under the last frame's fading speech). */
+                        const size_t from = (n == 0) ? 80u : 0u;
+                        assert(float_array_equal_exact(pcm[n] + from, tone[n] + from, 160 - from));
+                    } else if (n >= 4) {
+                        short muted[160];
+                        mbe_floattoshort(pcm[n], muted);
+                        for (int i = 0; i < 160; ++i) {
+                            assert(muted[i] >= -1 && muted[i] <= 1);
+                        }
+                    }
                     if (path == 0) {
                         frame_result[n] = result;
                     } else {
@@ -752,8 +767,193 @@ test_ambe2400_accepted_tones(void) {
     }
 }
 
+/* A voice frame's 49 parameter bits (b0 40) for the error-count checks. */
+static void
+ambe_voice_bits(char ambe_d[49]) {
+    for (int i = 0; i < 49; ++i) {
+        ambe_d[i] = (char)(((i * 7) + 3) % 5 == 0);
+    }
+    static const int b0_pos[7] = {0, 1, 2, 3, 37, 38, 39};
+    for (int k = 0; k < 7; ++k) {
+        ambe_d[b0_pos[k]] = (char)((40 >> (6 - k)) & 1);
+    }
+}
+
+/* Channel errors at C0 positions (ambe_fr[0][p]: 0 the extended parity bit,
+ * 1..11 the Golay parity bits, 12..23 data) and C1 positions (ambe_fr[1][p]:
+ * 0..10 parity, 11..22 data). */
+struct ambe_error_case {
+    int c0[4], n0;
+    int c1[3], n1;
+    int want_c0, want_total;
+};
+
+static const struct ambe_error_case ambe2450_error_cases[] = {
+    {{0}, 0, {0}, 0, 0, 0},
+    {{16}, 1, {0}, 0, 1, 1},              /* one C0 data bit */
+    {{4}, 1, {0}, 0, 1, 1},               /* one C0 Golay parity bit */
+    {{0}, 1, {0}, 0, 1, 1},               /* the extended parity bit alone */
+    {{2, 9, 20}, 3, {0}, 0, 3, 3},        /* three, two of them parity bits */
+    {{2, 9, 20, 0}, 4, {0}, 0, 4, 4},     /* three plus the extended parity bit: detected */
+    {{0}, 0, {3, 8}, 2, 0, 2},            /* two C1 parity bits */
+    {{0}, 0, {1, 5, 17}, 3, 0, 3},        /* three in C1, two of them parity */
+    {{5, 14, 21}, 3, {2, 6, 15}, 3, 3, 6} /* eps0 3, epsT 6 */
+};
+
+static void
+ambe_flip(char fr[4][24], const struct ambe_error_case* c) {
+    for (int i = 0; i < c->n0; ++i) {
+        fr[0][c->c0[i]] ^= 1;
+    }
+    for (int i = 0; i < c->n1; ++i) {
+        fr[1][c->c1[i]] ^= 1;
+    }
+}
+
+/* Rate 33 counts, per TIA-102.BABA-1 5.5, the bit errors corrected or
+ * detected in each Golay codeword, parity bits included; C0's extended parity
+ * makes a fourth error detectable. A hard frame repeats only when C0 shows
+ * four errors: DVSI's AMBE-3000 does not apply eq 57-58's second condition
+ * (eps0 >= 2 and epsT >= 6). D-STAR keeps counting corrected data bits. */
+static void
+test_ambe_error_counts(void) {
+    char ambe_d[49], clean[4][24], frame[4][24], data[49];
+    ambe_voice_bits(ambe_d);
+    assert(mbe_encodeAmbe3600x2450Frame(ambe_d, clean) == 0);
+    for (size_t i = 0; i < sizeof(ambe2450_error_cases) / sizeof(ambe2450_error_cases[0]); ++i) {
+        const struct ambe_error_case* c = &ambe2450_error_cases[i];
+        memcpy(frame, clean, sizeof(frame));
+        ambe_flip(frame, c);
+        mbe_process_result result;
+        int ret = mbe_decodeAmbe3600x2450Frame((const char (*)[24])frame, data, &result);
+        assert(ret == c->want_total);
+        assert(result.c0_errors == c->want_c0 && result.total_errors == c->want_total);
+        if (c->want_c0 < 4) {
+            assert(memcmp(data, ambe_d, sizeof(data)) == 0);
+        }
+
+        /* Repeat decision after one clean frame. */
+        mbe_parms cur, prev, enh;
+        float pcm[160];
+        init_params(&cur, &prev, &enh);
+        assert(mbe_processAmbe3600x2450Framef(pcm, NULL, (const char (*)[24])clean, data, &cur, &prev, &enh) >= 0);
+        mbe_initProcessResult(&result);
+        assert(mbe_processAmbe3600x2450Framef(pcm, &result, (const char (*)[24])frame, data, &cur, &prev, &enh) >= 0);
+        assert(((result.flags & MBE_PROCESS_FLAG_REPEAT) != 0) == (c->want_c0 >= 4));
+    }
+
+    /* D-STAR counts corrected bits, parity bits included, as 5.5 does: a data
+     * bit and a parity bit in C0 count 2. */
+    assert(mbe_encodeAmbe3600x2400Frame(ambe_d, clean) == 0);
+    memcpy(frame, clean, sizeof(frame));
+    frame[0][16] ^= 1;
+    frame[0][4] ^= 1;
+    mbe_process_result result;
+    assert(mbe_decodeAmbe3600x2400Frame((const char (*)[24])frame, data, &result) == 2);
+    assert(result.c0_errors == 2);
+}
+
+/* Fully reliable soft decisions count as hard ones; an unreliable flip counts
+ * by its reliability (rounded), so a lone weak flip is not an error. */
+static void
+test_ambe2450_soft_error_counts(void) {
+    char ambe_d[49], clean[4][24], frame[4][24], hard_d[49], soft_d[49];
+    mbe_soft_bit soft[4][24];
+    ambe_voice_bits(ambe_d);
+    assert(mbe_encodeAmbe3600x2450Frame(ambe_d, clean) == 0);
+    for (size_t i = 0; i < sizeof(ambe2450_error_cases) / sizeof(ambe2450_error_cases[0]); ++i) {
+        const struct ambe_error_case* c = &ambe2450_error_cases[i];
+        memcpy(frame, clean, sizeof(frame));
+        ambe_flip(frame, c);
+        mbe_process_result hard, weak;
+        int hard_ret = mbe_decodeAmbe3600x2450Frame((const char (*)[24])frame, hard_d, &hard);
+        soft_from_bits(&frame[0][0], &soft[0][0], 96u);
+        assert(mbe_decodeAmbe3600x2450SoftFrame((const mbe_soft_bit(*)[24])soft, soft_d, &weak) == hard_ret);
+        assert(weak.c0_errors == hard.c0_errors && memcmp(hard_d, soft_d, sizeof(hard_d)) == 0);
+        /* The same flips marked unreliable (40 of 255): each counts 0.16,
+         * rounded per codeword. */
+        for (int k = 0; k < c->n0; ++k) {
+            soft[0][c->c0[k]].reliability = 40u;
+        }
+        for (int k = 0; k < c->n1; ++k) {
+            soft[1][c->c1[k]].reliability = 40u;
+        }
+        int want = (((c->n0 * 40) + 127) / 255) + (((c->n1 * 40) + 127) / 255);
+        assert(mbe_decodeAmbe3600x2450SoftFrame((const mbe_soft_bit(*)[24])soft, soft_d, &weak) == want);
+        assert(memcmp(soft_d, ambe_d, sizeof(soft_d)) == 0);
+    }
+}
+
+/* Count disagreement with the returned data's complete codewords. Exercise
+ * arbitrary received words, including soft ties and uncorrectable inputs,
+ * so C1's parity count cannot accidentally use received or C0 data bits. */
+static void
+test_ambe2450_counted_codewords(void) {
+    uint32_t rng = 0x631927a5u;
+    for (int trial = 0; trial < 512; ++trial) {
+        char frame[4][24], data[49], dstar[49], corrected[4][24];
+        mbe_soft_bit soft[4][24];
+        for (int i = 0; i < 4; ++i) {
+            for (int j = 0; j < 24; ++j) {
+                rng = rng * 1664525u + 1013904223u;
+                frame[i][j] = (char)(rng >> 31);
+                soft[i][j].bit = (uint8_t)frame[i][j];
+                soft[i][j].reliability = trial % 3 == 0 ? 0u : (uint8_t)(rng >> 16);
+            }
+        }
+        for (int use_soft = 0; use_soft < 2; ++use_soft) {
+            mbe_process_result result;
+            if (use_soft) {
+                assert(mbe_decodeAmbe3600x2450SoftFrame((const mbe_soft_bit(*)[24])soft, data, &result) >= 0);
+                assert(mbe_decodeAmbe3600x2400SoftFrame((const mbe_soft_bit(*)[24])soft, dstar, NULL) >= 0);
+            } else {
+                assert(mbe_decodeAmbe3600x2450Frame((const char (*)[24])frame, data, &result) >= 0);
+                assert(mbe_decodeAmbe3600x2400Frame((const char (*)[24])frame, dstar, NULL) >= 0);
+            }
+            assert(memcmp(data, dstar, sizeof(data)) == 0);
+            assert(mbe_encodeAmbe3600x2450Frame(data, corrected) == 0);
+            int cost[2] = {0, 0};
+            for (int i = 0; i < 2; ++i) {
+                for (int j = 0; j < 24 - i; ++j) {
+                    if (frame[i][j] != corrected[i][j]) {
+                        cost[i] += use_soft ? soft[i][j].reliability : 255;
+                    }
+                }
+                cost[i] = (cost[i] + 127) / 255;
+            }
+            assert(result.c0_errors == cost[0]);
+            assert(result.total_errors == cost[0] + cost[1]);
+        }
+    }
+}
+
+/* The legacy in-place layout puts the 49 output bits at the frame's start.
+ * Packing C2 then overwrites received C1 parity, so counting must retain the
+ * original word even though its data was decoded only once. */
+static void
+test_ambe2450_ecc_alias(void) {
+    uint32_t rng = 0xd3b6e8a1u;
+    for (int trial = 0; trial < 32; ++trial) {
+        char frame[4][24], aliased[4][24], data[49];
+        for (int i = 0; i < 4; ++i) {
+            for (int j = 0; j < 24; ++j) {
+                rng = rng * 1664525u + 1013904223u;
+                frame[i][j] = (char)(rng >> 31);
+            }
+        }
+        memcpy(aliased, frame, sizeof(frame));
+        int errors = mbe_eccAmbe3600x2450Data(frame, data);
+        assert(mbe_eccAmbe3600x2450Data(aliased, (char*)aliased) == errors);
+        assert(memcmp(data, aliased, sizeof(data)) == 0);
+    }
+}
+
 int
 main(void) {
+    test_ambe2450_ecc_alias();
+    test_ambe2450_counted_codewords();
+    test_ambe_error_counts();
+    test_ambe2450_soft_error_counts();
     test_ambe2400_frame_paths();
     test_imbe7200_frame_paths();
     test_imbe7100_frame_paths();

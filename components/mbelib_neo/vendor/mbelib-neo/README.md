@@ -1,6 +1,7 @@
+<!-- SPDX-License-Identifier: GPL-2.0-or-later -->
 # mbelib-neo
 
-Performance‑enhanced IMBE/AMBE vocoder primitives with a modern CMake build, installable headers, and pkg-config/CMake package integration.
+Performance‑enhanced IMBE/AMBE vocoder primitives and a TETRA ACELP speech decoder, with a modern CMake build, installable headers, and pkg-config/CMake package integration.
 
 Project homepage: https://github.com/arancormonk/mbelib-neo
 
@@ -10,28 +11,31 @@ Project homepage: https://github.com/arancormonk/mbelib-neo
 
 ## Patent Notice
 
-```
-This source code is provided for educational purposes only. It
-is a written description of how certain voice encoding/decoding
-algorithms could be implemented. Executable objects compiled or
-derived from this package may be covered by one or more patents.
-Readers are strongly advised to check for any patent restrictions
-or licensing requirements before compiling or using this source code.
-```
-
-This notice is advisory and does not modify the license. See `LICENSE` for terms.
+Use and distribution of the vocoders may implicate patents. The project has
+not established third-party patent clearance; educational or research use is
+not asserted as an exemption. AMBE+2 and TETRA remain enabled with the open
+questions recorded in [the dated patent review](legal/patents.md).
 
 ## License
 
-- mbelib-neo is distributed under GPL-2.0-or-later (`LICENSE`). All compiled binaries and source distributions fall under that license.
-- Portions originate from the original ISC-licensed mbelib; the retained ISC notice is in `docs/upstream-mbelib-attribution.md` for attribution and clarity. Those contributions are redistributed under GPL-2.0-or-later as permitted by the ISC terms.
-- Project-maintained source files carry SPDX identifiers reflecting their license; vendored sources under
-  `src/external/pffft/` retain upstream license headers.
+The project's contributions are GPL-2.0-or-later; original ISC mbelib notices
+and PFFFT's exact license texts are retained. The source-only OP25 quality patch
+is GPL-3.0-or-later. TETRA codebook data retains its ETSI attribution, while
+redistribution permission and GPL compatibility remain unresolved. No blanket
+license conclusion is asserted for the combined distribution.
+
+Read the [component inventory](legal/component-table.md) and
+[licensing status and retained-component exception](legal/status.md). Starting
+with 2.6.0, releases include a **complete corresponding-source archive** with
+the pinned PFFFT source, build inputs, tests and notices alongside the binaries.
+See [offline source builds](docs/source-build.md) and
+[release verification](docs/release-verification.md).
 
 ## Overview
 
 - A performance‑enhanced fork of [lwvmobile/mbelib](https://github.com/lwvmobile/mbelib), which is a fork of [szechyjs/mbelib](https://github.com/szechyjs/mbelib)
 - Supports IMBE 7200x4400 (P25 Phase 1), IMBE 7100x4400 (ProVoice), AMBE (D‑STAR), and AMBE+2 (DMR, NXDN, P25 Phase 2, dPMR, etc.).
+- Decodes TETRA full-rate speech (ETSI EN 300 395-2 ACELP, 137 bits per 30 ms frame) with bad-frame concealment. The decoder is integer fixed-point and passes the EN 300 395-4 decoder test bit for bit (see [TETRA decoding](#tetra-decoding)).
 - Public API in `#include <mbelib-neo/mbelib.h>` with version macro `MBELIB_VERSION`.
 - v2.0.0 is an ABI-breaking release that adds strict bit-array validation, soft-decision ECC/frame decode, staged frame-decode helpers, and result-structured synthesis APIs; use older tags for the v1 API.
 - Ships as shared and static libraries: `libmbe-neo.{so|dylib}` on Unix-like platforms, and `mbe-neo.dll` + import lib / `mbe-neo-static.lib` on Windows.
@@ -44,6 +48,19 @@ Requirements
 - C compiler with C99 support.
 - CMake ≥ 3.20.
 - On non‑Windows platforms, links against `-lm` automatically.
+- The first configure downloads a fixed PFFFT fork revision and verifies its SHA-256. No submodule or C++ compiler is needed.
+
+Release source bundles automatically use their hash-verified PFFFT archive.
+For a fresh offline build from a Git checkout, supply an extracted copy of the pinned
+fork (see [dependency updates](docs/dependencies.md)):
+
+```sh
+cmake --preset dev-debug -DFETCHCONTENT_SOURCE_DIR_MBELIB_PFFFT=/absolute/path/to/pffft
+```
+
+An already populated build directory can be reconfigured offline with
+`-DFETCHCONTENT_FULLY_DISCONNECTED=ON`. PFFFT is compiled into both libraries;
+consumers need no separate PFFFT library.
 
 Using CMake presets (recommended)
 
@@ -115,7 +132,7 @@ Typical release flow:
 ```
 # Update project(mbelib-neo VERSION X.Y.Z ...) first, commit, and push.
 
-git tag -a vX.Y.Z -m "mbelib-neo X.Y.Z"
+git tag -s vX.Y.Z -m "mbelib-neo X.Y.Z"
 git push origin vX.Y.Z
 ```
 
@@ -126,18 +143,20 @@ git push origin vX.Y.Z
 - `-DMBELIB_BUILD_EXAMPLES=ON` — Build `examples/` (default ON).
 - `-DMBELIB_ENABLE_WARNINGS=ON` — Enable common warnings (default ON).
 - `-DMBELIB_WARNINGS_AS_ERRORS=ON` — Treat warnings as errors (default ON).
-- `-DMBELIB_ENABLE_ASAN=ON` — Enable AddressSanitizer in Debug builds.
-- `-DMBELIB_ENABLE_UBSAN=ON` — Enable UndefinedBehaviorSanitizer in Debug builds.
+- `-DMBELIB_ENABLE_ASAN=ON` — Enable AddressSanitizer in the Debug configuration.
+- `-DMBELIB_ENABLE_UBSAN=ON` — Enable UndefinedBehaviorSanitizer in the Debug configuration.
 - `-DMBE_ENABLE_DEBUG_LOGS=ON` — Verbose debug logging in codec sources.
 - `-DMBELIB_BUILD_DOCS=ON` — Add `docs` target (requires Doxygen).
 - `-DMBELIB_ENABLE_FAST_MATH=ON` — Enable fast-math (`-ffast-math`/`/fp:fast`) on library targets.
   PCM conversion is always compiled with IEEE semantics so NaN/Inf handling is preserved.
-- `-DMBELIB_ENABLE_LTO=ON` — Enable IPO/LTO in Release builds when supported.
+- `-DMBELIB_ENABLE_LTO=ON` — Enable IPO/LTO for the Release and RelWithDebInfo configurations when supported (single- and multi-config generators).
 - `-DMBELIB_ENABLE_HARDENING=ON` — Enable supported Release-like compiler/linker hardening (default ON).
-- `-DMBELIB_ENABLE_SIMD=ON` — Enable SSE2/NEON routines when the compiler target provides them, otherwise use scalar routines. The bundled FFT also falls back to scalar when its compiler target has no supported SIMD backend. On 32-bit ARM, pass `-DCMAKE_C_FLAGS=-mfpu=neon` to enable NEON; the option itself preserves the toolchain's FPU selection. Measure performance on your own core. On 32-bit x86, this option compiles the library for SSE2 and therefore requires an SSE2-capable CPU; leave it OFF for baseline i386 portability. See [SIMD target selection](docs/build-installation.md#simd-target-selection).
-- Note: the `dev-release` preset enables SIMD, fast-math, and LTO by default when supported.
-- `-DMBELIB_BUILD_BENCHMARKS=ON` — Build optional local micro‑benchmarks (not run in CI): `bench_synth`, `bench_unvoiced`, and `bench_convert`.
-- `-DMBELIB_BUILD_TOOLS=ON` — Build the opt-in `mbe_quality_eval` public-API decoder and spectral analyzer. See the [quality evaluation workflow](docs/testing.md#speech-quality-evaluation).
+- `-DMBELIB_ENABLE_SIMD=ON` — Enable SSE2/AVX2/NEON routines when the compiler target provides them, otherwise use scalar routines. Defaults to ON for Release, RelWithDebInfo, and MinSizeRel builds of 64-bit targets (and for multi-config generators without a build type), and OFF otherwise. On baseline x86-64 the width-dependent kernels also get an AVX2/FMA copy that is chosen at run time on CPUs with AVX2. The bundled FFT also falls back to scalar when its compiler target has no supported SIMD backend. On 32-bit ARM, pass `-DCMAKE_C_FLAGS=-mfpu=neon` to enable NEON; the option itself preserves the toolchain's FPU selection. Measure performance on your own core. On 32-bit x86, this option compiles the library for SSE2 and therefore requires an SSE2-capable CPU; leave it OFF for baseline i386 portability. See [SIMD target selection](docs/build-installation.md#simd-target-selection).
+- `-DMBELIB_ENABLE_NATIVE=ON` — Tune the libraries' release-like configurations for the build host's CPU (`-march=native`/`-mcpu=native`, or a probed `/arch:` level for MSVC and clang-cl) when that is safe: not when cross-compiling or `CMAKE_C_COMPILER_TARGET` is set, for Android/iOS/Emscripten, for foreign or several `CMAKE_OSX_ARCHITECTURES`, or when the compiler command, `CMAKE_C_FLAGS` or MSVC's `CL`/`_CL_` already select a target ISA (default ON). Debug is never tuned, and the flags never reach the exported targets or pkg-config. **Pass `-DMBELIB_ENABLE_NATIVE=OFF` to build portable binaries for distribution.** See [host tuning](docs/build-installation.md#host-tuning-mbelib_enable_native).
+- `-DMBELIB_TEST_REQUIRE_AVX2=ON` — Fail, rather than skip, `test_golden_pcm_avx2` when the build or CPU cannot run the AVX2 kernels (for CI on AVX2 runners).
+- Note: the `dev-release` preset enables SIMD, fast-math, and LTO by default when supported, and keeps the native default, so its binaries are tuned for the build host.
+- `-DMBELIB_BUILD_BENCHMARKS=ON` — Build optional local micro‑benchmarks (not run in CI): `bench_synth`, `bench_unvoiced`, `bench_convert`, and `bench_encode` (D-STAR, AMBE+2 and IMBE encoders).
+- `-DMBELIB_BUILD_TOOLS=ON` — Build the opt-in `mbe_quality_eval` public-API decoder and spectral analyzer, and the `mbe_tetra_decode` TETRA conformance-file decoder. See the [quality evaluation workflow](docs/testing.md#speech-quality-evaluation) and [TETRA conformance](docs/testing.md#tetra-conformance).
 
 ## Using The Library
 
@@ -188,15 +207,19 @@ Use `mbe_process*Data*` when you already have unpacked parameter bits.
 IMBE 7100x4400 frame decoders convert their `imbe_d[88]` output to the 7200x4400/IMBE 4400 layout; synthesize converted data with the IMBE 4400 data APIs, passing along the decode's `mbe_process_result` so its C0/C4 context and `MBE_PROCESS_FLAG_PROVOICE` (ProVoice mute noise) apply.
 
 - `mbe_ambe2400EncoderAlloc()` creates a caller-owned encoder context and FFT plan; `mbe_ambe2400EncoderReset(enc)` restarts its analysis state, and `mbe_ambe2400EncoderFree(enc)` releases it.
-- `mbe_encodeAmbe2400Parms(enc, samples, ambe_d, cur_mp, prev_mp)` encodes 160 float PCM samples into 49 AMBE 2400 parameter bits. It is bit-compatible with this library's `mbe_decodeAmbe2400Parms()`/`mbe_processAmbe3600x2400*()` path and follows the D-STAR AMBE bit layout (interleave, scrambler and Golay parity cross-checked against the MMDVM tables); interoperability with DVSI hardware has not been verified.
+- `mbe_encodeAmbe2400Parms(enc, samples, ambe_d, cur_mp, prev_mp)` encodes 160 float PCM samples into 49 AMBE 2400 parameter bits. It is bit-compatible with this library's `mbe_decodeAmbe2400Parms()`/`mbe_processAmbe3600x2400*()` path and follows the D-STAR AMBE bit layout (interleave, scrambler and Golay parity cross-checked against the MMDVM tables). Its analysis follows the method of TIA-102.BABA chapter 5, and the spectral reconstruction it targets matches DVSI's AMBE-3000 D-STAR test vectors; on-air interoperability has not been verified.
 - `mbe_encodeAmbe2400ParmsShort(enc, samples, ambe_d, cur_mp, prev_mp)` encodes 160 signed 16-bit PCM samples into 49 AMBE 2400 parameter bits.
 - `mbe_encodeAmbe3600x2400Frame()` adds FEC and interleaving to 49 parameter bits, producing `char ambe_fr[4][24]`.
 - `mbe_encodeDStarDVData()` packs a frame into nine D-STAR DV data bytes in air order, LSB first, without the sync word.
 - `mbe_decodeDStarDVData()` unpacks nine D-STAR DV data bytes into `char ambe_fr[4][24]`.
+- `mbe_ambe2450EncoderAlloc()`, `mbe_ambe2450EncoderReset()` and `mbe_ambe2450EncoderFree()` manage an AMBE+2 3600x2450 (DMR, NXDN, YSF, P25 Phase 2) encoder context. `mbe_encodeAmbe2450Parms(enc, samples, ambe_d, cur_mp, prev_mp)` and `mbe_encodeAmbe2450ParmsShort()` encode 160 float or 16-bit PCM samples into 49 parameter bits, quantized as TIA-102.BABA-1 clause 4 describes, and return `MBE_AMBE2450_FRAME_VOICE`, or `MBE_AMBE2450_FRAME_TONE` for a DTMF, KNOX, call-progress or single tone sent as a §7.2 tone frame. A call-progress tone is sent once it has filled three consecutive 20 ms analysis spans (an 80 ms tone always does; DVSI's encoder starts one frame earlier) and for up to two frames after it ends. A DTMF, KNOX or single tone is sent for the frames whose analysis span it fills at least 45%; where one changes directly to another, the frame whose span holds both carries the newer tone if it is a DTMF or KNOX tone filling the span's newest half, else the older tone if it fills the oldest half, as DVSI's encoder sends them. `mbe_encodeAmbe3600x2450Frame()` adds the Golay codes and the modulation of C1, producing `char ambe_fr[4][24]`.
+- `mbe_imbe4400EncoderAlloc()`, `mbe_imbe4400EncoderReset()` and `mbe_imbe4400EncoderFree()` manage an IMBE 7200x4400 (P25 Phase 1) encoder context. `mbe_encodeImbe4400Parms(enc, samples, imbe_d, cur_mp, prev_mp)` and `mbe_encodeImbe4400ParmsShort()` encode 160 float or 16-bit PCM samples into 88 parameter bits, quantized as TIA-102.BABA chapter 6 describes, with the alternating synchronization bit of §6.5 in `imbe_d[87]`. `mbe_encodeImbe7200x4400Frame()` adds the Golay and Hamming codes and the modulation of vectors 1–6, producing `char imbe_fr[8][23]`.
+- All three encoders share one speech analysis, and the two AMBE encoders one quantizer. Measured on DVSI's validation vectors against DVSI's own encoding of the same input, both decoded by this library, the AMBE+2 and IMBE encoders match its level within 0.1 dB (median) and the D-STAR encoder within 0.4 dB, all three sit closer to the input speech (log-spectral distance 4.8 against 5.0 dB for AMBE+2 and D-STAR, 4.7 against 4.9 dB for IMBE) and they make the same voicing decision for 79–85% of each 1 kHz band. At pitches below about 90 Hz, where the voicing test cannot tell noise from a voice, a 500 Hz band holding little more than the background noise the encoders track (steady mains hum among it) is not voiced ([DVSI parity](docs/dvsi-parity.md#encoder-voicing-over-background-noise)). On DVSI's rate-33 and D-STAR tone vectors the AMBE+2 and D-STAR encoders send DVSI's tone index for 98% of DVSI's tone frames, and no tone frame for any speech vector. The frame encoders reproduce DVSI's P25 and rate-33 frames bit for bit from their parameter bits. On-air interoperability has not been verified.
 
 ### Encoder Workflow
 
-- Encoder state: use one `mbe_ambe2400_encoder` context per stream, with any number of contexts per thread; concurrent use of the same context requires external synchronization. Initialize with `mbe_ambe2400EncoderAlloc()` plus `mbe_initMbeParms()`, advance prediction with `mbe_moveMbeParms(cur_mp, prev_mp)` between frames, and restart with `mbe_ambe2400EncoderReset()` plus `mbe_initMbeParms()`. Encoding never allocates and does not modify `prev_mp`. State equivalence is with the `mbe_processAmbe2400*` path, which resets on silence. The analysis delay is about 10 ms; feed one final zero frame to flush the tail.
+- Encoder state: use one `mbe_ambe2400_encoder` context per stream, with any number of contexts per thread; concurrent use of the same context requires external synchronization. Initialize with `mbe_ambe2400EncoderAlloc()` plus `mbe_initMbeParms()`, advance prediction with `mbe_moveMbeParms(cur_mp, prev_mp)` between frames, and restart with `mbe_ambe2400EncoderReset()` plus `mbe_initMbeParms()`. Encoding never allocates and does not modify `prev_mp`. State equivalence holds with both the `mbe_processAmbe2400*` path and a bare `mbe_decodeAmbe2400Parms()` chain. The analysis delay is about 10 ms; feed one final zero frame to flush the tail (a call-progress tone that ends with the input is held for two frames, so encode two to send them all). As with DVSI's encoder, quiet and silent input is coded as low-level voice and the decoded level follows the input level; there is no AGC. DTMF, call-progress and single tones are sent as D-STAR tone frames (b0 126), decided and timed as the AMBE+2 encoder decides its tone frames, since DVSI's D-STAR and rate-33 encoders send tone frames on the same frames; KNOX tones, which D-STAR cannot carry, are coded as voice. A tone frame leaves the decoder's prediction history unchanged, so `cur_mp` is then a copy of `prev_mp`.
+- The AMBE+2 and IMBE encoders use the same contract and timing, with `mbe_ambe2450_encoder` or `mbe_imbe4400_encoder` contexts; `cur_mp` must not be `prev_mp`. Every IMBE frame and every AMBE+2 frame other than a tone frame is a voice frame. A tone frame leaves the decoder's prediction history unchanged, so `cur_mp` is then a copy of `prev_mp` and the usual `mbe_moveMbeParms(cur_mp, prev_mp)` keeps the history; to hear what was sent, run the emitted bits through `mbe_processAmbe2450Data()` with its own decoder state.
 
 ### Stateful Decode Workflow
 
@@ -212,12 +235,34 @@ IMBE 7100x4400 frame decoders convert their `imbe_d[88]` output to the 7200x4400
 - For parameter-only processing, seed `mbe_process_result.total_errors` and any valid C0/C4 context before calling `mbe_process*Data*`.
 - Use `mbe_versionString()` for the static NUL-terminated library version string.
 
+### TETRA Decoding
+
+```c
+mbe_tetra_decoder* dec = mbe_tetraDecoderAlloc();      /* one context per stream */
+uint8_t bits[MBE_TETRA_FRAME_BITS];                    /* B1..B137, one 0/1 byte each */
+int16_t pcm[MBE_TETRA_FRAME_SAMPLES];                  /* 240 samples, 30 ms at 8 kHz */
+/* ... per received speech frame ... */
+int status = mbe_tetraDecodeFrame(dec, crc_failed ? NULL : bits, crc_failed, pcm);
+/* ... at the end of the call ... */
+mbe_tetraDecoderFree(dec);
+```
+
+- Input is the 137 type-1 bits of one speech frame in the order of EN 300 395-2 clause 4.2.2.7, tables 3 and 4 (B1 is the most significant bit of the first LSP index), as a TETRA channel decoder delivers them. Each byte must be 0 or 1.
+- Pass a nonzero `bad_frame` when the class-2 CRC failed or the frame was stolen for signalling; the frame is then concealed as clause 4.2.3.2 describes (previous LSPs, the last subframe-4 pitch, energies lowered 1.5 dB per subframe, previous innovation indices) and `bits` is not read. Bad frames before the first good frame since allocation or `mbe_tetraDecoderReset()` give silence; as in ETSI's reference decoder, the output after them can start with a burst.
+- Output is plain 16-bit PCM at the level of ETSI's reference decoder; there is no float variant and no mbelib float scale.
+- Returns 0, `MBE_STATUS_INVALID_ARGUMENT` (NULL `dec` or `pcm`, NULL `bits` on a good frame) or `MBE_STATUS_INVALID_BITS`. A rejected frame leaves the context and `pcm` untouched, so it can be retried as a bad frame.
+- The context holds all decoder state and is not shared: use one per stream, any number per thread, and lock externally for concurrent use of one context. Decoding never allocates. The arithmetic is integer only, so the output is identical on every platform and build configuration.
+- Conformance: the decoder passes the EN 300 395-4 decoder test: TE1_46.CHD decodes to TE2_128.PCM byte for byte. Its output also matches ETSI's reference decoder on every other stream compared: TE3, the tested loss patterns (including bad frames before the first good frame) and about 2.1 million frames of synthetic stress streams. `docs/tetra-acelp.md` records how the details the standard's text leaves open were resolved, and the measurements.
+
 ### Audio Sample Scaling (Float vs int16)
 
-- The library synthesizes 8 kHz audio in 160-sample frames.
+This section covers the IMBE/AMBE decoders. The TETRA decoder writes 240-sample int16 frames with plain saturation and has no float variant ([TETRA decoding](#tetra-decoding)).
+
+- The IMBE/AMBE decoders synthesize 8 kHz audio in 160-sample frames.
 - The `short` entry points write 16-bit PCM with soft clipping (~95% full-scale).
 - The `*f` entry points return mbelib’s historical float scale (not normalized `[-1, +1]`). `mbe_floattoshort()` applies the same `* 7.0` scaling and clipping used by the `short` APIs.
 - To feed a normalized float pipeline, scale each float sample by `(7.0f / 32768.0f)` (range is approximately `[-0.95, +0.95]` after soft clipping).
+- Decoded speech comes out at the level of the original speech, the same level DVSI's AMBE-3000 decoders produce on identical bits. Releases up to 2.2.x played speech about 17 dB louder and soft-clipped 5–7% of the samples of normally recorded speech; adjust any downstream gain that compensated for that.
 
 ## Windows (MSVC) Quickstart
 
@@ -277,28 +322,45 @@ Notes
 
 ## Audio Quality Improvements
 
-mbelib-neo combines regenerated MBE voiced phase with JMBE-compatible smoothing and FFT-based unvoiced synthesis:
+mbelib-neo combines regenerated MBE voiced phase with TIA-102.BABA smoothing and FFT-based unvoiced synthesis. The codec process functions render speech as DVSI's decoders do, in 10 ms subframes (see **DVSI parity** below); the public `mbe_synthesizeSpeechf()` renders it as TIA-102.BABA describes:
 
-- **FFT-based unvoiced synthesis** (Algorithms #117-126): Uses 256-point FFT with band-level scaling instead of the legacy oscillator bank approach. Provides cleaner, more natural unvoiced sounds with proper spectral shaping.
+- **FFT-based unvoiced synthesis** (Algorithms #117-126): Uses 256-point FFT with band-level scaling instead of the legacy oscillator bank approach. Provides cleaner, more natural unvoiced sounds with proper spectral shaping. The codec paths use the same transform on DVSI's subframes.
 
-- **Weighted Overlap-Add (WOLA)** (Algorithm #126): Unvoiced and voiced synthesis share the symmetric spec-exact trapezoidal window, with complementary weights across each 160-sample frame transition.
+- **Weighted Overlap-Add (WOLA)** (Algorithm #126): In `mbe_synthesizeSpeechf()`, unvoiced and voiced synthesis share the symmetric spec-exact trapezoidal window, with complementary weights across each 160-sample frame transition.
 
 - **Adaptive smoothing** (Algorithms #111-116): Error-rate-based parameter smoothing that gracefully handles corrupted frames. Includes local energy tracking, adaptive voicing thresholds, and amplitude scaling.
 
-- **Regenerated voiced phase**: The odd log-magnitude kernel from [US 5,701,390, Eqs. 7–9](https://patents.google.com/patent/US5701390A/en) derives harmonic phase from the enhanced, smoothed spectral envelope. The shared synthesizer applies it to all four codecs without changing the public API or parameter layout. Existing phase/amplitude interpolation remains in place; fully voiced output no longer depends on the unvoiced-noise RNG seed.
+- **Regenerated voiced phase**: The odd log-magnitude kernel from [US 5,701,390, Eqs. 7–9](https://patents.google.com/patent/US5701390A/en) derives harmonic phase from the enhanced, smoothed spectral envelope. The shared synthesizer applies it to all four codecs, in both renderings, without changing the public API or parameter layout. Fully voiced output does not depend on the unvoiced noise.
 
-- **Codec-specific frame repeat/muting**: IMBE and D-STAR follow JMBE's repeat rules. IMBE mutes on max repeats or the error-rate threshold, D-STAR muting is repeat-driven, and IMBE prolonged repeat headroom resets to a default model state. In every codec, a repeated frame keeps its own error accounting and continues the unvoiced-noise sequence; only the model is repeated.
+- **Codec-specific frame repeat/muting**: IMBE mutes on max repeats or the error-rate threshold, and IMBE prolonged repeat headroom resets to a default model state. D-STAR mutes on max repeats and, for hard-decision input, while its error level (0.99 of the last level plus the frame's corrected bits, parity included) is above 342, which matches the muting of DVSI's AMBE-3000 under sustained channel errors on hardware and on DVSI's vectors (see [DVSI parity](docs/dvsi-parity.md#d-star-muting-under-channel-errors)). In every codec, a repeated frame keeps its own error accounting and continues the unvoiced-noise sequence; only the model is repeated.
 
-- **AMBE 3600x2450 frame types per TIA-102.BABA-1** (P25 Half-Rate Vocoder Addendum), replacing earlier JMBE parity:
-  - **Silence frames** (b0 124/125) use ω₀ = 2π/32, L = 14 and all bands unvoiced (§4.1). They are synthesized but never used for prediction, so gain and log-magnitude history stay with the last voice frame (§4.3, §4.4.1 eq. 26, §4.4.3 eq. 43). JMBE's model scaled π/32 by 2π, which put harmonics 6–15 above Nyquist.
-  - **Repeats** (§5.6): erasure (b0 120–123), or corrected C0 errors ≥ 4, or C0 ≥ 2 with ≥ 6 total. These criteria apply to every frame, before tone classification. A repeat replays the last synthesized frame unchanged (no re-enhancement or adaptive smoothing) and leaves the history untouched.
-  - **Tones** (§7, §7.3): a frame whose first six bits of u0 equal 63 is a tone frame, whatever its b0 would read as (a single tone can read as silence). An invalid tone index is an erasure (flagged `ERASURE` and `TONE`), and so is a tone frame whose redundant tone fields disagree (JMBE's consistency check; the spec leaves this to the decoder). Tone ID 255 is a zero-amplitude tone.
+- **AMBE 3600x2450 frame types per TIA-102.BABA-1** (P25 Half-Rate Vocoder Addendum):
+  - **Silence frames** (b0 124/125) use ω₀ = 2π/32, L = 14 and all bands unvoiced (§4.1). They are synthesized but never used for prediction, so gain and log-magnitude history stay with the last voice frame (§4.3, §4.4.1 eq. 26, §4.4.3 eq. 43).
+  - **Error counts** (§5.5): every bit of the received C0 and C1 codewords, parity bits included, that differs from the corrected codeword, plus C0's extended parity bit when it disagrees with the corrected codeword (4 marks a detected, uncorrectable C0). Soft decisions count each such bit by its reliability.
+  - **Repeats** (§5.6): erasure (b0 120–123), or C0 errors ≥ 4. DVSI's AMBE-3000 does not apply eq. 57–58's second condition (C0 ≥ 2 with ≥ 6 total), and neither does this library. These criteria apply to every frame, before tone classification. A repeat replays the last synthesized frame unchanged (no re-enhancement or adaptive smoothing) and leaves the history untouched.
+  - **Departures followed from DVSI's AMBE-3000**: the pitch law log2 f0 = −4.322605 − 0.0220427 b0 in place of the Annex A table (12 harmonics, not 11, at b0 17), and u3's bits 8–5 carrying b4(2), b4(1), b4(0), b3(0) where the v1.0.5 text of Table 8 prints b3(0) first; DVSI's decoder and encoder both use them ([DVSI parity](docs/dvsi-parity.md)).
+  - **Tones** (§7, §7.3): a frame whose first six bits of u0 equal 63 is a tone frame, whatever its b0 would read as (a single tone can read as silence). An invalid tone index is an erasure (flagged `ERASURE` and `TONE`), and so is a tone frame whose redundant tone fields disagree (a local consistency check; the spec leaves this to the decoder). Tone ID 255 is a zero-amplitude tone. Each tone component plays at the §7.2 level, 0.711 dB per AD step from +3.17 dBm0 at AD 127 (at the reference DVSI's decoder uses), and dual tones carry both components at that level. Frequencies are the nominal values of the tone table; DVSI's decoder approximates dual tones as two harmonics of one fundamental, up to 3% off nominal.
   - **Muting** (§5.7): when the error rate exceeds 0.096, or instead of the 4th consecutive repeat, output uniform noise in [−5, 5] on the synthesized-speech scale.
-  - **Recovery after mutes and tones**: a mute or a tone frame also silences the last synthesized frame, so the next synthesized frame fades in instead of overlapping the speech from before it, and a repeat right after either replays silence. The spec doesn't define the synthesis state across these frames.
+  - **Tone transitions**: as on DVSI's decoder, a tone joins the frames around it over 80 samples. It fades in over the first half of its first frame while the last synthesized frame, played once more, fades out, and it goes on through the first half of the frame after its last, fading out while that frame fades in. A tone that changes while it sounds changes at once, and a frame the error rate mutes plays its noise alone. TIA-102.BABA-1 does not say how a tone frame joins the frames around it ([DVSI parity](docs/dvsi-parity.md#rate-33-tone-transitions)).
+  - **Recovery after mutes and tones**: a mute or a tone frame also silences the last synthesized frame, so the next synthesized frame fades in instead of overlapping the speech from before it (after a tone, under the tone's fading tail), and a repeat right after either replays silence. The spec doesn't define the synthesis state across these frames.
 
-- **LCG noise generator with buffer overlap**: JMBE-compatible Linear Congruential Generator for deterministic noise, with 96-sample overlap for smooth continuity between frames.
+- **DVSI parity**: on DVSI's AMBE-3000 test vectors, D-STAR's gain is absolute (2 Dg[b2] − 0.09, not rate 33's differential law, which played onsets after silence up to 16 dB low) and every codec renders the phase of the output high-pass whose magnitude it already rendered. The encoders quantize with the same laws. What was measured, and what still differs, is in [`docs/dvsi-parity.md`](docs/dvsi-parity.md).
 
-- **Mute noise**: P25 IMBE and AMBE 3600x2450 mute with the spec level, uniform in [−5, 5] on the synthesized-speech scale (about ±35 in int16 output; TIA-102.BABA §7.8, TIA-102.BABA-1 §5.7). D-STAR, ProVoice (not a TIA-102 codec; the 7100x4400 frame APIs, or the IMBE 4400 data API given a result carrying `MBE_PROCESS_FLAG_PROVOICE`) and direct `mbe_synthesizeSpeechf()` callers keep JMBE's comfort-noise level (`0.003` gain semantics, also used by `mbe_synthesizeComfortNoisef()`). All of them draw from a Java `Random`-compatible per-thread RNG.
+- **Synthesis in 10 ms subframes** (every `mbe_process*` function): DVSI's decoders synthesize a frame as two subframes, and so do the codec paths here ([DVSI parity](docs/dvsi-parity.md#synthesis-in-subframes)).
+  - A frame's own model stands at its end, and a model between the previous frame's and this one's at mid-frame (pitch the geometric mean, magnitudes met in the log domain, voicing this frame's). Each subframe crossfades linearly from one model to the next.
+  - Voiced bands play as a train of pitch pulses, each sounding its model's harmonics for one pitch period and, fading, 16 samples into the next pulse's; a subframe with no voiced band at either end starts the train afresh. Voiced harmonics render 0.55 dB louder.
+  - Unvoiced bands play noise from DVSI's 16-bit generator (`x <- 173 x + 13849 mod 65536` from 0, the same sequence in every stream) under a square-root triangular window two subframes long. `mbe_setThreadRngSeed()` does not reach it.
+  - Where a voiced run starts or ends inside a frame follows what DVSI's decoders read from fields the specifications leave free: the pitch code of a P25 or D-STAR frame with no voiced band, rate 33's V/UV row 15, and how far up a P25 frame's voicing reaches ([DVSI parity](docs/dvsi-parity.md#voiced-onsets-and-offsets)).
+  - On DVSI's speech vectors our decode of DVSI's bits then follows DVSI's waveform sample for sample: correlation 0.92-0.95 per codec and partition (means over the vectors), and 0.99 or better on the median frame with no voiced band.
+  - `mbe_synthesizeSpeechf()` keeps TIA-102.BABA eq 117-141, with voiced and unvoiced harmonics 0.3 dB louder and 0.4 dB quieter and its own noise generator.
+
+- **D-STAR tones**: single tones 5–122 as AMBE+2, DTMF 128–143 (128 + 4 × column + row) and call-progress tones 144–147, at the level the 8-bit tone volume gives on DVSI's decoder, volume 0 included. As on DVSI's decoder, a tone crossfades with the speech over the first 80 samples of a frame, and a tone that goes on at another volume moves to it over those samples. In the first tone frame, the last frame repeated fades out under the tone. In the first voice frame after it, the tone goes on and fades out under the voice ([DVSI parity](docs/dvsi-parity.md#d-star-tone-transitions)).
+
+- **D-STAR lost frames**: DVSI's AMBE-3000 plays b0 125, a b0 126 tone frame whose index carries no tone, and a b0 127 frame (among them the zero-volume index-128 frame that earlier versions of this library's encoder sent for silence) exactly as it plays a lost frame, and so does this library: it repeats the previous frame (flagged `ERASURE` and `REPEAT`, plus `TONE` for b0 126/127), and the 4th in a row mutes. The all-ones DV frame (`FF` x 9) is one of those b0 127 frames: DVSI's host software writes it into bit files for the frames its DTX simulation does not send, and only that software's decoding side plays it as comfort noise, by flagging it to the chip. A frame whose C0 word has four errors, which the extended Golay code detects, plays as a lost frame too (flagged `C0_UNCORRECTABLE` by the frame decoders), while the next frame still predicts from its decoded amplitudes; corrected errors repeat no frame, and a tone frame with corrections plays, as on DVSI's AMBE-3000 ([DVSI parity](docs/dvsi-parity.md#d-star-channel-errors)). A played tone mutes with the error level as voice does, and lost frames right after a tone follow DVSI's AMBE-3000: after a single tone the tone's tail fades out and silence follows, while a DTMF or call-progress tone goes on until the repeat limit's mute. The voice after that mute starts from the prediction history about 10 dB down, as on DVSI's AMBE-3000, rather than fading in from silence. b0 120–123 are voice at the pitch law. b1's four bits voice the 1 kHz bands from 0 Hz up, each voiced band reaching 250 Hz into the band below, as on DVSI's AMBE-3000 ([DVSI parity](docs/dvsi-parity.md#d-star-voicing-bands)). b0 124, the null frame among them, plays with every band unvoiced (b1 ignored) as on DVSI's decoder, its amplitudes decoded and predicted as voice; the library uses the AMBE+2 silence model (ω₀ = 2π/32, L = 14), the best fit to DVSI's output of the models measured, which the hardware supports over the 9-harmonic alternative ([DVSI parity](docs/dvsi-parity.md#d-star-b0-124)). The encoder sends b0 0–123 for voice, as DVSI's encoder does. Measurements: [DVSI parity](docs/dvsi-parity.md#d-star-lost-frames).
+
+- **LCG noise generator with buffer overlap**: in `mbe_synthesizeSpeechf()`, the TIA-102.BABA §11.2 linear congruential generator for deterministic noise, with 96-sample overlap for smooth continuity between frames. The codec paths draw from DVSI's generator instead and keep their pitch-pulse state in that buffer.
+
+- **Mute noise**: P25 IMBE and AMBE 3600x2450 mute with the spec level, uniform in [−5, 5] at the int16 output (±5/7 in the float output, which is int16 / 7; TIA-102.BABA §7.8, TIA-102.BABA-1 §5.7). D-STAR mutes at the level of DVSI's muted D-STAR output: uniform in [−1.5, 1.5] on the int16 scale, which the int16 conversion truncates to 0 on two thirds of the samples and ±1 on the rest. Its repeat limit (the 4th lost or errored frame in a row) fades the last frame out under that noise and keeps the prediction history, as DVSI's decoder does. ProVoice (not a TIA-102 codec; the 7100x4400 frame APIs, or the IMBE 4400 data API given a result carrying `MBE_PROCESS_FLAG_PROVOICE`) and direct `mbe_synthesizeSpeechf()` callers use the library comfort-noise level (`0.003` gain semantics, also used by `mbe_synthesizeComfortNoisef()`). All of them draw from a Java `Random`-compatible per-thread RNG.
 
 - **Nyquist guard**: the shared synthesizer skips voiced harmonics at or above Nyquist (`l * w0 >= pi`) instead of rendering them as aliases. Decoded models never contain such harmonics; the guard protects caller-supplied models.
 
@@ -313,16 +375,16 @@ The opt-in [encode/decode quality pipeline](docs/testing.md#speech-quality-evalu
 - `mbe_versionString()` returns a const pointer to the version string.
 - Processing APIs return an `int` error total and use `mbe_process_result` for decode/synthesis status.
 - Soft-decision ECC helpers are public for Golay(23,12), Hamming(15,11), and the IMBE 7100x4400 Hamming mapping.
-- Unvoiced synthesis uses a JMBE-style LCG state carried in `mbe_parms` (`noiseSeed`/`noiseOverlap`), with per-thread cold-start seeding via `mbe_setThreadRngSeed(uint32_t)`.
+- Unvoiced synthesis keeps its generator state in `mbe_parms` (`noiseSeed`): DVSI's 16-bit generator on the codec paths, which every stream starts from the same state, and the TIA-102.BABA §11.2 LCG in `mbe_synthesizeSpeechf()`, with per-thread cold-start seeding via `mbe_setThreadRngSeed(uint32_t)`. Treat `mbe_parms` as opaque stream state between calls: the otherwise unused element 0 of `Vl`, `PHIl` and `PSIl`, and `noiseOverlap`, carry the codec paths' own state. A stream moved between a codec path and `mbe_synthesizeSpeechf()` keeps its model and noise position; the unvoiced overlap of the rendering it leaves is not played by the other, so it fades in.
 - ABI: v2.0.0 breaks ABI from v1. The shared library `SOVERSION` follows the project major version; minor updates within a major version aim to remain ABI compatible.
 
 ### Determinism & RNG
 
-- `mbe_setThreadRngSeed(seed)` seeds both thread-local comfort-noise RNG state and the next unvoiced LCG cold start. For reproducible output, set it per thread before synthesis.
+- `mbe_setThreadRngSeed(seed)` seeds both thread-local comfort-noise RNG state and the next unvoiced LCG cold start of `mbe_synthesizeSpeechf()`. For reproducible output of either, set it per thread before synthesis. The unvoiced noise of the `mbe_process*` functions takes no seed: every stream draws the same sequence from a fresh state, as DVSI's decoders do.
 - `mbe_setThreadRngSeed(0)` is accepted and remapped internally to a non-zero seed. Use an explicit non-zero seed when exact reproducibility matters across builds.
-- Unvoiced noise progression after cold start is driven by the per-frame LCG state in `mbe_parms`, so deterministic playback requires carrying frame state forward consistently.
+- Unvoiced noise progression after cold start is driven by the per-frame generator state in `mbe_parms`, so deterministic playback requires carrying frame state forward consistently.
 - Runtime synthesis helpers (RNG state and FFT plan) are thread-local; do not share mutable decode state (`mbe_parms`) across threads unless you synchronize externally.
-- Frame handling differs per codec: IMBE uses JMBE's error-rate muting and repeat-headroom reset behavior (with the TIA-102.BABA mute-noise level for P25, JMBE's comfort noise for ProVoice), D-STAR uses JMBE's repeat-driven muting, and AMBE 3600x2450 follows TIA-102.BABA-1 (see Audio Quality Improvements).
+- Frame handling differs per codec: IMBE uses error-rate muting and a repeat-headroom reset (with the TIA-102.BABA mute-noise level for P25, library comfort noise for ProVoice), D-STAR uses repeat-driven muting plus an error-level mute for hard-decision input, and AMBE 3600x2450 follows TIA-102.BABA-1 (see Audio Quality Improvements).
 - Enabling `MBELIB_ENABLE_SIMD=ON` selects vectorized math when the compiler target supports it, with
   scalar fallback otherwise. This can change
   floating‑point rounding at the bit level. Tests enforce exactness for int16 on x86 in Debug, and
@@ -334,7 +396,7 @@ Build micro-benchmarks:
 
 ```
 cmake --preset dev-release -DMBELIB_BUILD_BENCHMARKS=ON
-cmake --build --preset dev-release -j --target bench_synth bench_unvoiced bench_convert
+cmake --build --preset dev-release -j --target bench_synth bench_unvoiced bench_convert bench_encode
 ```
 
 Run benchmark executables:
@@ -343,9 +405,10 @@ Run benchmark executables:
 ./build/dev-release/bench_synth
 ./build/dev-release/bench_unvoiced
 ./build/dev-release/bench_convert
+./build/dev-release/bench_encode
 ```
 
-Quick scalar-vs-SIMD comparison helper (builds ad hoc comparison trees under `build/bench-compare-scalar/` and `build/bench-compare-simd/`):
+Scalar-vs-SIMD comparison for all three encoders, voiced/unvoiced synthesis and PCM conversion (builds ad hoc comparison trees under `build/bench-compare-scalar/` and `build/bench-compare-simd/`):
 
 ```
 tools/bench_compare.sh
@@ -354,7 +417,7 @@ tools/bench_compare.sh
 ## Tests and Examples
 
 - Run tests with `ctest --preset dev-debug -V` (or `ctest -V` from the build directory).
-- Included tests: `test_api` (version/header/result helpers), `test_ecc` (hard and soft Golay/Hamming), `test_noise_determinism` (unvoiced RNG/frame-state determinism), `test_params` (parameter/synthesis behavior, soft frame decode, and v2 wrappers), `test_floattoshort_parity` (exact float-to-int16 conversion parity), `test_ambe2450_frame_types` (AMBE 3600x2450 silence, repeat, erasure, tone and mute handling per TIA-102.BABA-1), `test_golden_pcm` (golden hash regression checks, including voice-only AMBE 2450 and D-STAR sequences).
+- Included tests: `test_api` (version/header/result helpers), `test_ecc` (hard and soft Golay/Hamming), `test_noise_determinism` (unvoiced RNG/frame-state determinism), `test_unvoiced_subframes` and `test_subframe_synthesis` (the codec paths' synthesis in 10 ms subframes: DVSI's noise generator, the mid-frame model, the pitch-pulse train and the frame marks the decoders set), `test_params` (parameter/synthesis behavior, soft frame decode, and v2 wrappers), `test_floattoshort_parity` (exact float-to-int16 conversion parity), `test_ambe2450_frame_types` (AMBE 3600x2450 silence, repeat, erasure, tone and mute handling per TIA-102.BABA-1), `test_ambe2400_frame_types` (D-STAR lost-frame, null-frame, tone and all-ones frame classes), `test_tones` (AMBE+2 and D-STAR tone levels and frequencies against the DVSI-calibrated laws), `test_golden_pcm` (golden hash regression checks, including voice-only AMBE 2450 and D-STAR sequences), `test_tetra_decoder` (TETRA decoding stages, concealment, API contract and stream hashes), `test_fixed_point` (the TETRA decoder's saturating operators), `test_tetra_shared_api` (TETRA entry points through the shared library), `test_tetra_tables` (table generators and provenance), `test_tetra_conformance_tools` (the TETRA comparison tool).
 - Example: `examples/print_version.c` shows linking and header usage.
 - WAV round trip: `./build/dev-debug/dstar_encode < input.wav > output.dstar`, then `./build/dev-debug/dstar_decode < output.dstar > output.wav`. These example binaries are not installed. They use binary stdin/stdout, accept no path arguments, and send diagnostics to stderr. The private `.dstar` container is not a D-STAR air-interface stream.
 - When Python 3.7 or newer is available, CTest also checks the D-STAR examples through stdin/stdout pipes, including malformed WAVs, exact silence, and the final flush frame.
@@ -382,6 +445,7 @@ Project documentation and policies:
 - Dependency management and monitoring: `docs/dependencies.md`
 - OpenSSF OSPS Baseline evidence: `docs/openssf-baseline.md`
 - Testing, CI, coverage target, and dynamic analysis: `docs/testing.md`
+- Parity with DVSI's AMBE-3000 decoders and encoders (measurements, departures from the specification, known differences): `docs/dvsi-parity.md`
 - Release verification and signing: `docs/release-verification.md`
 - Supply-chain guardrails: `docs/supply-chain-guardrails.md`
 - Code-quality guardrails: `docs/code-quality-guardrails.md`
@@ -389,9 +453,9 @@ Project documentation and policies:
 ## Project Layout
 
 - Public headers: `include/mbelib-neo/`
-- Sources: `src/core/`, `src/ecc/`, `src/ambe/`, `src/imbe/`
+- Sources: `src/core/`, `src/ecc/`, `src/ambe/`, `src/imbe/`, `src/tetra/`
 - Internal headers: `src/internal/`
-- External libraries: `src/external/pffft/` (bundled PFFFT + FFTPACK sources, BSD-like license)
+- External libraries: pinned PFFFT fork populated by `cmake/Pffft.cmake` (retained texts: `LicenseRef-PFFFT`)
 - Tests: `tests/` • Examples: `examples/` • Benchmarks: `bench/`
 - Developer tooling and CI parity scripts: `tools/`
 

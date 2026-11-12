@@ -288,10 +288,7 @@ static void do_connect(void)
     c.dgid = (unsigned)atoi(tmp) % 100;
     get_a(ID_RID, c.radio_id, sizeof(c.radio_id));
     c.mic_device = (int)SendMessageW(ctl(ID_MIC), CB_GETCURSEL, 0, 0) - 1;
-    {   /* encoder tuning and gains: only in ysf_pc.ini (same ids as dstar_pc's tuning window) */
-        wchar_t w[256];
-        GetPrivateProfileStringW(L"ysf_pc", L"tune", L"", w, 256, s_ini);
-        WideCharToMultiByte(CP_ACP, 0, w, -1, c.tune, sizeof(c.tune), NULL, NULL);
+    {   /* gains: only in ysf_pc.ini */
         c.tx_gain_db = (float)GetPrivateProfileIntW(L"ysf_pc", L"tx_gain_db", 3, s_ini);
         c.rx_gain_db = (float)GetPrivateProfileIntW(L"ysf_pc", L"rx_gain_db", 0, s_ini);
     }

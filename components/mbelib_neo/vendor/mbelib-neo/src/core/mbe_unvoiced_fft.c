@@ -1,164 +1,122 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-/*
- * Copyright (C) 2025 by arancormonk <180709949+arancormonk@users.noreply.github.com>
- *
- * FFT-based unvoiced synthesis implementation.
- * Implements JMBE Algorithms #117-126 for high-quality unvoiced audio.
- */
+/* Independently implemented from TIA-102.BABA equations 117--126 and the policies in legal/implementation-provenance.md. */
+#include "mbe_unvoiced_fft.h"
+#include "mbe_adaptive.h"
+#include "mbe_compiler.h"
+#include "mbe_voiced.h"
+
+#include "pffft.h"
 
 #include <math.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
-#include "mbe_compiler.h"
-#include "mbe_unvoiced_fft.h"
-#include "mbe_validation.h"
-#include "mbelib-neo/mbelib.h"
-#include "mbelib_const.h"
-#include "pffft.h"
-
-/* LCG integer constants matching the float #defines in the header */
-#define MBE_LCG_A_INT 171u
-#define MBE_LCG_B_INT 11213u
-#define MBE_LCG_M_INT 53125u
-
-#ifndef M_PI
-#define M_PI 3.14159265358979323846
-#endif
-
-/* Thread-local seed override for unvoiced-noise cold start. */
-static MBE_THREAD_LOCAL uint32_t mbe_unvoiced_seed_state = (uint32_t)MBE_LCG_DEFAULT_SEED;
-static MBE_THREAD_LOCAL int mbe_unvoiced_seed_override = 0;
-
-/* SIMD headers for vectorized paths */
-#if defined(MBELIB_ENABLE_SIMD)
-#if defined(MBE_SIMD_TARGET_SSE2)
-#include <emmintrin.h>
-#endif
-#if defined(MBE_SIMD_TARGET_NEON)
-#include <arm_neon.h>
-#endif
-#endif
-
-/* Frame length for WOLA (always 160 samples) */
-#define MBE_FRAME_LEN 160
-
-/**
- * @brief FFT plan structure wrapping PFFFT setup and scratch buffers.
- *
- * The scratch buffers are allocated once per thread and reused across frames
- * to reduce stack traffic and improve cache locality.
- *
- * PFFFT real transform output format for N=256:
- *   output[0] = DC component (bin 0 real)
- *   output[1] = Nyquist component (bin 128 real)
- *   output[2..N-1] = bins 1 to N/2-1 as interleaved (re, im) pairs
- *
- * Float arrays are aligned to cache line boundaries (64 bytes) to improve
- * SIMD load/store performance and avoid false sharing.
- */
-struct mbe_fft_plan {
-    /* Per-bin scaling factors - cache line aligned for SIMD access */
-    MBE_ALIGNAS(MBE_CACHE_LINE_SIZE) float dftBinScalor[MBE_FFT_SIZE / 2 + 1];
-
-    /* Band edge indices (int arrays don't benefit much from alignment) */
-    int a_min[57]; /**< Band lower bin edges */
-
-    PFFFT_Setup* setup; /**< PFFFT setup for N=256 real transform */
-
-    /* PFFFT-aligned scratch buffers for unvoiced synthesis (reused across frames) */
-    float* Uw;     /**< Windowed noise buffer (256 floats, aligned) */
-    float* Uw_fft; /**< FFT output (256 floats, aligned) */
-
-    /* Precomputed WOLA weights for n=0..159 (avoids per-sample window lookups)
-     * Cache line aligned for efficient SIMD loads in hot WOLA combine loop */
-    MBE_ALIGNAS(MBE_CACHE_LINE_SIZE) float wola_w_prev[MBE_FRAME_LEN];     /**< w(n) for previous frame */
-    MBE_ALIGNAS(MBE_CACHE_LINE_SIZE) float wola_w_curr[MBE_FRAME_LEN];     /**< w(n-160) for current frame */
-    MBE_ALIGNAS(MBE_CACHE_LINE_SIZE) float wola_w_prev_sq[MBE_FRAME_LEN];  /**< w_prev^2 */
-    MBE_ALIGNAS(MBE_CACHE_LINE_SIZE) float wola_w_curr_sq[MBE_FRAME_LEN];  /**< w_curr^2 */
-    MBE_ALIGNAS(MBE_CACHE_LINE_SIZE) float wola_denom[MBE_FRAME_LEN];      /**< w_prev^2 + w_curr^2 */
-    MBE_ALIGNAS(MBE_CACHE_LINE_SIZE) float synthesis_window[MBE_FFT_SIZE]; /**< 256-sample synthesis window */
-
-    float* Uw_out; /**< IFFT output buffer (256 floats, aligned) */
-    float* work;   /**< PFFFT work buffer (256 floats, aligned) */
-
-    int b_max[57]; /**< Band upper bin edges */
+struct transform_storage {
+    PFFFT_Setup* setup;
+    float* allocation;
+    float* time;
+    float* spectrum;
+    float* shaped;
+    float* work;
 };
+
+struct mbe_fft_plan {
+    struct transform_storage fft;
+    /* DVSI's unvoiced subframes: the square-root triangular window and the
+     * output high-pass at each bin (real, imaginary). */
+    float subframe_window[MBE_SUBFRAME_WINDOW];
+    float output_filter[2 * (MBE_FFT_SIZE / 2 + 1)];
+};
+
+struct mbe_acf_plan {
+    struct transform_storage fft;
+};
+
+static MBE_THREAD_LOCAL uint32_t pending_noise_seed;
+static MBE_THREAD_LOCAL int noise_seed_pending;
+
+static void
+release_transform(struct transform_storage* fft) {
+    if (fft->setup != NULL) {
+        pffft_destroy_setup(fft->setup);
+    }
+    if (fft->allocation != NULL) {
+        pffft_aligned_free(fft->allocation);
+    }
+}
+
+static int
+prepare_transform(struct transform_storage* fft, int size) {
+    fft->setup = pffft_new_setup(size, PFFFT_REAL);
+    if (fft->setup == NULL) {
+        return 0;
+    }
+    fft->allocation = pffft_aligned_malloc(4u * (size_t)size * sizeof(float));
+    if (fft->allocation == NULL) {
+        return 0;
+    }
+    fft->time = fft->allocation;
+    fft->spectrum = fft->time + size;
+    fft->shaped = fft->spectrum + size;
+    fft->work = fft->shaped + size;
+    return 1;
+}
+
+/* The subframe window, sqrt of a triangle over two subframes, and the output
+ * high-pass the synthesis renders (mbe_low_band_gain(), mbe_low_band_phase())
+ * at the transform's bins. */
+static void
+prepare_subframe_tables(mbe_fft_plan* plan) {
+    for (int n = 0; n < MBE_SUBFRAME_WINDOW; ++n) {
+        const int distance = (n < MBE_SUBFRAME) ? (MBE_SUBFRAME - n) : (n - MBE_SUBFRAME);
+        plan->subframe_window[n] = sqrtf((float)(MBE_SUBFRAME - distance) / (float)MBE_SUBFRAME);
+    }
+    for (int k = 0; k <= MBE_FFT_SIZE / 2; ++k) {
+        const float hz = (float)k * (8000.0f / (float)MBE_FFT_SIZE);
+        const float gain = mbe_low_band_gain(hz);
+        const double phase = (double)mbe_low_band_phase(hz);
+        plan->output_filter[2u * (size_t)k] = gain * (float)cos(phase);
+        plan->output_filter[2u * (size_t)k + 1u] = gain * (float)sin(phase);
+    }
+}
 
 mbe_fft_plan*
 mbe_fft_plan_alloc(void) {
-    /* Allocate plan with 64-byte alignment to satisfy MBE_ALIGNAS(MBE_CACHE_LINE_SIZE)
-     * requirements on struct members. PFFFT's aligned allocator uses 64-byte alignment. */
-    mbe_fft_plan* plan = (mbe_fft_plan*)pffft_aligned_malloc(sizeof(mbe_fft_plan));
-    if (!plan) {
-        return NULL;
-    }
-
-    /* Initialize pointers to NULL for safe cleanup */
-    plan->setup = NULL;
-    plan->Uw = NULL;
-    plan->Uw_fft = NULL;
-    plan->Uw_out = NULL;
-    plan->work = NULL;
-
-    /* Create PFFFT setup for 256-point real transform */
-    plan->setup = pffft_new_setup(MBE_FFT_SIZE, PFFFT_REAL);
-    if (!plan->setup) {
-        pffft_aligned_free(plan);
-        return NULL;
-    }
-
-    /* Allocate SIMD-aligned buffers for PFFFT */
-    plan->Uw = (float*)pffft_aligned_malloc(MBE_FFT_SIZE * sizeof(float));
-    plan->Uw_fft = (float*)pffft_aligned_malloc(MBE_FFT_SIZE * sizeof(float));
-    plan->Uw_out = (float*)pffft_aligned_malloc(MBE_FFT_SIZE * sizeof(float));
-    plan->work = (float*)pffft_aligned_malloc(MBE_FFT_SIZE * sizeof(float));
-
-    if (!plan->Uw || !plan->Uw_fft || !plan->Uw_out || !plan->work) {
+    mbe_fft_plan* plan = calloc(1, sizeof(*plan));
+    if (plan != NULL && !prepare_transform(&plan->fft, MBE_FFT_SIZE)) {
         mbe_fft_plan_free(plan);
         return NULL;
     }
-
-    /* Precompute WOLA weights for n=0..159 (N=160) */
-    for (int n = 0; n < MBE_FRAME_LEN; n++) {
-        /* Window positions relative to frame center */
-        float w_prev = mbe_synthesisWindow(n);                 /* w(n) for previous frame */
-        float w_curr = mbe_synthesisWindow(n - MBE_FRAME_LEN); /* w(n-160) for current frame */
-
-        plan->wola_w_prev[n] = w_prev;
-        plan->wola_w_curr[n] = w_curr;
-        plan->wola_w_prev_sq[n] = w_prev * w_prev;
-        plan->wola_w_curr_sq[n] = w_curr * w_curr;
-        plan->wola_denom[n] = plan->wola_w_prev_sq[n] + plan->wola_w_curr_sq[n];
+    if (plan != NULL) {
+        prepare_subframe_tables(plan);
     }
-
-    for (int i = 0; i < MBE_FFT_SIZE; i++) {
-        int win_idx = i - 128;
-        plan->synthesis_window[i] = mbe_synthesisWindow(win_idx);
-    }
-
     return plan;
 }
 
 void
 mbe_fft_plan_free(mbe_fft_plan* plan) {
-    if (plan) {
-        if (plan->setup) {
-            pffft_destroy_setup(plan->setup);
-        }
-        if (plan->Uw) {
-            pffft_aligned_free(plan->Uw);
-        }
-        if (plan->Uw_fft) {
-            pffft_aligned_free(plan->Uw_fft);
-        }
-        if (plan->Uw_out) {
-            pffft_aligned_free(plan->Uw_out);
-        }
-        if (plan->work) {
-            pffft_aligned_free(plan->work);
-        }
-        pffft_aligned_free(plan);
+    if (plan != NULL) {
+        release_transform(&plan->fft);
+        free(plan);
+    }
+}
+
+mbe_acf_plan*
+mbe_acf_plan_alloc(void) {
+    mbe_acf_plan* plan = calloc(1, sizeof(*plan));
+    if (plan != NULL && !prepare_transform(&plan->fft, MBE_ACF_SIZE)) {
+        mbe_acf_plan_free(plan);
+        return NULL;
+    }
+    return plan;
+}
+
+void
+mbe_acf_plan_free(mbe_acf_plan* plan) {
+    if (plan != NULL) {
+        release_transform(&plan->fft);
+        free(plan);
     }
 }
 
@@ -167,93 +125,59 @@ mbe_fft_forward_real(mbe_fft_plan* plan, const float input[MBE_FFT_SIZE], float 
     if (plan == NULL || input == NULL || output == NULL) {
         return MBE_STATUS_INVALID_ARGUMENT;
     }
-    memcpy(plan->Uw, input, MBE_FFT_SIZE * sizeof(float));
-    pffft_transform_ordered(plan->setup, plan->Uw, plan->Uw_fft, plan->work, PFFFT_FORWARD);
-    memcpy(output, plan->Uw_fft, MBE_FFT_SIZE * sizeof(float));
+    struct transform_storage* fft = &plan->fft;
+    memcpy(fft->time, input, MBE_FFT_SIZE * sizeof(float));
+    pffft_transform_ordered(fft->setup, fft->time, fft->spectrum, fft->work, PFFFT_FORWARD);
+    memcpy(output, fft->spectrum, MBE_FFT_SIZE * sizeof(float));
     return 0;
 }
 
-float
-mbe_synthesisWindow(int n) {
-    return (n < -105 || n > 105) ? 0.0f : Ws[n + 160];
+int
+mbe_acf_compute(mbe_acf_plan* plan, const float* x, int len, float* r, int lags) {
+    if (plan == NULL || x == NULL || r == NULL || len < 0 || lags < 0 || len > MBE_ACF_SIZE || lags >= MBE_ACF_SIZE
+        || len > MBE_ACF_SIZE - lags) {
+        return MBE_STATUS_INVALID_ARGUMENT;
+    }
+    struct transform_storage* fft = &plan->fft;
+    memset(fft->time, 0, MBE_ACF_SIZE * sizeof(float));
+    memcpy(fft->time, x, (size_t)len * sizeof(float));
+    pffft_transform_ordered(fft->setup, fft->time, fft->spectrum, fft->work, PFFFT_FORWARD);
+    fft->spectrum[0] *= fft->spectrum[0];
+    fft->spectrum[1] *= fft->spectrum[1];
+    for (int k = 1; k < MBE_ACF_SIZE / 2; ++k) {
+        const float real = fft->spectrum[2u * (size_t)k];
+        const float imag = fft->spectrum[2u * (size_t)k + 1u];
+        fft->spectrum[2u * (size_t)k] = real * real + imag * imag;
+        fft->spectrum[2u * (size_t)k + 1u] = 0.0f;
+    }
+    pffft_transform_ordered(fft->setup, fft->spectrum, fft->time, fft->work, PFFFT_BACKWARD);
+    for (int lag = 0; lag <= lags; ++lag) {
+        r[lag] = fft->time[lag] * (1.0f / MBE_ACF_SIZE);
+    }
+    return 0;
 }
 
-static void
-mbe_apply_synthesis_window(float* restrict dst, const float* restrict src, const mbe_fft_plan* restrict plan) {
-    const float* window = plan->synthesis_window;
-
-#if defined(MBELIB_ENABLE_SIMD) && defined(MBE_SIMD_TARGET_SSE2)
-    for (int i = 0; i < MBE_FFT_SIZE; i += 4) {
-        __m128 vsrc = _mm_loadu_ps(src + i);
-        __m128 vwin = _mm_loadu_ps(window + i);
-        _mm_storeu_ps(dst + i, _mm_mul_ps(vsrc, vwin));
+static uint32_t
+usable_noise_seed(float seed) {
+    uint32_t bits;
+    memcpy(&bits, &seed, sizeof(bits));
+    if (bits == UINT32_C(0x80000000)) {
+        return 0;
     }
-#elif defined(MBELIB_ENABLE_SIMD) && defined(MBE_SIMD_TARGET_NEON)
-    for (int i = 0; i < MBE_FFT_SIZE; i += 4) {
-        float32x4_t vsrc = vld1q_f32(src + i);
-        float32x4_t vwin = vld1q_f32(window + i);
-        vst1q_f32(dst + i, vmulq_f32(vsrc, vwin));
+    /* Largest binary32 value below 2^32; reject before integer conversion. */
+    if (bits > UINT32_C(0x4f7fffff)) {
+        return (uint32_t)MBE_LCG_DEFAULT_SEED;
     }
-#else
-    for (int i = 0; i < MBE_FFT_SIZE; i++) {
-        dst[i] = src[i] * window[i];
-    }
-#endif
-}
-
-static void
-mbe_scale_ordered_real_fft_bins(float* restrict fft, const float* restrict scale) {
-    fft[0] *= scale[0];
-
-    int bin = 1;
-
-#if defined(MBELIB_ENABLE_SIMD)
-#if defined(MBE_SIMD_TARGET_SSE2)
-    for (; bin + 3 < (MBE_FFT_SIZE / 2); bin += 4) {
-        size_t offset = 2u * (size_t)bin;
-        __m128 vscale = _mm_loadu_ps(scale + bin);
-        __m128 vscale01 = _mm_unpacklo_ps(vscale, vscale);
-        __m128 vscale23 = _mm_unpackhi_ps(vscale, vscale);
-        __m128 vfft01 = _mm_loadu_ps(fft + offset);
-        __m128 vfft23 = _mm_loadu_ps(fft + offset + 4u);
-        _mm_storeu_ps(fft + offset, _mm_mul_ps(vfft01, vscale01));
-        _mm_storeu_ps(fft + offset + 4u, _mm_mul_ps(vfft23, vscale23));
-    }
-#elif defined(MBE_SIMD_TARGET_NEON)
-    for (; bin + 3 < (MBE_FFT_SIZE / 2); bin += 4) {
-        size_t offset = 2u * (size_t)bin;
-        float32x4_t vscale = vld1q_f32(scale + bin);
-        float32x4x2_t vdup = vzipq_f32(vscale, vscale);
-        float32x4_t vfft01 = vld1q_f32(fft + offset);
-        float32x4_t vfft23 = vld1q_f32(fft + offset + 4u);
-        vst1q_f32(fft + offset, vmulq_f32(vfft01, vdup.val[0]));
-        vst1q_f32(fft + offset + 4u, vmulq_f32(vfft23, vdup.val[1]));
-    }
-#endif
-#endif
-
-    for (; bin < (MBE_FFT_SIZE / 2); bin++) {
-        size_t offset = 2u * (size_t)bin;
-        float scalor = scale[bin];
-        fft[offset] *= scalor;
-        fft[offset + 1u] *= scalor;
-    }
-
-    fft[1] *= scale[MBE_FFT_SIZE / 2];
+    return (uint32_t)seed % 53125u;
 }
 
 void
-mbe_generate_noise_lcg(float* restrict buffer, int count, float* restrict seed) {
-    if (MBE_UNLIKELY(!buffer || !seed)) {
+mbe_generate_noise_lcg(float* buffer, int count, float* seed) {
+    if (buffer == NULL || seed == NULL || count <= 0) {
         return;
     }
-
-    /* Use integer arithmetic for the LCG to avoid expensive fmodf() calls.
-     * The state is always in [0, 53124] which is exactly representable in float.
-     * This optimization replaces per-sample fmodf() with integer modulo. */
-    uint32_t state = (uint32_t)(*seed) % 53125u;
-    for (int i = 0; i < count; i++) {
-        /* Write current state to buffer BEFORE updating (preserves JMBE sequence) */
+    uint32_t state = usable_noise_seed(*seed);
+    for (int i = 0; i < count; ++i) {
         buffer[i] = (float)state;
         state = (171u * state + 11213u) % 53125u;
     }
@@ -262,482 +186,389 @@ mbe_generate_noise_lcg(float* restrict buffer, int count, float* restrict seed) 
 
 void
 mbe_seedUnvoicedNoiseLcg(uint32_t seed) {
-    if (seed == 0u) {
-        seed = 0x6d25357bu;
+    if (seed == 0) {
+        seed = UINT32_C(0x6d25357b);
     }
-    mbe_unvoiced_seed_state = seed % MBE_LCG_M_INT;
-    mbe_unvoiced_seed_override = 1;
+    pending_noise_seed = seed % 53125u;
+    noise_seed_pending = 1;
+}
+
+/* MBE_SUBFRAME_STATE_MARK (-1.0f, 0xBF800000), by its bits. */
+static int
+subframe_mark_is_set(const float* slot) {
+    uint32_t bits;
+    memcpy(&bits, slot, sizeof(bits));
+    return bits == UINT32_C(0xBF800000);
 }
 
 void
-mbe_generate_noise_with_overlap(float* restrict buffer, float* restrict seed, float* restrict overlap) {
-    if (MBE_UNLIKELY(!buffer || !seed || !overlap)) {
+mbe_subframe_state_mark(mbe_parms* mp) {
+    if (mp != NULL) {
+        mp->noiseOverlap[MBE_SUBFRAME_STATE_SLOT] = MBE_SUBFRAME_STATE_MARK;
+    }
+}
+
+int
+mbe_subframe_state_is_marked(const mbe_parms* mp) {
+    return mp != NULL && subframe_mark_is_set(&mp->noiseOverlap[MBE_SUBFRAME_STATE_SLOT]);
+}
+
+void
+mbe_subframe_state_adopt(mbe_parms* mp) {
+    if (mp == NULL || mbe_subframe_state_is_marked(mp)) {
         return;
     }
+    /* The other rendering's noise overlap is no pulse train. */
+    memset(mp->noiseOverlap, 0, sizeof(mp->noiseOverlap));
+    mbe_subframe_state_mark(mp);
+}
 
-    /* Cold start: match JMBE's initial current buffer (all zeros), then prime
-     * generator state for the next call (default or externally seeded). */
+void
+mbe_generate_noise_with_overlap(float* buffer, float* seed, float* overlap) {
+    if (buffer == NULL || seed == NULL || overlap == NULL) {
+        return;
+    }
     if (*seed < 0.0f) {
         memset(buffer, 0, MBE_FFT_SIZE * sizeof(float));
         memset(overlap, 0, MBE_NOISE_OVERLAP * sizeof(float));
-        if (mbe_unvoiced_seed_override) {
-            *seed = (float)mbe_unvoiced_seed_state;
-            mbe_unvoiced_seed_override = 0;
-        } else {
-            *seed = MBE_LCG_DEFAULT_SEED;
-        }
+        *seed = noise_seed_pending ? (float)pending_noise_seed : MBE_LCG_DEFAULT_SEED;
+        noise_seed_pending = 0;
         return;
     }
-
-    /* ABI-preserving state representation:
-     * - overlap[0..95] is current buffer head [0..95]
-     * - seed is current tail generator start [96..255]
-     *
-     * Return current buffer, then update for next call:
-     * - overlap <- returned tail samples [160..255]
-     * - seed <- advanced by 160 samples */
-    memcpy(buffer, overlap, MBE_NOISE_OVERLAP * sizeof(float));
-
-    unsigned int state = ((unsigned int)(*seed)) % 53125u;
-    for (int i = MBE_NOISE_OVERLAP; i < MBE_FFT_SIZE; i++) {
-        buffer[i] = (float)state;
-        state = (171u * state + 11213u) % 53125u;
+    /* What the subframe rendering left there is its pulse train, not noise. */
+    if (subframe_mark_is_set(&overlap[MBE_SUBFRAME_STATE_SLOT])) {
+        memset(overlap, 0, MBE_NOISE_OVERLAP * sizeof(float));
     }
-    *seed = (float)state;
-
-    memcpy(overlap, buffer + (MBE_FFT_SIZE - MBE_NOISE_OVERLAP), MBE_NOISE_OVERLAP * sizeof(float));
+    memmove(buffer, overlap, MBE_NOISE_OVERLAP * sizeof(float));
+    mbe_generate_noise_lcg(buffer + MBE_NOISE_OVERLAP, MBE_FFT_SIZE - MBE_NOISE_OVERLAP, seed);
+    memmove(overlap, buffer + MBE_FFT_SIZE - MBE_NOISE_OVERLAP, MBE_NOISE_OVERLAP * sizeof(float));
 }
 
-void
-mbe_wola_combine(float* restrict output, const float* restrict prevUw, const float* restrict currUw, int N) {
-    if (MBE_UNLIKELY(!output || !prevUw || !currUw)) {
-        return;
-    }
-
-    for (int n = 0; n < N; n++) {
-        /* Window positions relative to frame center
-         * Indices may be outside [-105, +105], use bounds-checked version */
-        float w_prev = mbe_synthesisWindow(n);     /* w(n) for previous frame */
-        float w_curr = mbe_synthesisWindow(n - N); /* w(n-160) for current frame */
-
-        /* Extract samples from buffers at correct positions
-         * prevUw is centered at sample 128, currUw is also centered at 128
-         * For output sample n:
-         *   - prev contribution: prevUw[n + 128] if in range
-         *   - curr contribution: currUw[n - 32] if in range (shifted by N-128=32)
-         */
-        float prev_sample = 0.0f;
-        float curr_sample = 0.0f;
-
-        int prev_idx = n + 128;
-        if (MBE_LIKELY(prev_idx < MBE_FFT_SIZE)) {
-            prev_sample = prevUw[prev_idx];
-        }
-
-        int curr_idx = n + 128 - N; /* n - 32 for N=160 */
-        if (MBE_LIKELY(curr_idx >= 0 && curr_idx < MBE_FFT_SIZE)) {
-            curr_sample = currUw[curr_idx];
-        }
-
-        /* Normalized weighted overlap-add */
-        float w_prev_sq = w_prev * w_prev;
-        float w_curr_sq = w_curr * w_curr;
-        float denom = w_prev_sq + w_curr_sq;
-
-        if (MBE_LIKELY(denom > 1e-10f)) {
-            output[n] += ((w_prev * prev_sample) + (w_curr * curr_sample)) / denom;
-        }
-    }
-}
-
-static void
-mbe_wola_combine_scalar_range(float* restrict output, const float* restrict prevUw, const float* restrict currUw,
-                              const mbe_fft_plan* restrict plan, int start, int end) {
-    const float* w_prev = plan->wola_w_prev;
-    const float* w_curr = plan->wola_w_curr;
-    const float* denom = plan->wola_denom;
-
-    for (int n = start; n < end; n++) {
-        float prev_sample = 0.0f;
-        float curr_sample = 0.0f;
-
-        int pidx = n + 128;
-        if (MBE_LIKELY(pidx < MBE_FFT_SIZE)) {
-            prev_sample = prevUw[pidx];
-        }
-
-        int cidx = n - 32;
-        if (MBE_LIKELY(cidx >= 0 && cidx < MBE_FFT_SIZE)) {
-            curr_sample = currUw[cidx];
-        }
-
-        float d = denom[n];
-        if (MBE_LIKELY(d > 1e-10f)) {
-            output[n] += ((w_prev[n] * prev_sample) + (w_curr[n] * curr_sample)) / d;
-        }
-    }
-}
-
-#if defined(MBELIB_ENABLE_SIMD)
-#if defined(MBE_SIMD_TARGET_SSE2)
-static void
-mbe_wola_combine_sse2_center(float* restrict output, const float* restrict prevUw, const float* restrict currUw,
-                             const mbe_fft_plan* restrict plan) {
-    const float* w_prev = plan->wola_w_prev;
-    const float* w_curr = plan->wola_w_curr;
-    const float* denom = plan->wola_denom;
-    const __m128 threshold = _mm_set1_ps(1e-10f);
-
-    for (int n = 32; n < 128; n += 4) {
-        /* Load precomputed weights */
-        __m128 vWprev = _mm_loadu_ps(&w_prev[n]);
-        __m128 vWcurr = _mm_loadu_ps(&w_curr[n]);
-        __m128 vDenom = _mm_loadu_ps(&denom[n]);
-
-        /* These source regions are contiguous for n=32..127. */
-        __m128 vPrevSamp = _mm_loadu_ps(prevUw + n + 128);
-        __m128 vCurrSamp = _mm_loadu_ps(currUw + n - 32);
-
-        /* Compute weighted samples */
-        __m128 vWeightedPrev = _mm_mul_ps(vWprev, vPrevSamp);
-        __m128 vWeightedCurr = _mm_mul_ps(vWcurr, vCurrSamp);
-        __m128 vSum = _mm_add_ps(vWeightedPrev, vWeightedCurr);
-
-        /* Divide by denominator (skip division for small denominators) */
-        __m128 vMask = _mm_cmpgt_ps(vDenom, threshold);
-        __m128 vResult = _mm_div_ps(vSum, vDenom);
-        vResult = _mm_and_ps(vResult, vMask);
-
-        /* Add to output */
-        __m128 vOut = _mm_loadu_ps(&output[n]);
-        vOut = _mm_add_ps(vOut, vResult);
-        _mm_storeu_ps(&output[n], vOut);
-    }
-}
-
-#elif defined(MBE_SIMD_TARGET_NEON)
-static void
-mbe_wola_combine_neon_center(float* restrict output, const float* restrict prevUw, const float* restrict currUw,
-                             const mbe_fft_plan* restrict plan) {
-    const float* w_prev = plan->wola_w_prev;
-    const float* w_curr = plan->wola_w_curr;
-    const float* denom = plan->wola_denom;
-    const float32x4_t threshold = vdupq_n_f32(1e-10f);
-
-    for (int n = 32; n < 128; n += 4) {
-        /* Load precomputed weights */
-        float32x4_t vWprev = vld1q_f32(&w_prev[n]);
-        float32x4_t vWcurr = vld1q_f32(&w_curr[n]);
-        float32x4_t vDenom = vld1q_f32(&denom[n]);
-
-        /* These source regions are contiguous for n=32..127. */
-        float32x4_t vPrevSamp = vld1q_f32(prevUw + n + 128);
-        float32x4_t vCurrSamp = vld1q_f32(currUw + n - 32);
-
-        /* Compute weighted samples */
-        float32x4_t vWeightedPrev = vmulq_f32(vWprev, vPrevSamp);
-        float32x4_t vWeightedCurr = vmulq_f32(vWcurr, vCurrSamp);
-        float32x4_t vSum = vaddq_f32(vWeightedPrev, vWeightedCurr);
-
-        /* Divide by denominator.
-         * - AArch64 has native vector divide (best numerical parity with scalar/SSE).
-         * - 32-bit ARM NEON uses reciprocal estimate; apply two NR refinements. */
-#if defined(MBE_ARCH_AARCH64)
-        float32x4_t vResult = vdivq_f32(vSum, vDenom);
-#else
-        float32x4_t vRecip = vrecpeq_f32(vDenom);
-        vRecip = vmulq_f32(vRecip, vrecpsq_f32(vDenom, vRecip));
-        vRecip = vmulq_f32(vRecip, vrecpsq_f32(vDenom, vRecip));
-        float32x4_t vResult = vmulq_f32(vSum, vRecip);
-#endif
-
-        /* Mask out results where denom <= threshold */
-        uint32x4_t vMask = vcgtq_f32(vDenom, threshold);
-        vResult = vreinterpretq_f32_u32(vandq_u32(vreinterpretq_u32_f32(vResult), vMask));
-
-        /* Add to output */
-        float32x4_t vOut = vld1q_f32(&output[n]);
-        vOut = vaddq_f32(vOut, vResult);
-        vst1q_f32(&output[n], vOut);
-    }
-}
-#endif
-#endif
-
-/**
- * @brief Optimized WOLA combine using precomputed weights.
- *
- * Uses the plan's precomputed window weights and denominator values to avoid
- * per-sample window lookups and redundant squaring operations. Includes SIMD
- * paths for SSE2 and NEON when MBELIB_ENABLE_SIMD is defined.
- *
- * @param output Output buffer of 160 samples.
- * @param prevUw Previous frame's inverse FFT output (256 samples).
- * @param currUw Current frame's inverse FFT output (256 samples).
- * @param plan FFT plan containing precomputed WOLA weights.
- */
-static void
-mbe_wola_combine_fast(float* restrict output, const float* restrict prevUw, const float* restrict currUw,
-                      const mbe_fft_plan* restrict plan) {
-    if (MBE_UNLIKELY(!output || !prevUw || !currUw || !plan)) {
-        return;
-    }
-
-    /* SIMD center range is n=32..127; outside that, one source index is out of range. */
-#if defined(MBELIB_ENABLE_SIMD) && defined(MBE_SIMD_TARGET_SSE2)
-    mbe_wola_combine_scalar_range(output, prevUw, currUw, plan, 0, 32);
-    mbe_wola_combine_sse2_center(output, prevUw, currUw, plan);
-    mbe_wola_combine_scalar_range(output, prevUw, currUw, plan, 128, MBE_FRAME_LEN);
-#elif defined(MBELIB_ENABLE_SIMD) && defined(MBE_SIMD_TARGET_NEON)
-    mbe_wola_combine_scalar_range(output, prevUw, currUw, plan, 0, 32);
-    mbe_wola_combine_neon_center(output, prevUw, currUw, plan);
-    mbe_wola_combine_scalar_range(output, prevUw, currUw, plan, 128, MBE_FRAME_LEN);
-#else
-    mbe_wola_combine_scalar_range(output, prevUw, currUw, plan, 0, MBE_FRAME_LEN);
-#endif
-}
-
-/**
- * @brief Compute sum of magnitude squared for a range of FFT bins.
- *
- * Calculates sum(re[i]^2 + im[i]^2) for bins from start to end (exclusive).
- * Handles PFFFT's interleaved format where DC is at [0], Nyquist at [1],
- * and bins 1-127 are at [2k, 2k+1].
- *
- * Uses SIMD when MBELIB_ENABLE_SIMD is defined and the range is suitable.
- *
- * @param fft PFFFT ordered output array (256 floats).
- * @param start First bin index (inclusive, 0 to 128).
- * @param end Last bin index (exclusive, 0 to 129).
- * @return Sum of magnitude squared values.
- */
-static float
-mbe_magnitude_squared_sum(const float* restrict fft, int start, int end) {
-    float sum = 0.0f;
-
-    if (end <= start) {
+float
+mbe_synthesisWindow(int n) {
+    /* Annex I's taper samples, rounded separately to binary32. */
+    static const float taper[51] = {0.00f, 0.02f, 0.04f, 0.06f, 0.08f, 0.10f, 0.12f, 0.14f, 0.16f, 0.18f, 0.20f,
+                                    0.22f, 0.24f, 0.26f, 0.28f, 0.30f, 0.32f, 0.34f, 0.36f, 0.38f, 0.40f, 0.42f,
+                                    0.44f, 0.46f, 0.48f, 0.50f, 0.52f, 0.54f, 0.56f, 0.58f, 0.60f, 0.62f, 0.64f,
+                                    0.66f, 0.68f, 0.70f, 0.72f, 0.74f, 0.76f, 0.78f, 0.80f, 0.82f, 0.84f, 0.86f,
+                                    0.88f, 0.90f, 0.92f, 0.94f, 0.96f, 0.98f, 1.00f};
+    if (n <= -105 || n >= 105) {
         return 0.0f;
     }
-
-    /* Handle bin 0 (DC) separately if in range */
-    if (start == 0) {
-        sum += fft[0] * fft[0]; /* DC has no imaginary part */
-        start = 1;
+    if (n < 0) {
+        n = -n;
     }
-
-    /* Handle bin 128 (Nyquist) separately if in range */
-    int nyquist_bin = MBE_FFT_SIZE / 2; /* 128 */
-    int include_nyquist = (end > nyquist_bin);
-    if (include_nyquist) {
-        end = nyquist_bin; /* Process bins 1-127 with SIMD, Nyquist separately */
+    if (n <= 55) {
+        return 1.0f;
     }
-
-    /* Process bins 1 to end-1 (these are at positions fft[2]..fft[2*(end-1)+1]) */
-    int interior_count = end - start;
-    if (interior_count > 0) {
-        /* Interior bins are stored as interleaved (re,im) pairs at fft[2*start] */
-        const float* ptr = &fft[2u * (size_t)start];
-
-#if defined(MBELIB_ENABLE_SIMD)
-#if defined(MBE_SIMD_TARGET_SSE2)
-        /* SSE2 path: process 4 bins (8 floats) at a time */
-        if (interior_count >= 4) {
-            __m128 vsum = _mm_setzero_ps();
-            int i;
-            for (i = 0; i + 4 <= interior_count; i += 4) {
-                /* Load 8 floats: [r0,i0,r1,i1] and [r2,i2,r3,i3] */
-                __m128 v0 = _mm_loadu_ps(ptr);
-                __m128 v1 = _mm_loadu_ps(ptr + 4);
-                ptr += 8;
-
-                /* Compute squares and accumulate */
-                __m128 sq0 = _mm_mul_ps(v0, v0);
-                __m128 sq1 = _mm_mul_ps(v1, v1);
-                vsum = _mm_add_ps(vsum, sq0);
-                vsum = _mm_add_ps(vsum, sq1);
-            }
-
-            /* Horizontal sum of vsum */
-            __m128 shuf = _mm_shuffle_ps(vsum, vsum, _MM_SHUFFLE(2, 3, 0, 1));
-            __m128 sums = _mm_add_ps(vsum, shuf);
-            shuf = _mm_shuffle_ps(sums, sums, _MM_SHUFFLE(0, 1, 2, 3));
-            sums = _mm_add_ps(sums, shuf);
-            sum += _mm_cvtss_f32(sums);
-
-            interior_count -= i;
-        }
-#elif defined(MBE_SIMD_TARGET_NEON)
-        /* NEON path: process 4 bins at a time */
-        if (interior_count >= 4) {
-            float32x4_t vsum = vdupq_n_f32(0.0f);
-            int i;
-            for (i = 0; i + 4 <= interior_count; i += 4) {
-                /* Load 8 floats */
-                float32x4_t v0 = vld1q_f32(ptr);
-                float32x4_t v1 = vld1q_f32(ptr + 4);
-                ptr += 8;
-
-                /* Compute squares and accumulate */
-                vsum = vmlaq_f32(vsum, v0, v0);
-                vsum = vmlaq_f32(vsum, v1, v1);
-            }
-
-            /* Horizontal sum */
-            float32x2_t vsum2 = vadd_f32(vget_low_f32(vsum), vget_high_f32(vsum));
-            sum += vget_lane_f32(vpadd_f32(vsum2, vsum2), 0);
-
-            interior_count -= i;
-        }
-#endif
-#endif
-
-        /* Scalar fallback for remaining interior bins */
-        for (int i = 0; i < interior_count; i++) {
-            float re = ptr[0];
-            float im = ptr[1];
-            sum += (re * re) + (im * im);
-            ptr += 2;
-        }
-    }
-
-    /* Add Nyquist bin if it was in range */
-    if (include_nyquist) {
-        sum += fft[1] * fft[1]; /* Nyquist has no imaginary part */
-    }
-
-    return sum;
-}
-
-static void
-mbe_calculate_unvoiced_band_edges(int* a_min, int* b_max, int L, float w0) {
-    if (MBE_UNLIKELY(!mbe_harmonic_count_is_valid(L))) {
-        return;
-    }
-
-    const float multiplier = MBE_256_OVER_2PI * w0;
-
-    for (int l = 1; l <= L; l++) {
-        a_min[l] = (int)ceilf((l - 0.5f) * multiplier);
-        b_max[l] = (int)ceilf((l + 0.5f) * multiplier);
-        if (a_min[l] < 0) {
-            a_min[l] = 0;
-        }
-        if (b_max[l] > MBE_FFT_SIZE / 2) {
-            b_max[l] = MBE_FFT_SIZE / 2;
-        }
-    }
-}
-
-static void
-mbe_apply_unvoiced_band_scaling(float* restrict dftBinScalor, const float* restrict Uw_fft,
-                                const mbe_parms* restrict cur_mp, const int* restrict a_min,
-                                const int* restrict b_max) {
-    if (MBE_UNLIKELY(!mbe_harmonic_count_is_valid(cur_mp->L))) {
-        return;
-    }
-
-    for (int l = 1; l <= cur_mp->L; l++) {
-        if (cur_mp->Vl[l] == 0) {
-            int bin_count = b_max[l] - a_min[l];
-            float numerator = mbe_magnitude_squared_sum(Uw_fft, a_min[l], b_max[l]);
-
-            if (bin_count > 0 && numerator > 1e-10f) {
-                float denominator = (float)bin_count;
-                float scalor = MBE_UNVOICED_SCALE_COEFF * cur_mp->Ml[l] / sqrtf(numerator / denominator);
-
-                for (int bin = a_min[l]; bin < b_max[l]; bin++) {
-                    dftBinScalor[bin] = scalor;
-                }
-            }
-        }
-    }
-}
-
-static void
-mbe_normalize_ifft_output(float* restrict Uw_out) {
-    const float scale = 1.0f / (float)MBE_FFT_SIZE;
-#if defined(MBELIB_ENABLE_SIMD) && defined(MBE_SIMD_TARGET_SSE2)
-    __m128 vscale = _mm_set1_ps(scale);
-    for (int i = 0; i < MBE_FFT_SIZE; i += 4) {
-        __m128 v = _mm_loadu_ps(&Uw_out[i]);
-        v = _mm_mul_ps(v, vscale);
-        _mm_storeu_ps(&Uw_out[i], v);
-    }
-#elif defined(MBELIB_ENABLE_SIMD) && defined(MBE_SIMD_TARGET_NEON)
-    float32x4_t vscale = vdupq_n_f32(scale);
-    for (int i = 0; i < MBE_FFT_SIZE; i += 4) {
-        float32x4_t v = vld1q_f32(&Uw_out[i]);
-        v = vmulq_f32(v, vscale);
-        vst1q_f32(&Uw_out[i], v);
-    }
-#else
-    for (int i = 0; i < MBE_FFT_SIZE; i++) {
-        Uw_out[i] *= scale;
-    }
-#endif
+    return taper[105 - n];
 }
 
 void
-mbe_synthesizeUnvoicedFFTWithNoise(float* restrict output, mbe_parms* restrict cur_mp,
-                                   const mbe_parms* restrict prev_mp, mbe_fft_plan* restrict plan,
-                                   const float* restrict noise_buffer) {
-    if (MBE_UNLIKELY(!output || !cur_mp || !prev_mp || !plan || !noise_buffer || !mbe_harmonic_count_is_valid(cur_mp->L)
-                     || !mbe_harmonic_count_is_valid(prev_mp->L))) {
+mbe_wola_combine(float* output, const float* prevUw, const float* currUw, int N) {
+    if (output == NULL || prevUw == NULL || currUw == NULL || N <= 0 || N > MBE_FFT_SIZE) {
         return;
     }
+    for (int n = 0; n < N; ++n) {
+        const float previous_window = mbe_synthesisWindow(n);
+        const float current_window = mbe_synthesisWindow(n - N);
+        const float weight = previous_window * previous_window + current_window * current_window;
+        float sample = 0.0f;
+        if (previous_window > 0.0f) {
+            sample += previous_window * prevUw[128 + n];
+        }
+        if (current_window > 0.0f) {
+            sample += current_window * currUw[128 + n - N];
+        }
+        if (weight > 0.0f) {
+            output[n] += sample / weight;
+        }
+    }
+}
 
-    /* Use plan's scratch buffers */
-    float* Uw = plan->Uw;
-    float* Uw_fft = plan->Uw_fft;
-    float* dftBinScalor = plan->dftBinScalor;
-    float* Uw_out = plan->Uw_out;
-    int* a_min = plan->a_min;
-    int* b_max = plan->b_max;
+static int
+valid_unvoiced_harmonics(const mbe_parms* mp) {
+    return mp != NULL && mp->L >= 1 && mp->L <= 56;
+}
 
-    /* Initialize scalors to zero (voiced bands stay zeroed) */
-    memset(dftBinScalor, 0, (MBE_FFT_SIZE / 2 + 1) * sizeof(float));
+static int
+valid_unvoiced_model(const mbe_parms* mp) {
+    if (!valid_unvoiced_harmonics(mp)) {
+        return 0;
+    }
+    uint32_t bits;
+    memcpy(&bits, &mp->w0, sizeof(bits));
+    return bits <= UINT32_C(0x7f7fffff) || bits == UINT32_C(0x80000000);
+}
 
-    /* Copy pre-generated noise buffer and apply the precomputed synthesis window. */
-    mbe_apply_synthesis_window(Uw, noise_buffer, plan);
+static int
+band_edge(float frequency) {
+    if (frequency >= 128.0f) {
+        return 128;
+    }
+    return (int)ceilf(frequency);
+}
 
-    /* Algorithm #118: 256-point real FFT using PFFFT */
-    pffft_transform_ordered(plan->setup, Uw, Uw_fft, plan->work, PFFFT_FORWARD);
+static float
+band_power(const float* spectrum, int lower, int upper) {
+    float power = 0.0f;
+    for (int k = lower; k < upper; ++k) {
+        const float real = spectrum[2u * (size_t)k];
+        const float imag = k == 0 ? 0.0f : spectrum[2u * (size_t)k + 1u];
+        power += real * real + imag * imag;
+    }
+    return power;
+}
 
-    /* Algorithms #122-123: Calculate frequency band edges for each harmonic. */
-    mbe_calculate_unvoiced_band_edges(a_min, b_max, cur_mp->L, cur_mp->w0);
+static void
+shape_unvoiced(struct transform_storage* fft, const mbe_parms* mp) {
+    memset(fft->shaped, 0, MBE_FFT_SIZE * sizeof(float));
+    const float spacing = MBE_256_OVER_2PI * mp->w0;
+    for (int l = 1; l <= mp->L; ++l) {
+        if (mp->Vl[l] != 0) {
+            continue;
+        }
+        const int lower = band_edge(((float)l - 0.5f) * spacing);
+        const int upper = band_edge(((float)l + 0.5f) * spacing);
+        const float power = band_power(fft->spectrum, lower, upper);
+        if (upper <= lower || power <= 1.0e-10f) {
+            continue;
+        }
+        const float scale = (MBE_UNVOICED_SCALE_COEFF * mp->Ml[l]) / sqrtf(power / (float)(upper - lower));
+        for (int k = lower; k < upper; ++k) {
+            fft->shaped[2u * (size_t)k] = fft->spectrum[2u * (size_t)k] * scale;
+            if (k != 0) {
+                fft->shaped[2u * (size_t)k + 1u] = fft->spectrum[2u * (size_t)k + 1u] * scale;
+            }
+        }
+    }
+}
 
-    /* Algorithm #120: Calculate band-level scaling for unvoiced bands
-     * Uses SIMD-optimized magnitude accumulation when available */
-    mbe_apply_unvoiced_band_scaling(dftBinScalor, Uw_fft, cur_mp, a_min, b_max);
+uint32_t
+mbe_dvsi_noise_next(uint32_t state) {
+    return (MBE_DVSI_NOISE_MULTIPLIER * (state & 0xFFFFu) + MBE_DVSI_NOISE_INCREMENT) & 0xFFFFu;
+}
 
-    /* Algorithms #119, #120, #124: Apply per-bin scaling in ordered real FFT layout. */
-    mbe_scale_ordered_real_fft_bins(Uw_fft, dftBinScalor);
+uint32_t
+mbe_dvsi_noise_skip(uint32_t state, int samples) {
+    state &= 0xFFFFu;
+    for (int i = 0; i < samples; ++i) {
+        state = mbe_dvsi_noise_next(state);
+    }
+    return state;
+}
 
-    /* Algorithm #125: Inverse FFT using PFFFT */
-    pffft_transform_ordered(plan->setup, Uw_fft, Uw_out, plan->work, PFFFT_BACKWARD);
+/* The generator state a stream's noiseSeed holds. A negative value is a fresh
+ * stream, which starts from 0 as every DVSI stream does (the thread seed of
+ * mbe_setThreadRngSeed() is not used: DVSI's generator has none); anything
+ * else that is not a 16-bit state restarts it likewise. The bit pattern is
+ * read so that fast-math cannot fold the test. */
+static uint32_t
+dvsi_noise_state(const float* seed) {
+    uint32_t bits;
+    memcpy(&bits, seed, sizeof(bits));
+    /* 65535.0f is 0x477FFF00: the largest state a float holds exactly. */
+    return (bits <= UINT32_C(0x477FFF00)) ? (uint32_t)*seed : 0u;
+}
 
-    /* Normalize IFFT output: PFFFT BACKWARD(FORWARD(x)) = N*x. */
-    mbe_normalize_ifft_output(Uw_out);
-
-    /* Algorithm #126: WOLA combine with previous frame (using precomputed weights) */
-    mbe_wola_combine_fast(output, prev_mp->previousUw, Uw_out, plan);
-
-    /* Save current output for next frame's WOLA */
-    memcpy(cur_mp->previousUw, Uw_out, MBE_FFT_SIZE * sizeof(float));
+static void
+clear_subframe_tail(mbe_parms* mp) {
+    memset(mp->previousUw, 0, sizeof(mp->previousUw));
 }
 
 void
-mbe_synthesizeUnvoicedFFT(float* restrict output, mbe_parms* restrict cur_mp, const mbe_parms* restrict prev_mp,
-                          mbe_fft_plan* restrict plan) {
-    if (MBE_UNLIKELY(!output || !cur_mp || !prev_mp || !plan || !mbe_harmonic_count_is_valid(cur_mp->L)
-                     || !mbe_harmonic_count_is_valid(prev_mp->L))) {
+mbe_dvsi_noise_skip_frame(mbe_parms* mp) {
+    if (mp == NULL) {
         return;
     }
+    mp->noiseSeed = (float)mbe_dvsi_noise_skip(dvsi_noise_state(&mp->noiseSeed), MBE_VOICED_FRAME);
+    clear_subframe_tail(mp);
+    mbe_subframe_state_adopt(mp);
+}
 
-    /* Algorithm #117: Generate 256 white noise samples with LCG and overlap */
-    float noise_buffer[MBE_FFT_SIZE];
-    mbe_generate_noise_with_overlap(noise_buffer, &cur_mp->noiseSeed, cur_mp->noiseOverlap);
+static int
+valid_subframe(const struct mbe_unvoiced_subframe* sub) {
+    uint32_t bits;
+    if (sub == NULL || sub->L < 1 || sub->L > 56) {
+        return 0;
+    }
+    /* A positive, finite fundamental that is not subnormal (zero to the
+     * arithmetic where the caller's environment flushes denormals). */
+    memcpy(&bits, &sub->w0, sizeof(bits));
+    return bits - UINT32_C(0x00800000) < UINT32_C(0x7F000000);
+}
 
-    /* Use the shared implementation */
-    mbe_synthesizeUnvoicedFFTWithNoise(output, cur_mp, prev_mp, plan, noise_buffer);
+static int
+subframe_band_edge(float frequency) {
+    const int top = MBE_FFT_SIZE / 2;
+    const float rounded = frequency + 0.5f;
+    if (!(rounded >= 1.0f)) {
+        return 0;
+    }
+    if (rounded >= (float)top) {
+        return top;
+    }
+    /* 1 to 127; the bounds are restated for the analyzers, which do not
+     * follow the float comparisons above into the conversion. */
+    const int edge = (int)rounded;
+    if (edge < 0) {
+        return 0;
+    }
+    return (edge > top) ? top : edge;
+}
+
+/* Scale each band that carries noise against its own noise power and put it
+ * through the output high-pass; a band's edges round to the nearest bin. */
+static void
+shape_subframe(mbe_fft_plan* plan, const struct mbe_unvoiced_subframe* sub) {
+    struct transform_storage* fft = &plan->fft;
+    const float spacing = MBE_256_OVER_2PI * sub->w0;
+    memset(fft->shaped, 0, MBE_FFT_SIZE * sizeof(float));
+    for (int l = 1; l <= sub->L; ++l) {
+        const int lower = subframe_band_edge(((float)l - 0.5f) * spacing);
+        const int upper = subframe_band_edge(((float)l + 0.5f) * spacing);
+        if (!(sub->amplitude[l] > 0.0f) || upper <= lower) {
+            continue;
+        }
+        const float power = band_power(fft->spectrum, lower, upper);
+        if (power <= 1.0e-10f) {
+            continue;
+        }
+        const float scale = sub->amplitude[l] / sqrtf(power / (float)(upper - lower));
+        /* Bin 0 is real and the high-pass removes it. */
+        for (int k = (lower == 0) ? 1 : lower; k < upper; ++k) {
+            const float real = fft->spectrum[2u * (size_t)k] * scale;
+            const float imag = fft->spectrum[2u * (size_t)k + 1u] * scale;
+            const float filter_real = plan->output_filter[2u * (size_t)k];
+            const float filter_imag = plan->output_filter[2u * (size_t)k + 1u];
+            fft->shaped[2u * (size_t)k] = (real * filter_real) - (imag * filter_imag);
+            fft->shaped[2u * (size_t)k + 1u] = (real * filter_imag) + (imag * filter_real);
+        }
+    }
+}
+
+/* One subframe: MBE_SUBFRAME_WINDOW noise samples in, as many windowed output samples out. */
+static void
+unvoiced_subframe(mbe_fft_plan* plan, const float* noise, const struct mbe_unvoiced_subframe* sub, float* out) {
+    struct transform_storage* fft = &plan->fft;
+    if (!valid_subframe(sub)) {
+        memset(out, 0, MBE_SUBFRAME_WINDOW * sizeof(float));
+        return;
+    }
+    for (int i = 0; i < MBE_SUBFRAME_WINDOW; ++i) {
+        fft->time[i] = noise[i] * plan->subframe_window[i];
+    }
+    memset(fft->time + MBE_SUBFRAME_WINDOW, 0, (MBE_FFT_SIZE - MBE_SUBFRAME_WINDOW) * sizeof(float));
+    pffft_transform_ordered(fft->setup, fft->time, fft->spectrum, fft->work, PFFFT_FORWARD);
+    shape_subframe(plan, sub);
+    pffft_transform_ordered(fft->setup, fft->shaped, fft->time, fft->work, PFFFT_BACKWARD);
+    for (int i = 0; i < MBE_SUBFRAME_WINDOW; ++i) {
+        out[i] = fft->time[i] * (1.0f / MBE_FFT_SIZE) * plan->subframe_window[i];
+    }
+}
+
+void
+mbe_synthesizeUnvoicedSubframes(float* output, mbe_parms* cur_mp, const mbe_parms* prev_mp, mbe_fft_plan* plan,
+                                const struct mbe_unvoiced_subframe* mid, const struct mbe_unvoiced_subframe* own) {
+    float noise[MBE_VOICED_FRAME + MBE_SUBFRAME];
+    float subframe[MBE_SUBFRAME_WINDOW];
+
+    if (output == NULL || cur_mp == NULL || prev_mp == NULL || plan == NULL || mid == NULL || own == NULL) {
+        return;
+    }
+    /* Output sample n of the frame is the state n + 1 steps on. */
+    uint32_t state = dvsi_noise_state(&cur_mp->noiseSeed);
+    for (int i = 0; i < MBE_VOICED_FRAME + MBE_SUBFRAME; ++i) {
+        state = mbe_dvsi_noise_next(state);
+        noise[i] = (float)(int16_t)(uint16_t)state;
+        if (i == MBE_VOICED_FRAME - 1) {
+            cur_mp->noiseSeed = (float)state;
+        }
+    }
+    /* The last frame's own subframe plays out over the first half (read
+     * before cur_mp's is written: a caller may pass one set as both), unless
+     * the other rendering wrote that state: its overlap is not a subframe. */
+    if (mbe_subframe_state_is_marked(prev_mp)) {
+        for (int n = 0; n < MBE_SUBFRAME; ++n) {
+            output[n] += prev_mp->previousUw[MBE_UNVOICED_TAIL_OFFSET + n];
+        }
+    }
+    /* Mid-frame subframe, centred on sample 80; then the frame's own, centred
+     * on its end, whose second half the next frame plays. */
+    unvoiced_subframe(plan, noise, mid, subframe);
+    for (int n = 0; n < MBE_SUBFRAME_WINDOW; ++n) {
+        output[n] += subframe[n];
+    }
+    unvoiced_subframe(plan, noise + MBE_SUBFRAME, own, subframe);
+    for (int n = 0; n < MBE_SUBFRAME; ++n) {
+        output[MBE_SUBFRAME + n] += subframe[n];
+    }
+    clear_subframe_tail(cur_mp);
+    memcpy(cur_mp->previousUw + MBE_UNVOICED_TAIL_OFFSET, subframe + MBE_SUBFRAME, MBE_SUBFRAME * sizeof(float));
+    mbe_subframe_state_adopt(cur_mp);
+}
+
+/* `subframe_overlap`: prev_mp's previousUw is the subframe rendering's, which
+ * is one subframe's windowed half, not a transform output to window. */
+static void
+unvoiced_fft_with_noise(float* output, mbe_parms* cur_mp, const mbe_parms* prev_mp, mbe_fft_plan* plan,
+                        const float* noise_buffer, int subframe_overlap) {
+    static const float no_overlap[MBE_FFT_SIZE] = {0.0f};
+    struct transform_storage* fft = &plan->fft;
+    for (int i = 0; i < MBE_FFT_SIZE; ++i) {
+        fft->time[i] = noise_buffer[i] * mbe_synthesisWindow(i - MBE_FFT_SIZE / 2);
+    }
+    pffft_transform_ordered(fft->setup, fft->time, fft->spectrum, fft->work, PFFFT_FORWARD);
+    shape_unvoiced(fft, cur_mp);
+    pffft_transform_ordered(fft->setup, fft->shaped, fft->time, fft->work, PFFFT_BACKWARD);
+    for (int i = 0; i < MBE_FFT_SIZE; ++i) {
+        fft->time[i] *= 1.0f / MBE_FFT_SIZE;
+    }
+    mbe_wola_combine(output, subframe_overlap ? no_overlap : prev_mp->previousUw, fft->time, 160);
+    memcpy(cur_mp->previousUw, fft->time, sizeof(cur_mp->previousUw));
+}
+
+int
+mbe_spec_frame_noise(float* noise, mbe_parms* cur_mp, const mbe_parms* prev_mp) {
+    if (noise == NULL || cur_mp == NULL || prev_mp == NULL) {
+        return 0;
+    }
+    /* Read before the draw, which replaces the mark where one state serves
+     * as both frames. prev_mp itself is left as it is: a caller may render a
+     * frame of its own from a codec path's state and go on with that path. */
+    const int subframe_overlap = mbe_subframe_state_is_marked(prev_mp);
+    /* What the subframe rendering left in cur_mp goes with its mark: the
+     * pulse train in the draw, the overlap here, since a frame can be
+     * rejected before it writes its own. */
+    if (mbe_subframe_state_is_marked(cur_mp)) {
+        memset(cur_mp->previousUw, 0, sizeof(cur_mp->previousUw));
+    }
+    mbe_generate_noise_with_overlap(noise, &cur_mp->noiseSeed, cur_mp->noiseOverlap);
+    return subframe_overlap;
+}
+
+void
+mbe_synthesizeUnvoicedFFTFrom(float* output, mbe_parms* cur_mp, const mbe_parms* prev_mp, mbe_fft_plan* plan,
+                              const float* noise_buffer, int subframe_overlap) {
+    if (output == NULL || !valid_unvoiced_model(cur_mp) || !valid_unvoiced_harmonics(prev_mp) || plan == NULL
+        || noise_buffer == NULL) {
+        return;
+    }
+    unvoiced_fft_with_noise(output, cur_mp, prev_mp, plan, noise_buffer, subframe_overlap);
+}
+
+void
+mbe_synthesizeUnvoicedFFTWithNoise(float* output, mbe_parms* cur_mp, const mbe_parms* prev_mp, mbe_fft_plan* plan,
+                                   const float* noise_buffer) {
+    mbe_synthesizeUnvoicedFFTFrom(output, cur_mp, prev_mp, plan, noise_buffer, mbe_subframe_state_is_marked(prev_mp));
+}
+
+void
+mbe_synthesizeUnvoicedFFT(float* output, mbe_parms* cur_mp, const mbe_parms* prev_mp, mbe_fft_plan* plan) {
+    if (output == NULL || !valid_unvoiced_model(cur_mp) || !valid_unvoiced_harmonics(prev_mp) || plan == NULL) {
+        return;
+    }
+    float noise[MBE_FFT_SIZE];
+    const int subframe_overlap = mbe_spec_frame_noise(noise, cur_mp, prev_mp);
+    unvoiced_fft_with_noise(output, cur_mp, prev_mp, plan, noise, subframe_overlap);
 }

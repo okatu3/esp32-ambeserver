@@ -276,8 +276,206 @@ write_wav(const char* path, const Signal* s) {
     return hash;
 }
 
+/* JSON number, or null for a nonfinite value (checked on object bits, since
+ * Release may assume finite math). */
+static void
+put_number(FILE* f, float value) {
+    uint32_t bits;
+    memcpy(&bits, &value, sizeof(bits));
+    if ((bits & UINT32_C(0x7f800000)) == UINT32_C(0x7f800000)) {
+        fputs("null", f);
+    } else {
+        fprintf(f, "%.9g", (double)value);
+    }
+}
+
+/* One model as {"w0", "L", "Vl", "Ml", "log2Ml", "gamma"} over bands 1..L,
+ * led by "status" when one is given, and with "PHIl" and "PSIl" (the phase
+ * at the end of the frame and its integrated linear part) when phases is
+ * nonzero. Without a usable L only the status is written, or null. */
+static void
+put_model(FILE* f, const mbe_parms* mp, const int* status, int phases) {
+    if (mp->L < 1 || mp->L > 56) {
+        if (status) {
+            fprintf(f, "{\"status\":%d}", *status);
+        } else {
+            fputs("null", f);
+        }
+        return;
+    }
+    if (status) {
+        fprintf(f, "{\"status\":%d,\"w0\":", *status);
+    } else {
+        fputs("{\"w0\":", f);
+    }
+    put_number(f, mp->w0);
+    fprintf(f, ",\"L\":%d,\"Vl\":[", mp->L);
+    for (int l = 1; l <= mp->L; ++l) {
+        fprintf(f, "%s%d", l > 1 ? "," : "", mp->Vl[l]);
+    }
+    fputs("],\"Ml\":[", f);
+    for (int l = 1; l <= mp->L; ++l) {
+        fputs(l > 1 ? "," : "", f);
+        put_number(f, mp->Ml[l]);
+    }
+    fputs("],\"log2Ml\":[", f);
+    for (int l = 1; l <= mp->L; ++l) {
+        fputs(l > 1 ? "," : "", f);
+        put_number(f, mp->log2Ml[l]);
+    }
+    fputs("],\"gamma\":", f);
+    put_number(f, mp->gamma);
+    if (phases) {
+        fputs(",\"PHIl\":[", f);
+        for (int l = 1; l <= mp->L; ++l) {
+            fputs(l > 1 ? "," : "", f);
+            put_number(f, mp->PHIl[l]);
+        }
+        fputs("],\"PSIl\":[", f);
+        for (int l = 1; l <= mp->L; ++l) {
+            fputs(l > 1 ? "," : "", f);
+            put_number(f, mp->PSIl[l]);
+        }
+        fputc(']', f);
+    }
+    fputc('}', f);
+}
+
+/* One --params record. "bits" are the frame's parameter bits after FEC;
+ * "decoded" re-runs the codec's public parameter decoder
+ * on copies of the state before this frame, so it is the frame's own model
+ * even when the process path does not commit it; "history" is the prediction
+ * state and "synth" the synthesized (enhanced) model after the frame. */
+static void
+put_params(FILE* f, size_t frame, int imbe, int ambe2450, const char* data, const mbe_parms* cur_before,
+           const mbe_parms* prev_before, const mbe_parms* prev, const mbe_parms* enhanced,
+           const mbe_process_result* result) {
+    mbe_parms dcur = *cur_before, dprev = *prev_before;
+    int status;
+    if (imbe) {
+        status = mbe_decodeImbe4400Parms(data, &dcur, &dprev);
+    } else if (ambe2450) {
+        status = mbe_decodeAmbe2450Parms(data, &dcur, &dprev);
+    } else {
+        status = mbe_decodeAmbe2400Parms(data, &dcur, &dprev);
+    }
+    fprintf(f, "{\"f\":%zu,\"flags\":%u,\"errors\":%d,\"bits\":\"", frame, result->flags, result->total_errors);
+    for (int i = 0; i < (imbe ? 88 : 49); ++i) {
+        fputc('0' + (data[i] & 1), f);
+    }
+    fputs("\",\"decoded\":", f);
+    put_model(f, &dcur, &status, 0);
+    fputs(",\"history\":", f);
+    put_model(f, prev, NULL, 0);
+    fputs(",\"synth\":", f);
+    put_model(f, enhanced, NULL, 1);
+    fputs("}\n", f);
+}
+
+/* One row of DVSI soft values (hex digit 0..15 per frame cell, 8..15 decide 1)
+ * through a public soft Frame API. Reliability is the distance from the
+ * decision threshold 7.5, scaled to 16..240. Returns the API's status. */
+static int
+process_soft_row(const char* codec, const char* line, size_t n, size_t frame, float* audio, mbe_process_result* result,
+                 char* data, mbe_parms* cur, mbe_parms* prev, mbe_parms* enhanced, const char** api) {
+    const int imbe7200 = !strcmp(codec, "imbe7200"), imbe7100 = !strcmp(codec, "imbe7100");
+    const size_t width = imbe7200 ? 184 : (imbe7100 ? 168 : 96);
+    if (n != width) {
+        fprintf(stderr, "frame %zu: length/codec mismatch\n", frame);
+        exit(2);
+    }
+    static const char hex_digits[] = "0123456789abcdef";
+    mbe_soft_bit soft[184];
+    memset(soft, 0, sizeof(soft));
+    for (size_t i = 0; i < n; ++i) {
+        const char* digit = strchr(hex_digits, line[i]);
+        if (line[i] == '\0' || !digit) {
+            fprintf(stderr, "frame %zu: expected lowercase hex digits\n", frame);
+            exit(2);
+        }
+        int v = (int)(digit - hex_digits);
+        int r = v >= 8 ? v - 8 : 7 - v;
+        soft[i].bit = (uint8_t)(v >= 8);
+        soft[i].reliability = (uint8_t)((2 * r + 1) * 16);
+    }
+    if (imbe7200) {
+        *api = "mbe_processImbe7200x4400SoftFramef";
+        return mbe_processImbe7200x4400SoftFramef(audio, result, (const mbe_soft_bit(*)[23])soft, data, cur, prev,
+                                                  enhanced);
+    }
+    if (imbe7100) {
+        *api = "mbe_processImbe7100x4400SoftFramef";
+        return mbe_processImbe7100x4400SoftFramef(audio, result, (const mbe_soft_bit(*)[24])soft, data, cur, prev,
+                                                  enhanced);
+    }
+    if (!strcmp(codec, "ambe2450")) {
+        *api = "mbe_processAmbe3600x2450SoftFramef";
+        return mbe_processAmbe3600x2450SoftFramef(audio, result, (const mbe_soft_bit(*)[24])soft, data, cur, prev,
+                                                  enhanced);
+    }
+    *api = "mbe_processAmbe3600x2400SoftFramef";
+    return mbe_processAmbe3600x2400SoftFramef(audio, result, (const mbe_soft_bit(*)[24])soft, data, cur, prev,
+                                              enhanced);
+}
+
+/* One row of literal binary digits: 88/49 parameter bits through a Data API
+ * or a rectangular protected frame through a Frame API. Returns the status. */
+static int
+process_hard_row(const char* codec, const char* line, size_t n, size_t frame, float* audio, mbe_process_result* result,
+                 char* data, mbe_parms* cur, mbe_parms* prev, mbe_parms* enhanced, const char** api) {
+    const int imbe7200 = !strcmp(codec, "imbe7200"), imbe7100 = !strcmp(codec, "imbe7100");
+    const int ambe2450 = !strcmp(codec, "ambe2450"), ambe2400 = !strcmp(codec, "ambe2400");
+    /* Width identifies parameter bits versus a rectangular protected frame.
+     * Reject incompatible rows before casting the buffer for a Frame API. */
+    int valid_width;
+    if (imbe7200) {
+        valid_width = n == 88 || n == 184;
+    } else if (imbe7100) {
+        valid_width = n == 168;
+    } else {
+        valid_width = (ambe2450 || ambe2400) && (n == 49 || n == 96);
+    }
+    if (!valid_width) {
+        fprintf(stderr, "frame %zu: length/codec mismatch\n", frame);
+        exit(2);
+    }
+    char bits[184] = {0};
+    for (size_t i = 0; i < n; ++i) {
+        if (line[i] != '0' && line[i] != '1') {
+            fprintf(stderr, "frame %zu: expected literal binary digits\n", frame);
+            exit(2);
+        }
+        bits[i] = (char)(line[i] - '0');
+    }
+    if (n <= 88) {
+        memcpy(data, bits, n);
+    }
+    if (imbe7200 && n == 88) {
+        *api = "mbe_processImbe4400Dataf";
+        return mbe_processImbe4400Dataf(audio, result, bits, cur, prev, enhanced);
+    } else if (imbe7200 && n == 184) {
+        *api = "mbe_processImbe7200x4400Framef";
+        return mbe_processImbe7200x4400Framef(audio, result, (const char (*)[23])bits, data, cur, prev, enhanced);
+    } else if (imbe7100 && n == 168) {
+        *api = "mbe_processImbe7100x4400Framef";
+        return mbe_processImbe7100x4400Framef(audio, result, (const char (*)[24])bits, data, cur, prev, enhanced);
+    } else if (ambe2450 && n == 96) {
+        *api = "mbe_processAmbe3600x2450Framef";
+        return mbe_processAmbe3600x2450Framef(audio, result, (const char (*)[24])bits, data, cur, prev, enhanced);
+    } else if (ambe2400 && n == 96) {
+        *api = "mbe_processAmbe3600x2400Framef";
+        return mbe_processAmbe3600x2400Framef(audio, result, (const char (*)[24])bits, data, cur, prev, enhanced);
+    } else if (ambe2450 && n == 49) {
+        *api = "mbe_processAmbe2450Dataf";
+        return mbe_processAmbe2450Dataf(audio, result, bits, cur, prev, enhanced);
+    } else {
+        *api = "mbe_processAmbe2400Dataf";
+        return mbe_processAmbe2400Dataf(audio, result, bits, cur, prev, enhanced);
+    }
+}
+
 static Signal
-decode(const char* codec, const char* path, uint32_t seed, DecodeStats* stats) {
+decode(const char* codec, const char* path, uint32_t seed, DecodeStats* stats, FILE* params, int soft) {
     FILE* f = open_file(path, "rb");
     Signal s = {0};
     mbe_parms cur, prev, enhanced;
@@ -285,8 +483,8 @@ decode(const char* codec, const char* path, uint32_t seed, DecodeStats* stats) {
      * stream, and seed once so repeated evaluations produce the same PCM. */
     mbe_initMbeParms(&cur, &prev, &enhanced);
     mbe_setThreadRngSeed(seed);
-    const int imbe7200 = !strcmp(codec, "imbe7200"), imbe7100 = !strcmp(codec, "imbe7100");
-    const int ambe2450 = !strcmp(codec, "ambe2450"), ambe2400 = !strcmp(codec, "ambe2400");
+    const int imbe = !strcmp(codec, "imbe7200") || !strcmp(codec, "imbe7100");
+    const int ambe2450 = !strcmp(codec, "ambe2450");
     char line[187];
     size_t frame = 0;
     int ch;
@@ -301,64 +499,21 @@ decode(const char* codec, const char* path, uint32_t seed, DecodeStats* stats) {
         while (n && (line[n - 1] == '\r' || line[n - 1] == '\n')) {
             --n;
         }
-        /* Width identifies parameter bits versus a rectangular protected frame.
-         * Reject incompatible rows before casting the buffer for a Frame API. */
-        int valid_width;
-        if (imbe7200) {
-            valid_width = n == 88 || n == 184;
-        } else if (imbe7100) {
-            valid_width = n == 168;
-        } else {
-            valid_width = (ambe2450 || ambe2400) && (n == 49 || n == 96);
-        }
-        if (!valid_width) {
-            fprintf(stderr, "frame %zu: length/codec mismatch\n", frame);
-            exit(2);
-        }
-        char bits[184];
-        for (size_t i = 0; i < n; ++i) {
-            if (line[i] != '0' && line[i] != '1') {
-                fprintf(stderr, "frame %zu: expected literal binary digits\n", frame);
-                exit(2);
-            }
-            bits[i] = (char)(line[i] - '0');
-        }
         float audio[160];
         short pcm[160];
         mbe_process_result result;
         mbe_initProcessResult(&result);
         int status;
         const char* api;
-        if (imbe7200 && n == 88) {
-            api = "mbe_processImbe4400Dataf";
-            status = mbe_processImbe4400Dataf(audio, &result, bits, &cur, &prev, &enhanced);
-        } else if (imbe7200 && n == 184) {
-            char data[88];
-            api = "mbe_processImbe7200x4400Framef";
-            status =
-                mbe_processImbe7200x4400Framef(audio, &result, (const char (*)[23])bits, data, &cur, &prev, &enhanced);
-        } else if (imbe7100 && n == 168) {
-            char data[88];
-            api = "mbe_processImbe7100x4400Framef";
-            status =
-                mbe_processImbe7100x4400Framef(audio, &result, (const char (*)[24])bits, data, &cur, &prev, &enhanced);
-        } else if (ambe2450 && n == 96) {
-            char data[49];
-            api = "mbe_processAmbe3600x2450Framef";
-            status =
-                mbe_processAmbe3600x2450Framef(audio, &result, (const char (*)[24])bits, data, &cur, &prev, &enhanced);
-        } else if (ambe2400 && n == 96) {
-            char data[49];
-            api = "mbe_processAmbe3600x2400Framef";
-            status =
-                mbe_processAmbe3600x2400Framef(audio, &result, (const char (*)[24])bits, data, &cur, &prev, &enhanced);
-        } else if (ambe2450 && n == 49) {
-            api = "mbe_processAmbe2450Dataf";
-            status = mbe_processAmbe2450Dataf(audio, &result, bits, &cur, &prev, &enhanced);
-        } else {
-            api = "mbe_processAmbe2400Dataf";
-            status = mbe_processAmbe2400Dataf(audio, &result, bits, &cur, &prev, &enhanced);
+        /* Parameter bits of this frame: the row itself, or what the Frame API extracts. */
+        char data[88] = {0};
+        mbe_parms cur_before, prev_before;
+        if (params) {
+            cur_before = cur;
+            prev_before = prev;
         }
+        status = soft ? process_soft_row(codec, line, n, frame, audio, &result, data, &cur, &prev, &enhanced, &api)
+                      : process_hard_row(codec, line, n, frame, audio, &result, data, &cur, &prev, &enhanced, &api);
         if (status < 0) {
             fprintf(stderr, "frame %zu: process status %d\n", frame, status);
             exit(3);
@@ -367,6 +522,9 @@ decode(const char* codec, const char* path, uint32_t seed, DecodeStats* stats) {
             fail("frame file must use one public input API");
         }
         stats->input_api = api;
+        if (params) {
+            put_params(params, frame, imbe, ambe2450, data, &cur_before, &prev_before, &prev, &enhanced, &result);
+        }
         stats->tone += (result.flags & MBE_PROCESS_FLAG_TONE) != 0;
         stats->erasure += (result.flags & MBE_PROCESS_FLAG_ERASURE) != 0;
         stats->repeat += (result.flags & MBE_PROCESS_FLAG_REPEAT) != 0;
@@ -463,6 +621,55 @@ correlation(const double* a, const double* b, size_t n, double* value) {
     }
     *value = ab / sqrt(aa * bb);
     return 1;
+}
+
+/* Normalized correlation of r and d over the active frames, with d shifted by
+ * s samples. Returns 0 when either has no energy there. */
+static int
+waveform_correlation_at(const double* r, const double* d, size_t n, const unsigned char* active, size_t nf, int s,
+                        double* value) {
+    double rd = 0.0, rr = 0.0, dd = 0.0;
+    for (size_t f = 0; f < nf; ++f) {
+        if (!active[f]) {
+            continue;
+        }
+        for (size_t i = f * 160; i < (f + 1) * 160; ++i) {
+            long j = (long)i + s;
+            if (j < 0 || (size_t)j >= n) {
+                continue;
+            }
+            rd += r[i] * d[j];
+            rr += r[i] * r[i];
+            dd += d[j] * d[j];
+        }
+    }
+    if (!(rr > 0.0 && dd > 0.0)) {
+        return 0;
+    }
+    *value = rd / sqrt(rr * dd);
+    return 1;
+}
+
+/* Waveform correlation over the active frames: the best normalized
+ * correlation of r and d shifted by up to WAVEFORM_SHIFT samples either way,
+ * since the alignment lag comes from envelopes at 8-sample hops and lands up
+ * to 16 samples from two decoders' common timing. */
+#define WAVEFORM_SHIFT 32
+
+static double
+waveform_correlation(const double* r, const double* d, size_t n, const unsigned char* active, size_t nf, int* shift) {
+    double best = 0.0;
+    int found = 0;
+    *shift = 0;
+    for (int s = -WAVEFORM_SHIFT; s <= WAVEFORM_SHIFT; ++s) {
+        double c;
+        if (waveform_correlation_at(r, d, n, active, nf, s, &c) && (!found || c > best)) {
+            best = c;
+            *shift = s;
+            found = 1;
+        }
+    }
+    return best;
 }
 
 static Alignment
@@ -675,6 +882,16 @@ measure(const Signal* dec, const Signal* reference, int forced_lag, int have_lag
                       : ed <= 0  ? "silent_decoded"
                                  : "speech";
     metric("active_frames", (double)count);
+    int waveform_shift = 0;
+    double waveform = speech ? waveform_correlation(r, d, n, active, nf, &waveform_shift) : 0.0;
+    metric_valid("waveform_corr", waveform, speech);
+    metric_valid("waveform_shift_samples", (double)waveform_shift, speech);
+    /* The same correlation with the two files sample against sample (the lag
+     * undone, no search): what two decoders of the same bits must share. */
+    double unshifted = 0.0;
+    int have_unshifted =
+        speech && abs(lag) <= WAVEFORM_SHIFT && waveform_correlation_at(r, d, n, active, nf, -lag, &unshifted);
+    metric_valid("waveform_corr_unshifted", unshifted, have_unshifted);
     double gain = speech ? sqrt(er / ed) : 1;
     /* Match active-speech energy once for every subsequent comparative metric.
      * Keep the original decoded buffer intact for output and peak reporting. */
@@ -739,9 +956,15 @@ measure(const Signal* dec, const Signal* reference, int forced_lag, int have_lag
         }
     }
     double epsilon = fmax(max_power * 1e-6, 1e-20);
-    double br[5] = {0}, bd[5] = {0}, lsd = 0;
+
+    /* Bin ranges [first, end) of the reported bands. The last two overlap the
+     * others: 3.5-4 kHz covers what LSD (bins 2..118) leaves out at the top, and
+     * 0-250 Hz resolves the bottom of 0_500. */
+    enum { BANDS = 7 };
+
+    static const size_t edges[BANDS][2] = {{0, 16}, {16, 32}, {32, 64}, {64, 96}, {96, 129}, {112, 129}, {0, 8}};
+    double br[BANDS] = {0}, bd[BANDS] = {0}, lsd = 0;
     size_t spectra = 0;
-    static const size_t edges[] = {0, 16, 32, 64, 96, 129};
     for (size_t i = 0; i + FFT_N <= n; i += 80) {
         size_t frame = (i + FFT_N / 2) / 160;
         if (frame >= nf || !active[frame]) {
@@ -755,8 +978,8 @@ measure(const Signal* dec, const Signal* reference, int forced_lag, int have_lag
             error += delta * delta;
         }
         lsd += sqrt(error / 117);
-        for (size_t band = 0; band < 5; ++band) {
-            for (size_t k = edges[band]; k < edges[band + 1]; ++k) {
+        for (size_t band = 0; band < BANDS; ++band) {
+            for (size_t k = edges[band][0]; k < edges[band][1]; ++k) {
                 br[band] += pr[k];
                 bd[band] += pd[k];
             }
@@ -765,11 +988,13 @@ measure(const Signal* dec, const Signal* reference, int forced_lag, int have_lag
     }
     metric("spectral_frames", (double)spectra);
     metric_valid("lsd_db", spectra ? lsd / (double)spectra : 0, speech && spectra > 0);
-    static const char* delta_names[] = {"band_delta_db_0_500", "band_delta_db_500_1000", "band_delta_db_1000_2000",
-                                        "band_delta_db_2000_3000", "band_delta_db_3000_4000"};
-    static const char* absolute_names[] = {"band_db_0_500", "band_db_500_1000", "band_db_1000_2000",
-                                           "band_db_2000_3000", "band_db_3000_4000"};
-    for (size_t band = 0; band < 5; ++band) {
+    static const char* delta_names[BANDS] = {
+        "band_delta_db_0_500",     "band_delta_db_500_1000",  "band_delta_db_1000_2000", "band_delta_db_2000_3000",
+        "band_delta_db_3000_4000", "band_delta_db_3500_4000", "band_delta_db_0_250"};
+    static const char* absolute_names[BANDS] = {"band_db_0_500",     "band_db_500_1000",  "band_db_1000_2000",
+                                                "band_db_2000_3000", "band_db_3000_4000", "band_db_3500_4000",
+                                                "band_db_0_250"};
+    for (size_t band = 0; band < BANDS; ++band) {
         /* Absolute levels: mean STFT band power in unnormalized int16 units. */
         metric_valid(delta_names[band], db_ratio(bd[band], br[band]), speech && spectra > 0);
         if (!reference) {
@@ -783,9 +1008,22 @@ measure(const Signal* dec, const Signal* reference, int forced_lag, int have_lag
 
 int
 main(int argc, char** argv) {
-    const char *codec = NULL, *frames = NULL, *out = NULL, *ref = NULL, *json = NULL, *pcm = NULL;
+    const char *codec = NULL, *frames = NULL, *out = NULL, *ref = NULL, *json = NULL, *pcm = NULL, *params = NULL;
     uint32_t seed = 0x12345678u;
-    int have_seed = 0, have_lag = 0, lag = 0;
+    int have_seed = 0, have_lag = 0, lag = 0, soft = 0;
+    /* --soft takes no value: drop it before pairing the --key value options. */
+    int kept = 1;
+    for (int i = 1; i < argc; ++i) {
+        if (!strcmp(argv[i], "--soft")) {
+            if (soft) {
+                fail("duplicate option");
+            }
+            soft = 1;
+        } else {
+            argv[kept++] = argv[i];
+        }
+    }
+    argc = kept;
     for (int i = 1; i < argc; i += 2) {
         if (i + 1 >= argc || !*argv[i + 1]) {
             fail("options require nonempty --key value pairs");
@@ -808,6 +1046,8 @@ main(int argc, char** argv) {
             json = v;
         } else if (!strcmp(argv[i], "--decoded")) {
             pcm = v;
+        } else if (!strcmp(argv[i], "--params")) {
+            params = v;
         } else if (!strcmp(argv[i], "--seed")) {
             char* end;
             errno = 0;
@@ -831,14 +1071,15 @@ main(int argc, char** argv) {
         }
     }
     if (pcm) {
-        if (codec || frames || out || have_seed) {
-            fail("--decoded rejects --codec, --frames, --out, and --seed");
+        if (codec || frames || out || have_seed || params || soft) {
+            fail("--decoded rejects --codec, --frames, --out, --seed, --params, and --soft");
         }
     } else if (!codec || !frames || !out
                || (strcmp(codec, "imbe7200") != 0 && strcmp(codec, "imbe7100") != 0 && strcmp(codec, "ambe2400") != 0
                    && strcmp(codec, "ambe2450") != 0)) {
         fail("usage: mbe_quality_eval --codec imbe7200|imbe7100|ambe2400|ambe2450 --frames file --out decoded.wav "
-             "[--ref speech.raw|speech.wav] [--seed uint32] [--lag-samples -160..800] [--json metrics.json]\n"
+             "[--ref speech.raw|speech.wav] [--seed uint32] [--lag-samples -160..800] [--json metrics.json] "
+             "[--params frames.jsonl] [--soft]\n"
              "   or: mbe_quality_eval --decoded input.raw|input.wav [--ref speech.raw|speech.wav] "
              "[--lag-samples -160..800] [--json metrics.json]");
     }
@@ -848,8 +1089,16 @@ main(int argc, char** argv) {
     reject_alias(json, ref);
     reject_alias(json, pcm);
     reject_alias(out, json);
+    reject_alias(params, frames);
+    reject_alias(params, ref);
+    reject_alias(params, out);
+    reject_alias(params, json);
     DecodeStats stats = {0};
-    Signal decoded = pcm ? read_reference(pcm) : decode(codec, frames, seed, &stats);
+    FILE* pf = params ? open_file(params, "w") : NULL;
+    Signal decoded = pcm ? read_reference(pcm) : decode(codec, frames, seed, &stats, pf, soft);
+    if (pf && (ferror(pf) || fclose(pf))) {
+        fail("parameter dump write failed");
+    }
     Signal reference = ref ? read_reference(ref) : (Signal){0};
     measure(&decoded, ref ? &reference : NULL, lag, have_lag);
     metric_valid("float_nonfinite_samples", (double)stats.nonfinite, !pcm);

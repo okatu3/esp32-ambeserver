@@ -4,10 +4,8 @@
  *     --port N           UDP port                       --dgid N      DG-ID of our transmissions (0)
  *     --id XXXXX         radio ID (5 characters)        --time S      stop after S seconds (default: Ctrl+C)
  *     --tx-wav FILE      transmit this WAV (8 kHz mono 16 bit) once, starting --tx-at S seconds after linking
- *     --tx-noise S       its first S seconds stand for the room noise before PTT (seeds the noise gate)
  *     --wav DIR          save received calls            -n            no speaker
  *     --mic N / --spk N  devices (see -l)               --jitter MS   --tx-gain dB   --rx-gain dB
- *     --tune "7=6,20=1"  encoder tuning (DV3000 F2 ids, docs/PROTOCOL.md)
  *   ysf_cli -l           list microphones and speakers
  * A transmission is started here only by --tx-wav: this program has no PTT key. */
 #define WIN32_LEAN_AND_MEAN
@@ -49,7 +47,7 @@ int main(int argc, char **argv)
     if (argc < 3) {
         fprintf(stderr, "usage: ysf_cli HOST CALLSIGN [--port N] [--dgid N] [--id XXXXX] [--time S] [--tx-wav F]\n"
                         "       [--tx-at S] [--tx-noise S] [--wav DIR] [-n] [--mic N] [--spk N] [--jitter MS]\n"
-                        "       [--tx-gain dB] [--rx-gain dB] [--tune \"7=6,20=1\"]\n"
+                        "       [--tx-gain dB] [--rx-gain dB]\n"
                         "   or: ysf_cli -l\n");
         return 2;
     }
@@ -77,7 +75,6 @@ int main(int argc, char **argv)
         else if (!strcmp(a, "--jitter")) { c.jitter_ms = (unsigned)atoi(v); ++i; }
         else if (!strcmp(a, "--tx-gain")) { c.tx_gain_db = (float)atof(v); ++i; }
         else if (!strcmp(a, "--rx-gain")) { c.rx_gain_db = (float)atof(v); ++i; }
-        else if (!strcmp(a, "--tune")) { snprintf(c.tune, sizeof(c.tune), "%s", v); ++i; }
         else { fprintf(stderr, "unknown option %s\n", a); return 2; }
     }
     setvbuf(stderr, NULL, _IONBF, 0);

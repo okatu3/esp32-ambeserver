@@ -31,7 +31,8 @@ Arguments:
 
 Environment:
   CPPCHECK_BUILD_DIR   Build/cache directory used by cppcheck
-                       for cross-translation-unit state (default: .cppcheck-build).
+                       for cross-translation-unit state (default: .cppcheck-build;
+                       --strict defaults to a fresh temporary directory).
 USAGE
 }
 
@@ -74,8 +75,27 @@ cppcheck --version
 
 # Detect number of CPU cores for parallel analysis
 NPROC=$(nproc 2> /dev/null || sysctl -n hw.ncpu 2> /dev/null || echo 4)
+# Strict runs (pre-push, preflight, CI) analyze from scratch, as CI does:
+# cppcheck 2.22 does not report some preprocessor errors, such as an #if it
+# cannot evaluate, when it reuses a file's cached analysis, so a strict run on
+# the persistent cache can pass code that CI rejects.
+if [[ $STRICT -eq 1 && -z "${CPPCHECK_BUILD_DIR:-}" ]]; then
+  CPPCHECK_BUILD_DIR=$(mktemp -d "${TMPDIR:-/tmp}/mbelib-cppcheck.XXXXXX")
+  trap 'rm -rf "$CPPCHECK_BUILD_DIR"' EXIT
+fi
 CPPCHECK_BUILD_DIR="${CPPCHECK_BUILD_DIR:-.cppcheck-build}"
 mkdir -p "$CPPCHECK_BUILD_DIR"
+
+# Resolve downloaded or locally supplied headers from the actual CMake build.
+MBE_ANALYSIS_BUILD_DIR="${MBE_ANALYSIS_BUILD_DIR:-build/dev-debug}"
+if [[ ! -f "$MBE_ANALYSIS_BUILD_DIR/CMakeCache.txt" ]]; then
+  cmake -S . -B "$MBE_ANALYSIS_BUILD_DIR" -DCMAKE_BUILD_TYPE=Debug
+fi
+PFFFT_SOURCE_DIR=$(sed -n 's/^MBELIB_PFFFT_SOURCE_DIR:INTERNAL=//p' "$MBE_ANALYSIS_BUILD_DIR/CMakeCache.txt")
+if [[ ! -f "$PFFFT_SOURCE_DIR/include/pffft/pffft.h" ]]; then
+  echo "PFFFT headers missing; reconfigure $MBE_ANALYSIS_BUILD_DIR with CMake." >&2
+  exit 1
+fi
 
 # Build cppcheck arguments
 # Note: cppcheck supports multiple --std flags; it applies the appropriate
@@ -90,7 +110,7 @@ CPPCHECK_ARGS=(
   "-D__has_include(x)=0"
   -I include
   -I src/internal
-  -I src/external/pffft
+  -I "$PFFFT_SOURCE_DIR/include/pffft"
   -j "$NPROC"
   --error-exitcode=1
 )
@@ -112,7 +132,7 @@ if [[ $STRICT -eq 1 ]]; then
     "-D__has_include(x)=0"
     -I include
     -I src/internal
-    -I src/external/pffft
+    -I "$PFFFT_SOURCE_DIR/include/pffft"
     -j "$NPROC"
     --error-exitcode=1
   )
@@ -135,11 +155,13 @@ CPPCHECK_ARGS+=(
   --suppress=toomanyconfigs
   --suppress=checkersReport
   -i src/external
+  -i "$PFFFT_SOURCE_DIR"
+  "--suppress=*:$PFFFT_SOURCE_DIR/*"
 )
 
 # Include generated public headers (version.h) when present.
-if [[ -d build/dev-debug/include ]]; then
-  CPPCHECK_ARGS+=(-I build/dev-debug/include)
+if [[ -d "$MBE_ANALYSIS_BUILD_DIR/include" ]]; then
+  CPPCHECK_ARGS+=(-I "$MBE_ANALYSIS_BUILD_DIR/include")
 fi
 
 LOG_FILE=".cppcheck.local.out"
@@ -148,6 +170,7 @@ FILES=()
 if [[ ${#REQUESTED_FILES[@]} -gt 0 ]]; then
   for f in "${REQUESTED_FILES[@]}"; do
     f="${f#./}"
+    case "$f" in "$PFFFT_SOURCE_DIR"/* | "${PFFFT_SOURCE_DIR#"$ROOT_DIR/"}"/*) continue ;; esac
     case "$f" in
       build/* | src/external/*) continue ;;
     esac
@@ -170,9 +193,9 @@ echo ""
 
 # Select analysis targets.
 CPPCHECK_TARGETS=(src/ include/ fuzz/)
-# The C quality tools are first-party; the OP25 encoder driver (.cc) builds
-# against an external checkout and is compiled by build_op25_encoder.sh.
-for quality_source in tools/quality/mbe_quality_*.c; do
+# The C quality tools (and the TETRA conformance-file decoder) are first-party; the OP25 encoder
+# driver (.cc) builds against an external checkout and is compiled by build_op25_encoder.sh.
+for quality_source in tools/quality/mbe_quality_*.c tools/quality/mbe_tetra_decode.c; do
   if [ -f "$quality_source" ]; then
     CPPCHECK_TARGETS+=("$quality_source")
   fi

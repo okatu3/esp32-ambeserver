@@ -23,6 +23,7 @@
 #include "mbe_adaptive.h"
 #include "mbe_bitpack.h"
 #include "mbe_compiler.h"
+#include "mbe_math.h"
 #include "mbe_repeat.h"
 #include "mbe_result.h"
 #include "mbe_validation.h"
@@ -44,42 +45,6 @@ struct imbe_dct_cache {
 };
 
 static MBE_THREAD_LOCAL struct imbe_dct_cache imbe_cache = {0};
-
-/**
- * @brief Reset IMBE model state after excessive repeat headroom is exceeded.
- *
- * Matches JMBE IMBE behavior where repeat overflow falls back to a default
- * voice model instead of extending repeat/mute indefinitely. Per-frame error
- * metrics and synthesis continuity state are intentionally preserved.
- *
- * @param mp IMBE parameter state to reset.
- */
-static void
-imbe_reset_headroom_defaults(mbe_parms* mp) {
-    if (!mp) {
-        return;
-    }
-
-    mp->swn = 0;
-    mp->tonePhase = 0;
-    /* Match JMBE IMBEModelParameters.copy() overflow path:
-     * setMBEFundamentalFrequency(IMBEFundamentalFrequency.DEFAULT), then rebuild model arrays. */
-    mp->w0 = (float)((4.0 * M_PI) / (134.0 + 39.5));
-    mp->L = (int)(0.9254 * (int)((M_PI / mp->w0) + 0.25));
-    mp->K = 12;
-    mp->gamma = 0.0f;
-
-    for (int l = 0; l <= 56; l++) {
-        mp->Vl[l] = 0;
-        mp->Ml[l] = 1.0f;
-        mp->log2Ml[l] = 0.0f;
-    }
-
-    mp->repeatCount = 0;
-    mp->localEnergy = 75000.0f;
-    mp->amplitudeThreshold = 20480;
-    mp->mutingThreshold = MBE_MUTING_THRESHOLD_IMBE;
-}
 
 /**
  * @brief Initialize or return the thread-local IMBE DCT cache.
@@ -115,10 +80,17 @@ imbe_get_dct_cache(void) {
     return &imbe_cache;
 }
 
+/* The pitch codes DVSI's P25 encoder gives a frame with no voiced band: b0 25
+ * (a period of 32.25 samples, 14 harmonics) for most, and b0 128..183 for the
+ * rest. */
+#define IMBE_UNVOICED_CODES_FIRST 128
+#define IMBE_UNVOICED_CODES_LAST  183
+
 static int
-imbe_decode_fundamental(const char* imbe_d, mbe_parms* cur_mp, int* out_L9) {
+imbe_decode_fundamental(const char* imbe_d, mbe_parms* cur_mp, int* out_b0, int* out_L9) {
     static const unsigned b0_indices[] = {0u, 1u, 2u, 3u, 4u, 5u, 85u, 86u};
     int b0 = mbe_bits_by_index_to_int(imbe_d, b0_indices, sizeof(b0_indices) / sizeof(b0_indices[0]));
+    *out_b0 = b0;
     if (b0 > 207) {
 #ifdef IMBE_DEBUG
         if ((b0 >= 216) && (b0 <= 219)) {
@@ -168,13 +140,27 @@ imbe_read_bit_layout(const char* imbe_d, int L9, char bb[58][12]) {
     }
 }
 
+/*
+ * Reads the band voicing, and marks what it tells DVSI's decoder beyond the
+ * bands themselves (docs/dvsi-parity.md, "Voiced onsets and offsets"):
+ *  - no voiced band, at a pitch code other than the ones DVSI's encoder sends
+ *    only with such frames (IMBE_UNVOICED_CODES_*): the voicing of the frame
+ *    before it lasts to mid-frame;
+ *  - voiced bands, none reaching MBE_VOICING_REACH_HZ: after a frame with no
+ *    voiced band they start in the frame's second half.
+ */
 static void
-imbe_decode_voicing(mbe_parms* cur_mp, char bb[58][12]) {
+imbe_decode_voicing(mbe_parms* cur_mp, int b0, char bb[58][12]) {
+    enum mbe_frame_mark mark = MBE_FRAME_MARK_NONE;
     int j = 1;
     int k = cur_mp->K - 1;
+    int top = 0;
     for (int i = 1; i <= cur_mp->L; i++) {
         /* Cast via unsigned to avoid sign-extension when 'char' is signed */
         cur_mp->Vl[i] = (int)(unsigned char)bb[1][k];
+        if (cur_mp->Vl[i]) {
+            top = i;
+        }
         if (j == 3) {
             j = 1;
             if (k > 0) {
@@ -186,6 +172,14 @@ imbe_decode_voicing(mbe_parms* cur_mp, char bb[58][12]) {
             j++;
         }
     }
+    if (top == 0) {
+        if (b0 < IMBE_UNVOICED_CODES_FIRST || b0 > IMBE_UNVOICED_CODES_LAST) {
+            mark = MBE_FRAME_MARK_PITCH_ABSENT;
+        }
+    } else if ((float)top * cur_mp->w0 < MBE_VOICING_REACH_HZ * ((float)(2.0 * M_PI) / 8000.0f)) {
+        mark = MBE_FRAME_MARK_LATE_ONSET;
+    }
+    mbe_set_frame_mark(cur_mp, mark);
 }
 
 static void
@@ -301,8 +295,8 @@ imbe_update_spectral_amplitudes(mbe_parms* cur_mp, mbe_parms* prev_mp, const flo
 
     float Sum77 = 0;
     for (int l = 1; l <= cur_L; l++) {
-        flokl[l] = ((float)prev_L / (float)cur_L) * (float)l;
-        intkl[l] = (int)(flokl[l]);
+        flokl[l] = mbe_prediction_position(prev_L, cur_L, l);
+        intkl[l] = (int)flokl[l];
         if (intkl[l] < 0) {
             intkl[l] = 0;
         } else if (intkl[l] > MBE_MAX_HARMONIC_BANDS) {
@@ -579,6 +573,7 @@ mbe_eccImbe7200x4400Data(char imbe_fr[8][23], char* imbe_d) {
 int
 mbe_decodeImbe4400Parms(const char* imbe_d, mbe_parms* cur_mp, mbe_parms* prev_mp) {
 
+    int b0;
     int L9;
     float Cik[7][11] = {{0.0f}}, Tl[57] = {0.0f}, Gm[7], Ri[7];
     char bb[58][12];
@@ -592,7 +587,7 @@ mbe_decodeImbe4400Parms(const char* imbe_d, mbe_parms* cur_mp, mbe_parms* prev_m
         return ret;
     }
 
-    if (imbe_decode_fundamental(imbe_d, cur_mp, &L9) != 0) {
+    if (imbe_decode_fundamental(imbe_d, cur_mp, &b0, &L9) != 0) {
         return 1;
     }
 
@@ -600,7 +595,7 @@ mbe_decodeImbe4400Parms(const char* imbe_d, mbe_parms* cur_mp, mbe_parms* prev_m
     imbe_read_bit_layout(imbe_d, L9, bb);
 
     // Vl
-    imbe_decode_voicing(cur_mp, bb);
+    imbe_decode_voicing(cur_mp, b0, bb);
 
     imbe_decode_gains(bb, L9, Gm);
 
@@ -649,13 +644,13 @@ mbe_demodulateImbe7200x4400Data(char imbe[8][23]) {
     k = 1;
     for (i = 1; i < 4; i++) {
         for (j = 22; j >= 0; j--) {
-            imbe[i][j] = ((imbe[i][j]) ^ pr[k]);
+            imbe[i][j] = imbe[i][j] ^ pr[k];
             k++;
         }
     }
     for (i = 4; i < 7; i++) {
         for (j = 14; j >= 0; j--) {
-            imbe[i][j] = ((imbe[i][j]) ^ pr[k]);
+            imbe[i][j] = imbe[i][j] ^ pr[k];
             k++;
         }
     }
@@ -803,7 +798,7 @@ imbe4400_repeat_required(int bad, int total_errors, int c0_errors, int c0_errors
         return 1;
     }
     if (c0_errors_valid) {
-        /* JMBE IMBE repeat criteria when C0 errors are available from frame decode. */
+        /* TIA-102.BABA 7.7 equations 97-98 repeat criteria when C0 errors are available from frame decode. */
         return ((c0_errors >= 2) && ((float)total_errors >= repeat_threshold));
     }
 
@@ -820,8 +815,8 @@ imbe4400_apply_repeat_decision(int repeat_required, mbe_process_result* result, 
     }
 
     if (prev_mp->repeatCount > (MBE_MAX_FRAME_REPEATS - 1)) {
-        /* JMBE IMBE headroom behavior: reset to default model after prolonged repeats. */
-        imbe_reset_headroom_defaults(cur_mp);
+        /* Library repeat-headroom policy: reset to default model after prolonged repeats. */
+        mbe_resetImbeModel(cur_mp);
     } else {
         /* Repeat the previous model; this frame's error accounting and noise state continue. */
         mbe_repeat_load_model(cur_mp, prev_mp);
@@ -830,7 +825,7 @@ imbe4400_apply_repeat_decision(int repeat_required, mbe_process_result* result, 
     mbe_result_set_flag(result, MBE_PROCESS_FLAG_REPEAT);
 }
 
-/* P25 mutes with the TIA-102.BABA 7.8 noise; ProVoice, not a TIA-102 codec, keeps JMBE's comfort noise. */
+/* P25 mutes with the TIA-102.BABA 7.8 noise; ProVoice, not a TIA-102 codec, keeps library comfort noise. */
 static enum mbe_mute_noise
 imbe4400_mute_noise(const mbe_process_result* result) {
     const int provoice = result && ((result->flags & MBE_PROCESS_FLAG_PROVOICE) != 0u);
@@ -843,8 +838,11 @@ imbe4400_synthesize_frame(float* aout_buf, mbe_process_result* result, enum mbe_
     int frame_muted = mbe_isMaxFrameRepeat(cur_mp) || mbe_requiresMuting(cur_mp);
 
     mbe_moveMbeParms(cur_mp, prev_mp);
-    float pre_enh_rm0 = mbe_spectralAmpEnhanceWithRm0(cur_mp);
-    mbe_synthesizeSpeechWithPreEnhRm0f(aout_buf, cur_mp, prev_mp_enhanced, pre_enh_rm0, mute_noise);
+    float pre_enh_rm0 = mbe_spectralAmpEnhanceWithRm0(cur_mp, MBE_HIGH_BAND_GAIN_IMBE);
+    /* As DVSI's P25 decoder, without eq 116's scaling; ProVoice, which plays
+     * through the same path, likewise. */
+    mbe_synthesizeSpeechWithPreEnhRm0f(aout_buf, cur_mp, prev_mp_enhanced, pre_enh_rm0, mute_noise,
+                                       MBE_VOICED_SYNTHESIS_DVSI, MBE_AMPLITUDE_LIMIT_NONE);
 
     if (frame_muted) {
         mbe_result_set_flag(result, MBE_PROCESS_FLAG_MUTE);

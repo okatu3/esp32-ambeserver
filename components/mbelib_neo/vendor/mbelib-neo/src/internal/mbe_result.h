@@ -7,11 +7,13 @@
 #define MBELIB_NEO_INTERNAL_MBE_RESULT_H
 
 #include <stddef.h>
+#include <stdint.h>
 #include "mbe_validation.h"
 #include "mbelib-neo/mbelib.h"
 
 #define MBE_RESULT_CONTEXT_FLAGS                                                                                       \
-    (MBE_PROCESS_FLAG_SOFT_INPUT | MBE_PROCESS_FLAG_C0_VALID | MBE_PROCESS_FLAG_C4_VALID | MBE_PROCESS_FLAG_PROVOICE)
+    (MBE_PROCESS_FLAG_SOFT_INPUT | MBE_PROCESS_FLAG_C0_VALID | MBE_PROCESS_FLAG_C4_VALID | MBE_PROCESS_FLAG_PROVOICE   \
+     | MBE_PROCESS_FLAG_C0_UNCORRECTABLE)
 #define MBE_RESULT_STATUS_FLAGS                                                                                        \
     (MBE_PROCESS_FLAG_TONE | MBE_PROCESS_FLAG_ERASURE | MBE_PROCESS_FLAG_REPEAT | MBE_PROCESS_FLAG_MUTE                \
      | MBE_PROCESS_FLAG_SILENCE)
@@ -22,12 +24,44 @@ mbe_validate_bits(const char* bits, size_t count) {
     if (!bits) {
         return MBE_STATUS_INVALID_ARGUMENT;
     }
+#if defined(MBELIB_ENABLE_SIMD)
+    /* An OR reduction lets the compiler check whole vectors without a branch
+     * per bit. Any bit outside the least significant bit makes the input bad. */
+    unsigned char combined = 0;
+    for (size_t i = 0u; i < count; ++i) {
+        combined |= (unsigned char)bits[i];
+    }
+    return combined > 1u ? MBE_STATUS_INVALID_BITS : 0;
+#else
     for (size_t i = 0u; i < count; ++i) {
         if (bits[i] != 0 && bits[i] != 1) {
             return MBE_STATUS_INVALID_BITS;
         }
     }
     return 0;
+#endif
+}
+
+/** mbe_validate_bits() for byte arrays (one 0/1 byte per bit), as the TETRA decoder takes them. */
+static inline int
+mbe_validate_bits_u8(const uint8_t* bits, size_t count) {
+    if (!bits) {
+        return MBE_STATUS_INVALID_ARGUMENT;
+    }
+#if defined(MBELIB_ENABLE_SIMD)
+    uint8_t combined = 0;
+    for (size_t i = 0u; i < count; ++i) {
+        combined |= bits[i];
+    }
+    return combined > 1u ? MBE_STATUS_INVALID_BITS : 0;
+#else
+    for (size_t i = 0u; i < count; ++i) {
+        if (bits[i] > 1u) {
+            return MBE_STATUS_INVALID_BITS;
+        }
+    }
+    return 0;
+#endif
 }
 
 static inline int
@@ -35,12 +69,20 @@ mbe_validate_soft_bits(const mbe_soft_bit* bits, size_t count) {
     if (!bits) {
         return MBE_STATUS_INVALID_ARGUMENT;
     }
+#if defined(MBELIB_ENABLE_SIMD)
+    unsigned char combined = 0;
+    for (size_t i = 0u; i < count; ++i) {
+        combined |= bits[i].bit;
+    }
+    return combined > 1u ? MBE_STATUS_INVALID_BITS : 0;
+#else
     for (size_t i = 0u; i < count; ++i) {
         if (bits[i].bit > 1u) {
             return MBE_STATUS_INVALID_BITS;
         }
     }
     return 0;
+#endif
 }
 
 static inline int

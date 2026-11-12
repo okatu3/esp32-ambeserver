@@ -73,27 +73,10 @@ menu "AMBE3000 compat firmware"
         depends on AMBE_CLI_UART
         default 115200
 
-    config AMBE_NOISE_GATE
-        bool "Noise gate in front of the AMBE encoder"
-        default y
-        help
-            mbelib-neo has no noise suppression: background noise is encoded as voice and is heard as a
-            buzzing/warbling tone between words. The gate follows the noise floor and encodes silence
-            unless the input is clearly (+6 dB) above it.
-
     config AMBE_BOOT_DIAG
         bool "Print boot diagnostics straight to UART0 (ROM console)"
         default n
         help
             Debug aid. Never enable with the UART transport: the text would corrupt the binary protocol stream.
-
-    config AMBE_BENCH_LOG
-        bool "Log encode/decode time per frame (to the console, never to the protocol link)"
-        default n
-
-    config AMBE_BENCH_INTERVAL
-        int "Frames between benchmark log lines"
-        depends on AMBE_BENCH_LOG
-        default 100
 
 endmenu
