@@ -45,3 +45,4 @@ recordings/*.txt
 recordings/*.log
 build_dstar_pc/
 build_ysf_pc/
+build_m17_pc/
