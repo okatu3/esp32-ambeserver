@@ -40,6 +40,8 @@ static const char *TAG = "m17";
 #define BLK        480          /* 10 ms at 48 kHz */
 #define BLK8       80           /* 10 ms at 8 kHz */
 #define KEY_PTT    36           /* KEY1 of the audio kit, active low */
+/* the key GPIOs of the ESP32-A1S audio kit (KEY1..KEY6 on the v2.2 board; versions differ), for "keys" */
+static const int KEY_PINS[6] = { 36, 13, 19, 23, 18, 5 };
 /* I2S words and codec channels, measured with a stereo cable from PHONE to LINE IN (2026-11-14, same on every
  * boot): the ESP32 swaps the two 16-bit words of a stereo frame both ways, so output word 0 -> right DAC,
  * word 1 -> left DAC; input word 0 <- left ADC, word 1 <- right ADC. The radio uses the tips only (a tip always
@@ -188,7 +190,7 @@ typedef struct {
 
 static QueueHandle_t s_frames;
 static m17_demod_t s_demod;
-static volatile bool s_ptt_req, s_tx_active, s_dig_loop;
+static volatile bool s_ptt_req, s_tx_active, s_dig_loop, s_tx_tone;
 static volatile int s_diag_ch;                    /* 0 off, 1 tone on left, 2 tone on right */
 static int16_t *s_cap_buf;                        /* "cap": line-in samples for the PC (PSRAM) */
 static volatile uint32_t s_cap_n, s_cap_len;
@@ -308,10 +310,11 @@ static uint16_t s_fn;
 static int s_tx_test_frames = -1;                 /* tx N: frames left, -1 = PTT mode */
 static uint8_t s_tx_hist[64][16];                 /* payloads sent, by fn % 64, for the loopback compare */
 static uint32_t s_tx_frames_total;
+static int64_t s_tx_end_us;                       /* when our last transmission ended */
 static volatile uint32_t s_enc_us_max;            /* longest pair of Codec 2 encodes (40 ms of voice) */
 
 static struct {
-    bool active, lsf_ok, voice1600;
+    bool active, lsf_ok, voice1600, self;   /* self: started during our own transmission (loopback) */
     char src[10], dst[10];
     uint16_t type;
     uint32_t frames, golay_err, bad_lich, cmp_frames, cmp_bad, cmp_bits;
@@ -381,6 +384,7 @@ static void tx_finish(void)
     m17_rf_eot(sym);
     tx_symbols(sym, M17_SYMS_PER_FRAME);
     s_tx_active = false;
+    s_tx_end_us = esp_timer_get_time();
     printf("    end of TX: %u frames (%.2f s)\n", (unsigned)s_fn, s_fn * 0.04);
 }
 
@@ -421,6 +425,7 @@ static void rx_frame(const frame_msg_t *m)
             rx_end(" (new LSF)");
             memset(&R, 0, sizeof(R));
             R.active = R.lsf_ok = true;
+            R.self = s_tx_active || esp_timer_get_time() - s_tx_end_us < 500000;
             R.t0 = esp_timer_get_time();
             m17_decode_call(l, R.dst);
             m17_decode_call(l + 6, R.src);
@@ -452,7 +457,7 @@ static void rx_frame(const frame_msg_t *m)
     if (in->evm > R.evm_max) {
         R.evm_max = in->evm;
     }
-    if (s_tx_active || s_tx_test_frames >= 0 || s_tx_frames_total) {   /* our own frames coming back? */
+    if (R.self) {                                 /* our own frames coming back (loopback)? */
         if (s_tx_frames_total && R.lsf_ok && !strcmp(R.src, s_call)) {
             int be = 0;
             for (int i = 0; i < 16; ++i) {
@@ -492,6 +497,13 @@ static void codec_task(void *arg)
         if (s_tx_active) {
             while (ring_count(&s_mic8) >= 320 && (s_ptt_req || key || s_tx_test_frames > 0)) {
                 ring_get(&s_mic8, pcm, 320);
+                if (s_tx_tone && s_tx_test_frames > 0) {        /* "tx N tone": 600 Hz, 1 s on / 1 s off */
+                    static uint32_t ph;
+                    for (int i = 0; i < 320; ++i, ++ph) {
+                        bool on = (ph / 8000) % 2 == 0;
+                        pcm[i] = on ? (int16_t)(8000.0f * sinf(2.0f * (float)M_PI * 600.0f * (float)ph / 8000.0f)) : 0;
+                    }
+                }
                 bool last = s_tx_test_frames == 1;
                 tx_frame(pcm, last);
                 if (s_tx_test_frames > 0 && --s_tx_test_frames == 0) {
@@ -499,6 +511,7 @@ static void codec_task(void *arg)
                     m17_rf_eot(sym);
                     tx_symbols(sym, M17_SYMS_PER_FRAME);
                     s_tx_active = false;
+                    s_tx_end_us = esp_timer_get_time();
                     s_tx_test_frames = -1;
                     printf("    end of TX test: %u frames\n", (unsigned)s_fn);
                 }
@@ -543,6 +556,7 @@ static void console_task(void *arg)
         } else if (!strncmp(line, "tx ", 3)) {
             int secs = atoi(line + 3);
             if (secs > 0 && secs < 300 && !s_tx_active) {
+                s_tx_tone = strstr(line + 3, "tone") != NULL;
                 s_tx_test_frames = secs * 25;
             }
         } else if (!strncmp(line, "c ", 2)) {
@@ -611,6 +625,28 @@ static void console_task(void *arg)
                 puts(hex);
             }
             printf("CAP END\n");
+        } else if (!strcmp(line, "keys")) {
+            /* 15 s: print the key GPIOs whenever one changes (press the keys one by one) */
+            for (int i = 0; i < 6; ++i) {
+                gpio_config_t k = { .pin_bit_mask = 1ULL << KEY_PINS[i], .mode = GPIO_MODE_INPUT,
+                                    .pull_up_en = KEY_PINS[i] < 34 ? GPIO_PULLUP_ENABLE : GPIO_PULLUP_DISABLE };
+                gpio_config(&k);
+            }
+            int last = -1;
+            printf("keys: press KEY1..KEY6 one at a time (15 s)\n");
+            for (int t = 0; t < 15 * 50; ++t) {
+                int v = 0;
+                for (int i = 0; i < 6; ++i) {
+                    v |= gpio_get_level(KEY_PINS[i]) << i;
+                }
+                if (v != last) {
+                    printf("keys: GPIO36=%d 13=%d 19=%d 23=%d 18=%d 5=%d\n", v & 1, (v >> 1) & 1, (v >> 2) & 1,
+                           (v >> 3) & 1, (v >> 4) & 1, (v >> 5) & 1);
+                    last = v;
+                }
+                vTaskDelay(pdMS_TO_TICKS(20));
+            }
+            printf("keys: done\n");
         } else if (!strcmp(line, "dl")) {
             s_dig_loop = !s_dig_loop;
             printf("digital loopback %s (demodulator input = %s)\n", s_dig_loop ? "on" : "off",
@@ -629,7 +665,7 @@ static void console_task(void *arg)
         } else if (!strcmp(line, "s")) {
             status();
         } else if (line[0]) {
-            printf("commands: t | tx N | c CALL | s | lvl DB | inv | mic DB | vol N | dl (digital loopback)\n");
+            printf("commands: t | tx N [tone] | c CALL | s | lvl DB | inv | mic DB | vol N | dl | diag | cap S [tx] | keys\n");
         }
     }
 }
