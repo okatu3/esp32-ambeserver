@@ -46,3 +46,7 @@ recordings/*.log
 build_dstar_pc/
 build_ysf_pc/
 build_m17_pc/
+m17_modem/esp32/build/
+m17_modem/esp32/sdkconfig
+m17_modem/esp32/sdkconfig.old
+build_m17_modem_pc/
