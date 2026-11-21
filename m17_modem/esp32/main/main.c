@@ -10,6 +10,8 @@
  *   lvl DB       TX level of +-3 symbols, dBFS (default -10)    inv   invert the TX polarity
  *   mic DB       mic gain 0..24 dB            vol N    voice volume 0..33 (30 = 0 dB)
  *   rxg DB       radio input (LINE IN) gain, 0..24 dB in 3 dB steps (kept)
+ *   mute V E     do not play a received voice frame whose Viterbi metric (bits) is above V or EVM above E
+ *                (kept; "mute 0" plays everything)       qlog  print the quality of every received frame
  * Front panel (ui.c): a menu for a rotary encoder and a 21 x 8 character screen; until they are fitted, the serial
  * console drives it: r / l (turn), p (push), b (long push), "ui" prints the screen, "ui auto" on every change.
  * Tasks: audio (core 0: I2S, resampling, modulator output, demodulator), codec (core 1: Codec 2, framing), ui. */
@@ -66,6 +68,9 @@ static float s_tx_dbfs = -10.0f;
 static bool s_tx_invert;
 static int s_mic_db = 24, s_vol = 30;
 static int s_rx_db;                               /* radio input gain (LINE IN), 0..24 dB */
+static int s_mute_vit = 40;                       /* bad-frame mute: Viterbi metric in bits, 0 = off */
+static float s_mute_evm = 0.5f;                   /* bad-frame mute: EVM */
+static bool s_qlog;                               /* print every received frame's quality */
 static int s_can;                                 /* channel access number 0..15 (in the LSF type) */
 static ui_mode_t s_mode = UI_MODE_DIRECT;
 static char s_refl[256] = "M17-M17";              /* stored reflectors, comma separated */
@@ -86,6 +91,12 @@ static void settings_load(void)
         }
         if (nvs_get_i32(h, "rxg", &v) == ESP_OK && v >= 0 && v <= 24) {
             s_rx_db = (int)v;
+        }
+        if (nvs_get_i32(h, "mutev", &v) == ESP_OK && v >= 0 && v <= 300) {
+            s_mute_vit = (int)v;
+        }
+        if (nvs_get_i32(h, "mutee", &v) == ESP_OK && v > 0 && v <= 2000) {
+            s_mute_evm = (float)v / 1000.0f;
         }
         if (nvs_get_i32(h, "vol", &v) == ESP_OK) {
             s_vol = (int)v;
@@ -112,6 +123,8 @@ static void settings_save(void)
         nvs_set_i32(h, "lvl10", (int32_t)(s_tx_dbfs * 10.0f));
         nvs_set_i32(h, "mic", s_mic_db);
         nvs_set_i32(h, "vol", s_vol);
+        nvs_set_i32(h, "mutev", s_mute_vit);
+        nvs_set_i32(h, "mutee", (int32_t)(s_mute_evm * 1000.0f + 0.5f));
         nvs_set_i32(h, "rxg", s_rx_db);
         nvs_set_i32(h, "can", s_can);
         nvs_set_i32(h, "mode", (int32_t)s_mode);
@@ -377,6 +390,7 @@ static struct {
     char src[10], dst[10];
     uint16_t type;
     uint32_t frames, golay_err, bad_lich, cmp_frames, cmp_bad, cmp_bits;
+    uint32_t muted, bad_run;                 /* frames not played (bad), bad frames in a row */
     double cost;
     float evm_max;
     int64_t t0;
@@ -504,9 +518,9 @@ static void rx_end(const char *why)
     }
     R.active = false;
     float secs = R.frames * 0.04f;
-    printf("    end of RX%s: %.2f s, %u frames, avg Viterbi %.1f bits, Golay fixes %u, bad LICH %u, worst EVM %.3f\n", why,
-           secs, (unsigned)R.frames, R.frames ? R.cost / R.frames / 65535.0 : 0, (unsigned)R.golay_err,
-           (unsigned)R.bad_lich, R.evm_max);
+    printf("    end of RX%s: %.2f s, %u frames, avg Viterbi %.1f bits, Golay fixes %u, bad LICH %u, worst EVM %.3f, "
+           "muted %u\n", why, secs, (unsigned)R.frames, R.frames ? R.cost / R.frames / 65535.0 : 0,
+           (unsigned)R.golay_err, (unsigned)R.bad_lich, R.evm_max, (unsigned)R.muted);
     if (R.cmp_frames) {
         printf("    loopback compare: %u frames, %u differ, %u bit errors -> %s\n", (unsigned)R.cmp_frames,
                (unsigned)R.cmp_bad, (unsigned)R.cmp_bits, R.cmp_bad ? "NG" : "OK (bit-exact)");
@@ -581,12 +595,30 @@ static void rx_frame(const frame_msg_t *m)
             R.cmp_bits += (uint32_t)be;
         }
     }
+    /* bad-frame mute: voice bits have no check, so a frame the FEC could not clean up plays as a loud chirp.
+     * A bad frame is not decoded: the first one repeats the last good 40 ms at half level, later ones are silence. */
+    static int16_t last[320];
     int16_t pcm[320];
-    if (R.voice1600) {
-        codec2_decode(s_dec16, pcm, s.payload);
+    const float vb = (float)s.viterbi_cost / 65535.0f;
+    const bool bad = s_mute_vit > 0 && (vb > (float)s_mute_vit || in->evm > s_mute_evm);
+    if (s_qlog) {
+        printf("q fn %u viterbi %.1f evm %.3f%s\n", (unsigned)s.fn, vb, in->evm, bad ? " MUTED" : "");
+    }
+    if (bad) {
+        R.muted++;
+        for (int i = 0; i < 320; ++i) {
+            pcm[i] = R.bad_run == 0 ? (int16_t)(last[i] / 2) : 0;
+        }
+        R.bad_run++;
     } else {
-        codec2_decode(s_dec32, pcm, s.payload);
-        codec2_decode(s_dec32, pcm + 160, s.payload + 8);
+        if (R.voice1600) {
+            codec2_decode(s_dec16, pcm, s.payload);
+        } else {
+            codec2_decode(s_dec32, pcm, s.payload);
+            codec2_decode(s_dec32, pcm + 160, s.payload + 8);
+        }
+        memcpy(last, pcm, sizeof(last));
+        R.bad_run = 0;
     }
     ring_put(&s_spk8, pcm, 320);
     if (s.last) {
@@ -814,6 +846,11 @@ static void status(void)
     printf("destination %s%s, relay %s answers %s, reflectors %s\n", s_dst, s_dst_once ? " (next only)" : "",
            s_relay_call[0] ? s_relay_call : "(not learned)", s_relay_state[0] ? s_relay_state : "-", s_refl);
     printf("radio input: LINE IN tip (RIN2), gain %d dB; board mic LIN1\n", s_rx_db);
+    if (s_mute_vit > 0) {
+        printf("bad-frame mute: Viterbi above %d bits or EVM above %.2f\n", s_mute_vit, s_mute_evm);
+    } else {
+        printf("bad-frame mute: off\n");
+    }
     printf("mic %.1f dBFS, line in %.1f dBFS, TX %s, RX %s, polarity learned %+d, frames dropped %u\n", s_mic_dbfs,
            s_line_dbfs, s_tx_active ? "on" : "off", R.active ? "on" : "off", s_demod.polarity,
            (unsigned)s_frames_dropped);
@@ -959,6 +996,23 @@ static void console_task(void *arg)
         } else if (!strncmp(line, "mic ", 4)) {
             app_set_mic(atoi(line + 4));
             printf("mic gain %d dB\n", s_mic_db);
+        } else if (!strncmp(line, "mute ", 5)) {
+            int v = 0;
+            float e = s_mute_evm;
+            int k = sscanf(line + 5, "%d %f", &v, &e);
+            if (k >= 1 && v >= 0 && v <= 300 && e > 0 && e <= 2) {
+                s_mute_vit = v;
+                s_mute_evm = e;
+                settings_save();
+            }
+            if (s_mute_vit > 0) {
+                printf("bad-frame mute: Viterbi above %d bits or EVM above %.2f (saved)\n", s_mute_vit, s_mute_evm);
+            } else {
+                printf("bad-frame mute: off (saved)\n");
+            }
+        } else if (!strcmp(line, "qlog")) {
+            s_qlog = !s_qlog;
+            printf("frame quality log %s\n", s_qlog ? "on" : "off");
         } else if (!strncmp(line, "vol ", 4)) {
             app_set_vol(atoi(line + 4));
             printf("volume %d\n", s_vol);
@@ -1007,7 +1061,7 @@ static void console_task(void *arg)
             settings_save();
             printf("relay forgotten: the next answer to a command teaches it again\n");
         } else if (line[0]) {
-            printf("commands: t | tx N [tone] | c CALL | s | lvl DB | inv | mic DB | vol N | rxg DB | adc | dl | diag | cap S [tx] | keys\n"
+            printf("commands: t | tx N [tone] | c CALL | s | lvl DB | inv | mic DB | vol N | rxg DB | mute V E | qlog | adc | dl | diag | cap S [tx] | keys\n"
                    "panel:    r l p b (turn right/left, push, long push) | ui | ui auto | dst CALL | refl [add|del NAME]\n"
                    "          | relay forget\n");
         }

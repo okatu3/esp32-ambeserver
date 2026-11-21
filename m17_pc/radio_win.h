@@ -43,6 +43,12 @@ typedef struct {
     float tx_eq_hp_hz;                     /* high-pass before it (25): the radio drops the very lows anyway */
     float tx_eq_gain_db;                   /* after it (-2): the equalizer lifts the lows and 3.2 kHz */
     char rx_eq[260];                       /* receive (rx_if): after the discriminator (empty: none) */
+    /* bad-frame mute: voice bits carry no check, so a frame the FEC could not clean up plays as a loud chirp.
+     * A received frame whose Viterbi metric (bits) is above mute_viterbi or whose EVM is above mute_evm is
+     * replaced by Codec 2 silence (also when relayed). 2026-11-22, IC-705 -> IC-7100 DATA port -> A1S: 35 / 0.5
+     * silenced 7 % of the frames and every chirp. mute_viterbi 0 = off. */
+    float mute_viterbi;
+    float mute_evm;
 } radio_cfg_t;
 
 /* IC-705 over USB: CI-V A4 115200, IF receive, precompensation with the values measured on 2026-11-18 (FM-D,

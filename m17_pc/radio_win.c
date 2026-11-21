@@ -92,6 +92,8 @@ void radio_default_cfg(radio_cfg_t *c)
     c->loop_limit = 1.5f;
     c->tx_eq_hp_hz = 25.0f;
     c->tx_eq_gain_db = -2.0f;
+    c->mute_viterbi = 35.0f;
+    c->mute_evm = 0.5f;
 }
 
 void radio_cfg_ic705(radio_cfg_t *c)

@@ -748,6 +748,7 @@ static struct {
     unsigned frames;
     double evm_sum;
     float evm_max;
+    unsigned muted;                       /* bad frames replaced by silence (mute_viterbi / mute_evm) */
 } RS;
 
 static struct {
@@ -786,7 +787,8 @@ static void radio_events(double t)
                 rx_finish(e->signal_lost ? " (signal lost)" : "");
             }
             if (RS.frames) {
-                logf_("    RF: %u frames, EVM avg %.3f max %.3f", RS.frames, RS.evm_sum / RS.frames, RS.evm_max);
+                logf_("    RF: %u frames, EVM avg %.3f max %.3f, muted %u", RS.frames, RS.evm_sum / RS.frames,
+                      RS.evm_max, RS.muted);
                 if (s_cfg.rc.rx_if) {
                     logf_("    IF: frequency offset %+.0f Hz", radio_stats(s_radio)->if_offset_hz);
                 }
@@ -841,6 +843,12 @@ static void radio_events(double t)
         k.s.fn = e->s.fn;
         k.s.last = e->s.last;
         memcpy(k.s.payload, e->s.payload, 16);
+        if (s_cfg.rc.mute_viterbi > 0 && type == M17_TYPE_V3200 &&
+            ((float)e->s.viterbi_cost / 65535.0f > s_cfg.rc.mute_viterbi || e->evm > s_cfg.rc.mute_evm)) {
+            memcpy(k.s.payload, s_sil3200, 8);            /* bad frame: silence instead of a chirp */
+            memcpy(k.s.payload + 8, s_sil3200, 8);
+            RS.muted++;
+        }
         RS.frames++;
         RS.evm_sum += e->evm;
         RS.evm_max = e->evm > RS.evm_max ? e->evm : RS.evm_max;

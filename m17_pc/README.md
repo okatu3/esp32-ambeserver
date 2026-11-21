@@ -128,6 +128,9 @@ IC-705 には 9600bps 用の DATA 端子がありません。USB の音声だけ
 * 無線機の設定：モード FM-D、DATA MOD＝USB、USB AF/IF Output の Output Select＝IF。PTT は CI-V（アドレス A4、USB の COM ポート、115200）。
 * 画面では「無線機の設定…」の「DATA 端子のない無線機を USB でつなぐ（IC-705）」。`m17_pc.ini` の `[radio]` は
   `usb_radio`・`pre_floor_hz`・`pre_gain_db`・`radio_hp_hz`・`radio_hp_order`・`radio_preemph_us`。
+* **悪いフレームの消音**（2026-11-22）：M17 の声のビットには検査がないので、誤り訂正で直しきれなかったフレームは「キュッ」と大きく鳴る。
+  無線機から受けたフレームの Viterbi（ビット換算）が `mute_viterbi` を超えるか、EVM が `mute_evm_pct`/100 を超えたら、Codec 2 の無音に置き換える
+  （中継で送る声も同じ）。既定 35・50、`mute_viterbi=0` で無効。m17_cli は `--mute 35 0.5`。受信の終わりのログに `muted N`。
 
 ```
 build_m17_pc\m17_cli.exe radio JA1TEST --ic705 --rdev "USB Audio CODEC" --ptt COM7:civ                (IC-705)

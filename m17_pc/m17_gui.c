@@ -538,6 +538,8 @@ static void radio_cfg_from_ini(radio_cfg_t *c)
     c->rx_if = c->tx_pre = rini(L"usb_radio", 0) != 0;
     c->pre_floor_hz = (float)rini(L"pre_floor_hz", 50);
     c->pre_gain_db = (float)rini(L"pre_gain_db", 30);
+    c->mute_viterbi = (float)rini(L"mute_viterbi", 35);      /* bad-frame mute; 0 = off */
+    c->mute_evm = (float)rini(L"mute_evm_pct", 50) / 100.0f;
     /* defaults: the IC-705 FM-D path measured with taikou-test1-1 on 2026-11-18 */
     c->pre_radio.hp_hz = rini(L"radio_hp_hz", 110);
     c->pre_radio.hp_order = rini(L"radio_hp_order", 2);

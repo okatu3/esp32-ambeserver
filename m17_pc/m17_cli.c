@@ -25,6 +25,7 @@
  *     --loop-radio       with --loop: through a model of that radio (--loop-limit X, x the +3 symbol, 1.5)
  *     --tx-eq FILE       transmit equalizer learned with taikou-test1-1 (eq_A_tx.txt; --tx-eq-hp 25, --tx-eq-gain -2)
  *     --rx-eq FILE       receive equalizer (eq_A.txt), after the IF discriminator
+ *     --mute V E         replace a received frame with Viterbi metric > V bits or EVM > E by silence (35 0.5; 0 = off)
  *     (--ic705 now sets the measured IC-705 FM-D values: HP 110 Hz order 2, pre-emphasis 5000 us, --tx-level -47.5,
  *      --pre-gain 30; options after --ic705 override them)
  *   m17_cli HOST CALLSIGN --relay [radio options]    (relay: the radio and a reflector at the same time)
@@ -187,6 +188,7 @@ int main(int argc, char **argv)
         else if (!strcmp(a, "--tx-eq-gain")) { c.rc.tx_eq_gain_db = (float)atof(v); ++i; }
         else if (!strcmp(a, "--tx-eq-hp")) { c.rc.tx_eq_hp_hz = (float)atof(v); ++i; }
         else if (!strcmp(a, "--rx-eq")) { snprintf(c.rc.rx_eq, sizeof(c.rc.rx_eq), "%s", v); ++i; }
+        else if (!strcmp(a, "--mute") && i + 2 < argc) { c.rc.mute_viterbi = (float)atof(v); c.rc.mute_evm = (float)atof(argv[i + 2]); i += 2; }
         else if (!strcmp(a, "--loop-radio")) { c.rc.loop_radio = true; }
         else if (!strcmp(a, "--loop-limit")) { c.rc.loop_limit = (float)atof(v); ++i; }
         else if (!strcmp(a, "--relay")) { c.radio = c.gateway = true; }
