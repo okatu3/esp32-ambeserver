@@ -18,9 +18,8 @@
 #define ES8388_ADDR   0x10
 #define AC101_ADDR    0x1A
 
-/* ADCCONTROL2: LIN1/RIN1 = board mics, LIN2/RIN2 = line-in jack; SPLIT = left ADC from LIN2 (line), right ADC
- * from RIN1 (mic) */
-typedef enum { ES_IN_MIC = 0x00, ES_IN_LINE = 0x50, ES_IN_SPLIT = 0x40 } es_input_t;
+/* ADCCONTROL2: MIC = LIN1/RIN1, LINE = LIN2/RIN2, SPLIT = LIN1 (board mic) / RIN2 (LINE IN tip on the A1S) */
+typedef enum { ES_IN_MIC = 0x00, ES_IN_LINE = 0x50, ES_IN_SPLIT = 0x10 } es_input_t;
 
 esp_err_t es_i2c_init(void);
 int es_i2c_scan(uint8_t *found, int max);            /* addresses that answer */

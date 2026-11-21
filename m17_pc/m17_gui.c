@@ -605,7 +605,9 @@ static void rd_devices(HWND cb, bool input, int cur)
             SendMessageW(cb, CB_ADDSTRING, 0, (LPARAM)w);
         }
     }
-    SendMessageW(cb, CB_SETCURSEL, (WPARAM)(cur == RADIO_DEV_LOOP ? 1 : cur + 1), 0);
+    /* list: 0 = default, 1 = loopback, 2.. = devices 0.. (the inverse of rd_device) */
+    int sel = cur == RADIO_DEV_LOOP ? 1 : (cur < 0 || cur >= n ? 0 : cur + 2);
+    SendMessageW(cb, CB_SETCURSEL, (WPARAM)sel, 0);
 }
 
 static int rd_device(HWND cb)

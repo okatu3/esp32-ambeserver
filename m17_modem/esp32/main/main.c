@@ -1,7 +1,7 @@
 /* m17_modem on the ESP32-A1S audio kit (ES8388): an M17 voice modem for an FM radio's data port.
  *
- *   board mic (right ADC, RIN1) -> 8 kHz -> Codec 2 3200 -> M17 frames -> 4FSK 48 kHz -> left DAC (LOUT1 = PHONE tip)
- *   LINE IN tip (left ADC, LIN2) -> M17 demodulator -> frames -> Codec 2 -> 8 kHz -> right DAC (PHONE ring, speaker right)
+ *   board mic (left ADC, LIN1) -> 8 kHz -> Codec 2 3200 -> M17 frames -> 4FSK 48 kHz -> left DAC (LOUT1 = PHONE tip)
+ *   LINE IN tip (right ADC, RIN2) -> M17 demodulator -> frames -> Codec 2 -> 8 kHz -> right DAC (PHONE ring, speaker right)
  *
  * Transmit and receive run at the same time: with a cable from the headphone jack to the line-in jack the board hears
  * its own transmission (loopback test). PTT: KEY1 (GPIO36, hold) or the serial command "t". Serial commands (115200):
@@ -9,6 +9,7 @@
  *   c CALL       set the callsign (kept)      s        status
  *   lvl DB       TX level of +-3 symbols, dBFS (default -10)    inv   invert the TX polarity
  *   mic DB       mic gain 0..24 dB            vol N    voice volume 0..33 (30 = 0 dB)
+ *   rxg DB       radio input (LINE IN) gain, 0..24 dB in 3 dB steps (kept)
  * Front panel (ui.c): a menu for a rotary encoder and a 21 x 8 character screen; until they are fitted, the serial
  * console drives it: r / l (turn), p (push), b (long push), "ui" prints the screen, "ui auto" on every change.
  * Tasks: audio (core 0: I2S, resampling, modulator output, demodulator), codec (core 1: Codec 2, framing), ui. */
@@ -52,14 +53,19 @@ static const int KEY_PINS[6] = { 36, 13, 19, 23, 18, 5 };
  * makes contact; the ring of a half-inserted plug may not): -20 dBFS out came back at -26 dBFS. */
 #define OUT_MODEM  1            /* left DAC: LOUT1 = PHONE tip (to the radio); LOUT2 (speaker left) is off */
 #define OUT_VOICE  0            /* right DAC: ROUT1 = PHONE ring, ROUT2 = speaker right */
-#define IN_MIC     1            /* right ADC: RIN1 = board mic */
-#define IN_LINE    0            /* left ADC: LIN2 = LINE IN tip (from the radio) */
+/* Inputs, measured 2026-11-22 with the "adc" command (IC-7100 on the LINE IN tip, each ADC selection in turn):
+ * the radio shows up only when the right ADC is on RIN2, and only in word 1; the left ADC on LIN1 or LIN2 stays
+ * quiet. So on this board the LINE IN tip goes to RIN2 (right ADC, word 1), and the board mic is taken from LIN1
+ * (left ADC, word 0): ES_IN_SPLIT = LIN1/RIN2, so the radio and the mic work at the same time. */
+#define IN_MIC     0            /* left ADC: LIN1 = board mic */
+#define IN_LINE    1            /* right ADC: RIN2 = LINE IN tip (from the radio) */
 
 /* ------------------------------------------------------------------ settings */
 static char s_call[10] = "N0CALL";
 static float s_tx_dbfs = -10.0f;
 static bool s_tx_invert;
 static int s_mic_db = 24, s_vol = 30;
+static int s_rx_db;                               /* radio input gain (LINE IN), 0..24 dB */
 static int s_can;                                 /* channel access number 0..15 (in the LSF type) */
 static ui_mode_t s_mode = UI_MODE_DIRECT;
 static char s_refl[256] = "M17-M17";              /* stored reflectors, comma separated */
@@ -77,6 +83,9 @@ static void settings_load(void)
         }
         if (nvs_get_i32(h, "mic", &v) == ESP_OK) {
             s_mic_db = (int)v;
+        }
+        if (nvs_get_i32(h, "rxg", &v) == ESP_OK && v >= 0 && v <= 24) {
+            s_rx_db = (int)v;
         }
         if (nvs_get_i32(h, "vol", &v) == ESP_OK) {
             s_vol = (int)v;
@@ -103,6 +112,7 @@ static void settings_save(void)
         nvs_set_i32(h, "lvl10", (int32_t)(s_tx_dbfs * 10.0f));
         nvs_set_i32(h, "mic", s_mic_db);
         nvs_set_i32(h, "vol", s_vol);
+        nvs_set_i32(h, "rxg", s_rx_db);
         nvs_set_i32(h, "can", s_can);
         nvs_set_i32(h, "mode", (int32_t)s_mode);
         nvs_set_str(h, "refl", s_refl);
@@ -242,6 +252,7 @@ static int16_t *s_cap_buf;                        /* "cap": line-in samples for 
 static volatile uint32_t s_cap_n, s_cap_len;
 static volatile uint32_t s_audio_us_max;          /* longest audio-task block (us) since the last status */
 static volatile float s_mic_dbfs = -99, s_line_dbfs = -99;
+static volatile float s_w_dbfs[2] = { -99, -99 };   /* raw I2S input words 0 and 1 ("adc") */
 static volatile uint32_t s_frames_dropped;
 static i2s_chan_handle_t s_i2s_tx, s_i2s_rx;
 
@@ -300,7 +311,7 @@ static void audio_task(void *arg)
         i2s_channel_read(s_i2s_rx, in, sizeof(in), &got, portMAX_DELAY);
         int64_t t_start = esp_timer_get_time();
         int n = (int)(got / 4);
-        /* left: mic -> 8 kHz ring; right: line in -> demodulator */
+        /* mic word -> 8 kHz ring; line word (the radio) -> demodulator */
         int k = decimate(&dec, in + IN_MIC, 2, n, mic8);
         ring_put(&s_mic8, mic8, (uint32_t)k);
         for (int i = 0; i < n; ++i) {
@@ -314,6 +325,8 @@ static void audio_task(void *arg)
         }
         s_mic_dbfs = 0.9f * s_mic_dbfs + 0.1f * dbfs_of(in + IN_MIC, n, 2);
         s_line_dbfs = 0.9f * s_line_dbfs + 0.1f * dbfs_of(in + IN_LINE, n, 2);
+        s_w_dbfs[0] = 0.9f * s_w_dbfs[0] + 0.1f * dbfs_of(in + 0, n, 2);
+        s_w_dbfs[1] = 0.9f * s_w_dbfs[1] + 0.1f * dbfs_of(in + 1, n, 2);
         /* received voice and modulator to their output words */
         uint32_t g = ring_get(&s_spk8, spk8, BLK8);
         if (g < BLK8) {
@@ -718,10 +731,17 @@ void app_set_tx_level(float dbfs)
     settings_save();
 }
 
+/* left ADC = LIN1 (board mic, mic gain), right ADC = RIN2 (LINE IN tip = the radio, rxg) */
+static void apply_input(void)
+{
+    es8388_set_input(ES_IN_SPLIT, 0);
+    es8388_set_gains(s_mic_db, s_rx_db);
+}
+
 void app_set_mic(int db)
 {
     s_mic_db = db;
-    es8388_set_gains(0, s_mic_db);
+    apply_input();
     settings_save();
 }
 
@@ -793,6 +813,7 @@ static void status(void)
            s_tx_invert ? " (inverted)" : "", s_mic_db, s_vol, s_can);
     printf("destination %s%s, relay %s answers %s, reflectors %s\n", s_dst, s_dst_once ? " (next only)" : "",
            s_relay_call[0] ? s_relay_call : "(not learned)", s_relay_state[0] ? s_relay_state : "-", s_refl);
+    printf("radio input: LINE IN tip (RIN2), gain %d dB; board mic LIN1\n", s_rx_db);
     printf("mic %.1f dBFS, line in %.1f dBFS, TX %s, RX %s, polarity learned %+d, frames dropped %u\n", s_mic_dbfs,
            s_line_dbfs, s_tx_active ? "on" : "off", R.active ? "on" : "off", s_demod.polarity,
            (unsigned)s_frames_dropped);
@@ -837,6 +858,18 @@ static void console_task(void *arg)
         } else if (!strncmp(line, "lvl ", 4)) {
             app_set_tx_level((float)atof(line + 4));
             printf("TX level %.1f dBFS (from the next transmission)\n", s_tx_dbfs);
+        } else if (!strcmp(line, "adc")) {
+            /* silent: each ADC input selection, both PGAs at the radio gain, the level of each raw I2S word */
+            static const struct { uint8_t sel; const char *name; } as[] = {
+                { 0x00, "LIN1/RIN1" }, { 0x50, "LIN2/RIN2" }, { 0x40, "LIN2/RIN1" }, { 0x10, "LIN1/RIN2" } };
+            for (int i = 0; i < 4; ++i) {
+                es8388_set_input((es_input_t)as[i].sel, 0);
+                es8388_set_gains(s_rx_db, s_rx_db);
+                vTaskDelay(pdMS_TO_TICKS(900));
+                printf("adc: %s (left/right), %d dB -> word 0 %.1f dBFS, word 1 %.1f dBFS\n", as[i].name, s_rx_db,
+                       s_w_dbfs[0], s_w_dbfs[1]);
+            }
+            apply_input();
         } else if (!strcmp(line, "diag")) {
             /* which output reaches which input: tone on L, then on R; both ADCs on the line-in jack, 0 dB */
             static const char *const nm[3] = { "none", "voice (ring)", "modem (tip)" };
@@ -850,8 +883,7 @@ static void console_task(void *arg)
                 }
             }
             s_diag_ch = 0;
-            es8388_set_input(ES_IN_SPLIT, 0);
-            es8388_set_gains(0, s_mic_db);
+            apply_input();
         } else if (!strncmp(line, "cap ", 4)) {
             /* cap SECONDS [TX]: record the line input (with TX: transmit at the same time), then print it in hex */
             float secs = (float)atof(line + 4);
@@ -918,6 +950,12 @@ static void console_task(void *arg)
         } else if (!strcmp(line, "inv")) {
             s_tx_invert = !s_tx_invert;
             printf("TX polarity %s\n", s_tx_invert ? "inverted" : "normal");
+        } else if (!strncmp(line, "rxg ", 4)) {
+            int g = atoi(line + 4);
+            s_rx_db = g < 0 ? 0 : g > 24 ? 24 : g / 3 * 3;
+            apply_input();
+            settings_save();
+            printf("radio input gain %d dB (saved)\n", s_rx_db);
         } else if (!strncmp(line, "mic ", 4)) {
             app_set_mic(atoi(line + 4));
             printf("mic gain %d dB\n", s_mic_db);
@@ -969,7 +1007,7 @@ static void console_task(void *arg)
             settings_save();
             printf("relay forgotten: the next answer to a command teaches it again\n");
         } else if (line[0]) {
-            printf("commands: t | tx N [tone] | c CALL | s | lvl DB | inv | mic DB | vol N | dl | diag | cap S [tx] | keys\n"
+            printf("commands: t | tx N [tone] | c CALL | s | lvl DB | inv | mic DB | vol N | rxg DB | adc | dl | diag | cap S [tx] | keys\n"
                    "panel:    r l p b (turn right/left, push, long push) | ui | ui auto | dst CALL | refl [add|del NAME]\n"
                    "          | relay forget\n");
         }
@@ -1022,8 +1060,8 @@ void app_main(void)
     gpio_config(&key);
 
     i2s_start();
-    ESP_ERROR_CHECK(es8388_init(ES_IN_SPLIT, 0));          /* left ADC = LIN2 (line), right ADC = RIN1 (mic) */
-    es8388_set_gains(0, s_mic_db);
+    ESP_ERROR_CHECK(es8388_init(ES_IN_SPLIT, 0));          /* left ADC = LIN1 (mic), right ADC = RIN2 (radio) */
+    apply_input();
     es8388_set_out(30, s_vol, 0, s_vol);          /* LOUT1 modem, ROUT1 voice, LOUT2 off, ROUT2 speaker voice */
 
     lp_init();
