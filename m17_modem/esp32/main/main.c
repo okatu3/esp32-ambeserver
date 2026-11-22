@@ -12,6 +12,8 @@
  *   rxg DB       radio input (LINE IN) gain, 0..24 dB in 3 dB steps (kept)
  *   mute V E     do not play a received voice frame whose Viterbi metric (bits) is above V or EVM above E
  *                (kept; "mute 0" plays everything)       qlog  print the quality of every received frame
+ *   ptt G [D H]  key the radio from GPIO G while transmitting (active high, through a transistor or an optocoupler
+ *                to the DATA jack PTT pin), D ms before the preamble, H ms after the last symbol (kept; "ptt 0" = off)
  * Front panel (ui.c): a menu for a rotary encoder and a 21 x 8 character screen; until they are fitted, the serial
  * console drives it: r / l (turn), p (push), b (long push), "ui" prints the screen, "ui auto" on every change.
  * Tasks: audio (core 0: I2S, resampling, modulator output, demodulator), codec (core 1: Codec 2, framing), ui. */
@@ -75,6 +77,17 @@ static int s_can;                                 /* channel access number 0..15
 static ui_mode_t s_mode = UI_MODE_DIRECT;
 static char s_refl[256] = "M17-M17";              /* stored reflectors, comma separated */
 static char s_relay_call[10];                     /* the relay that answers our commands (learned) */
+static int s_ptt_gpio;                            /* radio PTT output, active high; 0 = off (the default) */
+static int s_ptt_delay_ms = 150;                  /* radio key-up time before the preamble */
+static int s_ptt_hang_ms = 150;                   /* keep the radio keyed after the last symbol */
+
+/* GPIOs free on the ES8388 audio kit and safe as an output: not I2S (0 25 26 27 35), I2C (32 33), the speaker
+ * amplifier (21), KEY1 (36), input-only pins (34-39), UART (1 3), flash/PSRAM (6-11 16 17) or strapping pins that
+ * must be low at boot (12 15). 22 is the best choice; 5 13 18 19 23 are the kit's other keys. */
+static bool ptt_gpio_ok(int g)
+{
+    return g == 2 || g == 4 || g == 5 || g == 13 || g == 14 || g == 18 || g == 19 || g == 22 || g == 23;
+}
 
 static void settings_load(void)
 {
@@ -107,6 +120,15 @@ static void settings_load(void)
         if (nvs_get_i32(h, "mode", &v) == ESP_OK) {
             s_mode = (ui_mode_t)(v % 3);
         }
+        if (nvs_get_i32(h, "pttio", &v) == ESP_OK && (v == 0 || ptt_gpio_ok((int)v))) {
+            s_ptt_gpio = (int)v;
+        }
+        if (nvs_get_i32(h, "pttd", &v) == ESP_OK && v >= 0 && v <= 500) {
+            s_ptt_delay_ms = (int)v;
+        }
+        if (nvs_get_i32(h, "ptth", &v) == ESP_OK && v >= 0 && v <= 1000) {
+            s_ptt_hang_ms = (int)v;
+        }
         n = sizeof(s_refl);
         nvs_get_str(h, "refl", s_refl, &n);
         n = sizeof(s_relay_call);
@@ -128,6 +150,9 @@ static void settings_save(void)
         nvs_set_i32(h, "rxg", s_rx_db);
         nvs_set_i32(h, "can", s_can);
         nvs_set_i32(h, "mode", (int32_t)s_mode);
+        nvs_set_i32(h, "pttio", s_ptt_gpio);
+        nvs_set_i32(h, "pttd", s_ptt_delay_ms);
+        nvs_set_i32(h, "ptth", s_ptt_hang_ms);
         nvs_set_str(h, "refl", s_refl);
         nvs_set_str(h, "relay", s_relay_call);
         nvs_commit(h);
@@ -416,12 +441,51 @@ static void tx_symbols(const int8_t *sym, int n)
     ring_put(&s_txbb, bb, (uint32_t)k);
 }
 
+/* radio PTT on a GPIO: keyed when a transmission starts, released once the modulator has sent its last sample
+ * and the hang time has passed (codec_task). A reset or a crash leaves the pin an input: the radio unkeys. */
+static bool s_ptt_on;
+static int64_t s_ptt_idle_us;                     /* when the modulator ran dry, 0 = not yet */
+
+static void ptt_set(bool on)
+{
+    if (s_ptt_gpio > 0) {
+        gpio_set_level(s_ptt_gpio, on ? 1 : 0);
+    }
+    s_ptt_on = on && s_ptt_gpio > 0;
+    s_ptt_idle_us = 0;
+}
+
+static void ptt_config(int old_gpio)
+{
+    if (old_gpio > 0 && old_gpio != s_ptt_gpio) {
+        gpio_set_level(old_gpio, 0);
+        gpio_reset_pin(old_gpio);
+    }
+    if (s_ptt_gpio > 0) {
+        gpio_reset_pin(s_ptt_gpio);
+        gpio_set_direction(s_ptt_gpio, GPIO_MODE_OUTPUT);
+        gpio_set_level(s_ptt_gpio, 0);
+    }
+    s_ptt_on = false;
+    s_ptt_idle_us = 0;
+}
+
 static void tx_start(void)
 {
     build_lsf();
     m17_mod_init(&s_mod, 32767.0f * powf(10.0f, s_tx_dbfs / 20.0f));
     ring_clear(&s_mic8);
     s_fn = 0;
+    if (s_ptt_gpio > 0) {                         /* key the radio, then silence while its transmitter comes up */
+        bool was = s_ptt_on;
+        ptt_set(true);
+        if (!was) {
+            static const int16_t z[480];
+            for (int n = s_ptt_delay_ms * 48; n > 0; n -= 480) {
+                ring_put(&s_txbb, z, n < 480 ? (uint32_t)n : 480u);
+            }
+        }
+    }
     int8_t sym[M17_SYMS_PER_FRAME];
     m17_rf_preamble(sym);
     tx_symbols(sym, M17_SYMS_PER_FRAME);
@@ -669,6 +733,16 @@ static void codec_task(void *arg)
                 tx_finish();
             }
         }
+        if (s_ptt_on && !s_tx_active) {           /* release the radio once the last symbol has gone out */
+            int64_t now = esp_timer_get_time();
+            if (ring_count(&s_txbb) > 0) {
+                s_ptt_idle_us = 0;
+            } else if (s_ptt_idle_us == 0) {
+                s_ptt_idle_us = now;
+            } else if (now - s_ptt_idle_us >= (int64_t)s_ptt_hang_ms * 1000 + 30000) {  /* + I2S DMA buffers */
+                ptt_set(false);
+            }
+        }
         vTaskDelay(pdMS_TO_TICKS(2));
     }
 }
@@ -851,6 +925,12 @@ static void status(void)
     } else {
         printf("bad-frame mute: off\n");
     }
+    if (s_ptt_gpio > 0) {
+        printf("radio PTT: GPIO %d, delay %d ms, hang %d ms, now %s\n", s_ptt_gpio, s_ptt_delay_ms, s_ptt_hang_ms,
+               s_ptt_on ? "KEYED" : "off");
+    } else {
+        printf("radio PTT: off (key the radio yourself)\n");
+    }
     printf("mic %.1f dBFS, line in %.1f dBFS, TX %s, RX %s, polarity learned %+d, frames dropped %u\n", s_mic_dbfs,
            s_line_dbfs, s_tx_active ? "on" : "off", R.active ? "on" : "off", s_demod.polarity,
            (unsigned)s_frames_dropped);
@@ -996,6 +1076,31 @@ static void console_task(void *arg)
         } else if (!strncmp(line, "mic ", 4)) {
             app_set_mic(atoi(line + 4));
             printf("mic gain %d dB\n", s_mic_db);
+        } else if (!strcmp(line, "ptt") || !strncmp(line, "ptt ", 4)) {
+            int g = s_ptt_gpio, d = s_ptt_delay_ms, hh = s_ptt_hang_ms;
+            int k = line[3] ? sscanf(line + 4, "%d %d %d", &g, &d, &hh) : 0;
+            if (k >= 1) {
+                if (s_tx_active || s_ptt_on) {
+                    printf("not while transmitting\n");
+                } else if (g != 0 && !ptt_gpio_ok(g)) {
+                    printf("GPIO %d cannot be used for PTT; use 22 (or 2 4 5 13 14 18 19 23)\n", g);
+                } else if (d < 0 || d > 500 || hh < 0 || hh > 1000) {
+                    printf("delay 0..500 ms, hang 0..1000 ms\n");
+                } else {
+                    int old = s_ptt_gpio;
+                    s_ptt_gpio = g;
+                    s_ptt_delay_ms = d;
+                    s_ptt_hang_ms = hh;
+                    ptt_config(old);
+                    settings_save();
+                }
+            }
+            if (s_ptt_gpio > 0) {
+                printf("radio PTT on GPIO %d (high = transmit), key-up delay %d ms, hang %d ms (saved)\n", s_ptt_gpio,
+                       s_ptt_delay_ms, s_ptt_hang_ms);
+            } else {
+                printf("radio PTT output off (key the radio yourself); \"ptt 22\" turns it on\n");
+            }
         } else if (!strncmp(line, "mute ", 5)) {
             int v = 0;
             float e = s_mute_evm;
@@ -1061,7 +1166,7 @@ static void console_task(void *arg)
             settings_save();
             printf("relay forgotten: the next answer to a command teaches it again\n");
         } else if (line[0]) {
-            printf("commands: t | tx N [tone] | c CALL | s | lvl DB | inv | mic DB | vol N | rxg DB | mute V E | qlog | adc | dl | diag | cap S [tx] | keys\n"
+            printf("commands: t | tx N [tone] | c CALL | s | lvl DB | inv | mic DB | vol N | rxg DB | mute V E | ptt G [D H] | qlog | adc | dl | diag | cap S [tx] | keys\n"
                    "panel:    r l p b (turn right/left, push, long push) | ui | ui auto | dst CALL | refl [add|del NAME]\n"
                    "          | relay forget\n");
         }
@@ -1112,6 +1217,7 @@ void app_main(void)
     gpio_set_level(A1S_PA_EN, 1);
     gpio_config_t key = { .pin_bit_mask = 1ULL << KEY_PTT, .mode = GPIO_MODE_INPUT };
     gpio_config(&key);
+    ptt_config(0);                                /* radio PTT output low (off) from the start */
 
     i2s_start();
     ESP_ERROR_CHECK(es8388_init(ES_IN_SPLIT, 0));          /* left ADC = LIN1 (mic), right ADC = RIN2 (radio) */
