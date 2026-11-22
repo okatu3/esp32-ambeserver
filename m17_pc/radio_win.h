@@ -45,8 +45,10 @@ typedef struct {
     char rx_eq[260];                       /* receive (rx_if): after the discriminator (empty: none) */
     /* bad-frame mute: voice bits carry no check, so a frame the FEC could not clean up plays as a loud chirp.
      * A received frame whose Viterbi metric (bits) is above mute_viterbi or whose EVM is above mute_evm is
-     * replaced by Codec 2 silence (also when relayed). 2026-11-22, IC-705 -> IC-7100 DATA port -> A1S: 35 / 0.5
-     * silenced 7 % of the frames and every chirp. mute_viterbi 0 = off. */
+     * replaced by Codec 2 silence (also when relayed). 2026-11-22, IC-705 -> IC-7100 DATA port -> A1S: a near-clean
+     * B4 reference (100 frames, 1 broken at Viterbi 51.8, good frames <=44.6) suggested 48, but on a real 60 s voice
+     * link that let an audible chirp through -- the Viterbi metric does not separate good from broken as cleanly
+     * once the link fades. 35 / 0.5 (validated by ear, ~2.7 % of frames silenced) is kept. mute_viterbi 0 = off. */
     float mute_viterbi;
     float mute_evm;
 } radio_cfg_t;

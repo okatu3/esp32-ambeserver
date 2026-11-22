@@ -68,7 +68,7 @@ static float s_tx_dbfs = -10.0f;
 static bool s_tx_invert;
 static int s_mic_db = 24, s_vol = 30;
 static int s_rx_db;                               /* radio input gain (LINE IN), 0..24 dB */
-static int s_mute_vit = 40;                       /* bad-frame mute: Viterbi metric in bits, 0 = off */
+static int s_mute_vit = 35;                       /* bad-frame mute: Viterbi metric in bits, 0 = off */
 static float s_mute_evm = 0.5f;                   /* bad-frame mute: EVM */
 static bool s_qlog;                               /* print every received frame's quality */
 static int s_can;                                 /* channel access number 0..15 (in the LSF type) */

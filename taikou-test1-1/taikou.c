@@ -958,6 +958,9 @@ static void on_frame(void *ctx, const m17_sync_info_t *in, const uint16_t *soft)
     for (int i = 0; i < 16; ++i) {
         be += __builtin_popcount((unsigned)(p[i] ^ r.payload[i]));
     }
+    if (getenv("TAIKOU_QFRAME")) {    /* per-frame: fn, viterbi (bit-units), EVM, actual payload bit errors */
+        printf("QF %u %.2f %.3f %d\n", (unsigned)r.fn, r.viterbi_cost / 65535.0, in->evm, be);
+    }
     b->frames++;
     b->bits += be;
     b->bad_frames += be != 0;
