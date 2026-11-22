@@ -924,12 +924,12 @@ static void console_task(void *arg)
         } else if (!strncmp(line, "cap ", 4)) {
             /* cap SECONDS [TX]: record the line input (with TX: transmit at the same time), then print it in hex */
             float secs = (float)atof(line + 4);
-            if (secs <= 0 || secs > 4) {
-                printf("cap: 0.1 .. 4 seconds\n");
+            if (secs <= 0 || secs > 8) {
+                printf("cap: 0.1 .. 8 seconds\n");
                 continue;
             }
             if (!s_cap_buf) {
-                s_cap_buf = heap_caps_malloc(4 * 48000 * sizeof(int16_t), MALLOC_CAP_SPIRAM);
+                s_cap_buf = heap_caps_malloc(8 * 48000 * sizeof(int16_t), MALLOC_CAP_SPIRAM);
             }
             if (!s_cap_buf) {
                 printf("cap: no memory\n");
