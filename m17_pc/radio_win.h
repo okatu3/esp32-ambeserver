@@ -7,6 +7,8 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "fm_eq.h"
+#include "fm_path.h"
 #include "m17_rf.h"
 
 #define RADIO_DEV_DEFAULT  (-1)
@@ -26,7 +28,34 @@ typedef struct {
     bool tx_invert;                        /* some radios invert the modulation */
     float loop_snr_db;                     /* RADIO_DEV_LOOP: noise, 0 = none */
     bool loop_voice_band;                  /* RADIO_DEV_LOOP: 300 Hz high-pass and 3 kHz low-pass on both sides */
+    /* a radio without a data port, e.g. the IC-705 over USB (fm_path.h) */
+    bool rx_if;                            /* the input is the radio's 12 kHz IF: an FM discriminator here */
+    bool tx_pre;                           /* precompensate the radio's TX audio path (inverse high-pass, de-emphasis) */
+    fmp_radio_t pre_radio;                 /* that path: high-pass, order, pre-emphasis, low-pass */
+    float pre_floor_hz;                    /* lowest frequency restored (e.g. 50) */
+    float pre_gain_db;                     /* after the precompensation (e.g. -24): room for the boosted lows */
+    bool loop_radio;                       /* RADIO_DEV_LOOP: through a model of such a radio (pre_radio, limiter) */
+    float loop_limit;                      /* that model's limiter, x the +3 symbol deviation (1.5) */
+    /* equalizers learned with taikou-test1-1 on two radios (fm_eq.h). The IC-705's FM-D path delays the lows by
+     * 5-12 ms; the magnitude-only precompensation leaves the 4-level eye closed. 2026-11-18, two IC-705s: with
+     * tx_eq (eq_A_tx.txt) a receiver without any equalizer decoded 100 of 100 frames without errors. */
+    char tx_eq[260];                       /* transmit: after the precompensation (empty: none) */
+    float tx_eq_hp_hz;                     /* high-pass before it (25): the radio drops the very lows anyway */
+    float tx_eq_gain_db;                   /* after it (-2): the equalizer lifts the lows and 3.2 kHz */
+    char rx_eq[260];                       /* receive (rx_if): after the discriminator (empty: none) */
+    /* bad-frame mute: voice bits carry no check, so a frame the FEC could not clean up plays as a loud chirp.
+     * A received frame whose Viterbi metric (bits) is above mute_viterbi or whose EVM is above mute_evm is
+     * replaced by Codec 2 silence (also when relayed). 2026-11-22, IC-705 -> IC-7100 DATA port -> A1S: a near-clean
+     * B4 reference (100 frames, 1 broken at Viterbi 51.8, good frames <=44.6) suggested 48, but on a real 60 s voice
+     * link that let an audible chirp through -- the Viterbi metric does not separate good from broken as cleanly
+     * once the link fades. 35 / 0.5 (validated by ear, ~2.7 % of frames silenced) is kept. mute_viterbi 0 = off. */
+    float mute_viterbi;
+    float mute_evm;
 } radio_cfg_t;
+
+/* IC-705 over USB: CI-V A4 115200, IF receive, precompensation with the values measured on 2026-11-18 (FM-D,
+ * USB MOD Level 50 %): high-pass 110 Hz order 2, pre-emphasis 5000 us, +3 symbols -47.5 dBFS, +30 dB after it */
+void radio_cfg_ic705(radio_cfg_t *c);
 
 typedef enum { RE_LSF, RE_STREAM, RE_END } radio_evt_kind_t;
 
@@ -44,6 +73,9 @@ typedef struct {
     float in_dbfs;                         /* input level, slow average */
     unsigned tx_underruns;                 /* output ran dry while keyed (the frames came too late) */
     unsigned frames_rx;
+    unsigned pre_clips;                    /* samples the precompensation clipped (lower pre_gain_db) */
+    unsigned eq_clips;                     /* samples the transmit equalizer clipped (lower tx_eq_gain_db) */
+    float if_offset_hz;                    /* rx_if: frequency error of the received signal */
 } radio_stats_t;
 
 typedef struct radio radio_t;

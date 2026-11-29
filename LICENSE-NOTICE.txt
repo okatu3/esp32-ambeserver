@@ -6,6 +6,9 @@ mbelib-neo:
   License: GPL-2.0-or-later.  A firmware binary that links it is distributed under that license.
   Upstream also carries a patent notice for the AMBE/IMBE algorithms; check it before distributing.
 
+Codec 2 (used by m17_pc, m17_modem and taikou-test1-1; not bundled, statically linked when built):
+  https://github.com/drowe67/codec2 (v1.2.0)   License: LGPL-2.1
+
 AMBETools (protocol reference, not included):
   https://github.com/g4klx/AMBETools   License: GPL-2.0-or-later
 

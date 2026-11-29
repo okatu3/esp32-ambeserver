@@ -318,6 +318,33 @@ static void get_a(int id, char *out, int size)
 }
 
 /* ---------------------------------------------------------------- log */
+/* every log line also goes to m17_pc_log_YYYYMMDD.txt next to the program (UTF-8): the window keeps only the last
+ * part, and on 2026-11-19 a two-radio QSO could not be analysed afterwards because its log was only on screen */
+static void log_file(const wchar_t *w)
+{
+    static FILE *f;
+    static int day;
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    if (!f || day != st.wDay) {
+        if (f) {
+            fclose(f);
+        }
+        wchar_t p[MAX_PATH];
+        swprintf(p, MAX_PATH, L"%ls\\m17_pc_log_%04u%02u%02u.txt", s_dir, st.wYear, st.wMonth, st.wDay);
+        f = _wfopen(p, L"ab");
+        day = st.wDay;
+        if (!f) {
+            return;
+        }
+    }
+    char u[1400];
+    if (WideCharToMultiByte(CP_UTF8, 0, w, -1, u, sizeof(u), NULL, NULL) > 0) {
+        fputs(u, f);
+        fflush(f);
+    }
+}
+
 static void append_log(const char *line)
 {
     HWND e = ctl(ID_LOG);
@@ -327,6 +354,7 @@ static void append_log(const char *line)
         return;
     }
     wcscat(w, L"\r\n");
+    log_file(w);
     int len = GetWindowTextLengthW(e);
     if (len > 60000) {
         SendMessageW(e, EM_SETSEL, 0, 20000);
@@ -343,6 +371,7 @@ static void append_logw(const wchar_t *text)
     GetLocalTime(&st);
     wchar_t w[700];
     swprintf(w, 700, L"%02u:%02u:%02u  %ls\r\n", st.wHour % 24u, st.wMinute % 60u, st.wSecond % 60u, text);
+    log_file(w);
     HWND e = ctl(ID_LOG);
     int len = GetWindowTextLengthW(e);
     SendMessageW(e, EM_SETSEL, (WPARAM)len, (LPARAM)len);
@@ -505,6 +534,25 @@ static void radio_cfg_from_ini(radio_cfg_t *c)
     c->tx_delay_ms = (unsigned)rini(L"tx_delay_ms", 150);
     c->tx_tail_ms = (unsigned)rini(L"tx_tail_ms", 50);
     c->tx_invert = rini(L"tx_invert", 0) != 0;
+    /* a radio without a data port over USB (IC-705): IF receive and TX precompensation */
+    c->rx_if = c->tx_pre = rini(L"usb_radio", 0) != 0;
+    c->pre_floor_hz = (float)rini(L"pre_floor_hz", 50);
+    c->pre_gain_db = (float)rini(L"pre_gain_db", 30);
+    c->mute_viterbi = (float)rini(L"mute_viterbi", 35);      /* bad-frame mute; 0 = off */
+    c->mute_evm = (float)rini(L"mute_evm_pct", 50) / 100.0f;
+    /* defaults: the IC-705 FM-D path measured with taikou-test1-1 on 2026-11-18 */
+    c->pre_radio.hp_hz = rini(L"radio_hp_hz", 110);
+    c->pre_radio.hp_order = rini(L"radio_hp_order", 2);
+    c->pre_radio.preemph_us = rini(L"radio_preemph_us", 5000);
+    /* equalizers learned with taikou-test1-1 (eq_A_tx.txt / eq_A.txt): only with the USB radio */
+    wchar_t p[260];
+    GetPrivateProfileStringW(L"radio", L"tx_eq", L"", p, 260, s_ini);
+    WideCharToMultiByte(CP_ACP, 0, p, -1, c->tx_eq, sizeof(c->tx_eq), NULL, NULL);
+    GetPrivateProfileStringW(L"radio", L"rx_eq", L"", p, 260, s_ini);
+    WideCharToMultiByte(CP_ACP, 0, p, -1, c->rx_eq, sizeof(c->rx_eq), NULL, NULL);
+    if (!c->rx_if) {
+        c->tx_eq[0] = c->rx_eq[0] = 0;
+    }
 }
 
 static void wput_int(const wchar_t *key, int v)
@@ -514,7 +562,8 @@ static void wput_int(const wchar_t *key, int v)
     WritePrivateProfileStringW(L"radio", key, w, s_ini);
 }
 
-enum { RD_IN = 300, RD_OUT, RD_PTT, RD_PORT, RD_ADDR, RD_BAUD, RD_LEVEL, RD_DELAY, RD_INV, RD_N2R, RD_KEEP };
+enum { RD_IN = 300, RD_OUT, RD_PTT, RD_PORT, RD_ADDR, RD_BAUD, RD_LEVEL, RD_DELAY, RD_INV, RD_N2R, RD_KEEP, RD_CMD,
+       RD_USB, RD_FLOOR, RD_PGAIN, RD_TXEQ, RD_RXEQ };
 static struct {
     HWND wnd;
     bool done, ok;
@@ -558,7 +607,9 @@ static void rd_devices(HWND cb, bool input, int cur)
             SendMessageW(cb, CB_ADDSTRING, 0, (LPARAM)w);
         }
     }
-    SendMessageW(cb, CB_SETCURSEL, (WPARAM)(cur == RADIO_DEV_LOOP ? 1 : cur + 1), 0);
+    /* list: 0 = default, 1 = loopback, 2.. = devices 0.. (the inverse of rd_device) */
+    int sel = cur == RADIO_DEV_LOOP ? 1 : (cur < 0 || cur >= n ? 0 : cur + 2);
+    SendMessageW(cb, CB_SETCURSEL, (WPARAM)sel, 0);
 }
 
 static int rd_device(HWND cb)
@@ -582,7 +633,7 @@ static void radio_settings(void)
     }
     radio_cfg_t c;
     radio_cfg_from_ini(&c);
-    RECT pr, r = { 0, 0, S(520), S(470) };
+    RECT pr, r = { 0, 0, S(520), S(662) };
     GetWindowRect(s_wnd, &pr);
     DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
     AdjustWindowRect(&r, style, FALSE);
@@ -591,7 +642,7 @@ static void radio_settings(void)
                                pr.left + ((pr.right - pr.left) - w) / 2, pr.top + S(60), w, hgt, s_wnd, NULL,
                                GetModuleHandleW(NULL), NULL);
     int y = 12;
-    rd_add(L"STATIC", L"無線機の DATA 端子（9600bps 用）を、PC の音声入出力につなぎます。",
+    rd_add(L"STATIC", L"DATA 端子（9600bps 用）を PC の音声入出力に、または IC-705 を USB でつなぎます。",
            SS_LEFT, 12, y, 496, 20, 0);
     y += 30;
     rd_add(L"STATIC", L"入力（無線機から）", SS_LEFT, 12, y + 3, 130, 20, 0);
@@ -632,7 +683,31 @@ static void radio_settings(void)
     HWND inv = rd_add(L"BUTTON", L"送信の変調を反転する（相手のログに inverted と出るとき）", BS_AUTOCHECKBOX | WS_TABSTOP, 12, y,
                       496, 24, RD_INV);
     SendMessageW(inv, BM_SETCHECK, c.tx_invert ? BST_CHECKED : 0, 0);
-    y += 34;
+    y += 30;
+    HWND usb = rd_add(L"BUTTON", L"DATA 端子のない無線機を USB でつなぐ（IC-705）",
+                      BS_AUTOCHECKBOX | WS_TABSTOP, 12, y, 496, 24, RD_USB);
+    SendMessageW(usb, BM_SETCHECK, c.rx_if ? BST_CHECKED : 0, 0);
+    y += 28;
+    rd_add(L"STATIC", L"低域をどこまで戻すか（Hz）", SS_LEFT, 30, y + 3, 170, 20, 0);
+    swprintf(t, 32, L"%d", (int)c.pre_floor_hz);
+    HWND floor_ = rd_add(L"EDIT", t, ES_NUMBER | WS_TABSTOP, 204, y, 50, 24, RD_FLOOR);
+    rd_add(L"STATIC", L"補正後のレベル（dB）", SS_LEFT, 268, y + 3, 150, 20, 0);
+    swprintf(t, 32, L"%d", (int)c.pre_gain_db);
+    HWND pgain = rd_add(L"EDIT", t, WS_TABSTOP, 420, y, 50, 24, RD_PGAIN);
+    y += 28;
+    rd_add(L"STATIC", L"送信イコライザー", SS_LEFT, 30, y + 3, 120, 20, 0);
+    wchar_t ep[260];
+    MultiByteToWideChar(CP_ACP, 0, c.tx_eq, -1, ep, 260);
+    HWND txeq = rd_add(L"EDIT", ep, ES_AUTOHSCROLL | WS_TABSTOP, 154, y, 354, 24, RD_TXEQ);
+    y += 28;
+    rd_add(L"STATIC", L"受信イコライザー", SS_LEFT, 30, y + 3, 120, 20, 0);
+    MultiByteToWideChar(CP_ACP, 0, c.rx_eq, -1, ep, 260);
+    HWND rxeq = rd_add(L"EDIT", ep, ES_AUTOHSCROLL | WS_TABSTOP, 154, y, 354, 24, RD_RXEQ);
+    y += 28;
+    rd_add(L"STATIC", L"受信は 12 kHz の IF、送信は補正。無線機は FM-D、DATA MOD＝USB、USB AF/IF 出力＝IF。"
+           L"IC-705 の実測値：送信レベル -47、戻す下限 50、補正後 30。イコライザーは taikou-test1-1 で作るファイル"
+           L"（送信 eq_A_tx.txt、受信 eq_A.txt。空欄なら使わない）。", SS_LEFT, 30, y, 478, 56, 0);
+    y += 62;
     rd_add(L"STATIC", L"中継モード：無線機で受けた通話は、いつもリフレクターへ送ります。", SS_LEFT, 12, y, 496, 20, 0);
     y += 24;
     HWND n2r = rd_add(L"BUTTON", L"リフレクターの通話を、無線機から送信する（自動で電波が出ます）", BS_AUTOCHECKBOX | WS_TABSTOP,
@@ -642,9 +717,14 @@ static void radio_settings(void)
     HWND keep = rd_add(L"BUTTON", L"そのとき送信元を相手のコールサインのままにする（既定は自局のコールサイン）",
                        BS_AUTOCHECKBOX | WS_TABSTOP, 30, y, 478, 24, RD_KEEP);
     SendMessageW(keep, BM_SETCHECK, rini(L"relay_keep_src", 0) ? BST_CHECKED : 0, 0);
+    y += 26;
+    HWND cmd = rd_add(L"BUTTON", L"無線機からの操作を受け付け、返事を送信する（宛先 M17-XXX A・UNLINK など）",
+                      BS_AUTOCHECKBOX | WS_TABSTOP, 12, y, 496, 24, RD_CMD);
+    SendMessageW(cmd, BM_SETCHECK, rini(L"relay_commands", 1) ? BST_CHECKED : 0, 0);
     y += 34;
     rd_add(L"STATIC",
            L"マイク端子・スピーカー端子では通りません（300 Hz〜3 kHz の帯域では復調できないことを試験で確認）。"
+           L"USB の IC-705 は 2026-11-18 に 2 台の対向試験（ダミーロード）で、送信イコライザーを使って受信を確認しました。"
            L"送信の前に、免許の範囲か確かめてください。調整はダミーロードで。",
            SS_LEFT, 12, y, 496, 60, 0);
     y += 70;
@@ -676,8 +756,19 @@ static void radio_settings(void)
         GetWindowTextW(delay, t, 32);
         WritePrivateProfileStringW(L"radio", L"tx_delay_ms", t, s_ini);
         wput_int(L"tx_invert", SendMessageW(inv, BM_GETCHECK, 0, 0) == BST_CHECKED);
+        wput_int(L"usb_radio", SendMessageW(usb, BM_GETCHECK, 0, 0) == BST_CHECKED);
+        GetWindowTextW(floor_, t, 32);
+        wput_int(L"pre_floor_hz", _wtoi(t) < 5 ? 5 : _wtoi(t));
+        GetWindowTextW(pgain, t, 32);
+        wput_int(L"pre_gain_db", _wtoi(t) > 40 ? 40 : _wtoi(t));   /* +30 for the IC-705 (its pre-emphasis) */
+        wchar_t ep2[260];
+        GetWindowTextW(txeq, ep2, 260);
+        WritePrivateProfileStringW(L"radio", L"tx_eq", ep2, s_ini);
+        GetWindowTextW(rxeq, ep2, 260);
+        WritePrivateProfileStringW(L"radio", L"rx_eq", ep2, s_ini);
         wput_int(L"relay_to_radio", SendMessageW(n2r, BM_GETCHECK, 0, 0) == BST_CHECKED);
         wput_int(L"relay_keep_src", SendMessageW(keep, BM_GETCHECK, 0, 0) == BST_CHECKED);
+        wput_int(L"relay_commands", SendMessageW(cmd, BM_GETCHECK, 0, 0) == BST_CHECKED);
         append_logw(L"無線機の設定を保存しました");
     }
     EnableWindow(s_wnd, TRUE);
@@ -827,6 +918,7 @@ static void do_connect(void)
     get_a(ID_DEST, c.dest, sizeof(c.dest));
     CharUpperA(c.dest);
     c.mic_device = (int)SendMessageW(ctl(ID_MIC), CB_GETCURSEL, 0, 0) - 1;
+    c.spk_device = (int)GetPrivateProfileIntW(L"m17_pc", L"spk", -1, s_ini);   /* speaker: only in the ini */
     c.tx_gain_db = (float)GetPrivateProfileIntW(L"m17_pc", L"tx_gain_db", 0, s_ini);   /* gains: only in the ini */
     c.rx_gain_db = (float)GetPrivateProfileIntW(L"m17_pc", L"rx_gain_db", 0, s_ini);
     if (SendMessageW(ctl(ID_SAVE), BM_GETCHECK, 0, 0) == BST_CHECKED) {
@@ -842,18 +934,31 @@ static void do_connect(void)
         c.gw_net_to_rf = rini(L"relay_to_radio", 0) != 0;
         c.gw_keep_src = rini(L"relay_keep_src", 0) != 0;
         c.gw_cushion_ms = (unsigned)rini(L"relay_cushion_ms", 200);
+        c.gw_commands = c.gw_replies = rini(L"relay_commands", 1) != 0;
+        {
+            wchar_t hp[MAX_PATH];
+            hosts_path(hp);
+            WideCharToMultiByte(CP_ACP, 0, hp, -1, c.hosts_file, sizeof(c.hosts_file), NULL, NULL);
+        }
         if (!c.gateway) {
             snprintf(c.host, sizeof(c.host), "radio");
         }
-        if (c.gateway && c.gw_net_to_rf && c.rc.in_device != RADIO_DEV_LOOP && c.rc.out_device != RADIO_DEV_LOOP) {
-            int a = MessageBoxW(s_wnd,
-                                L"中継モードで「リフレクターの通話を無線機から送信する」が入っています。\n"
-                                L"リフレクターに誰かが話すたびに、あなたの無線機から自動で電波が出ます。\n\n"
-                                L"・ほかの人の通話を自局の電波で送ることが、あなたの免許・運用の条件で認められているか確かめてください。\n"
-                                L"・無人で動かさず、そばで監視してください。\n"
-                                L"・調整のうちはダミーロードで。\n\n"
-                                L"この設定で接続しますか？",
-                                L"m17_pc  中継の確認", MB_OKCANCEL | MB_ICONWARNING);
+        if (c.gateway && (c.gw_net_to_rf || c.gw_replies) && c.rc.in_device != RADIO_DEV_LOOP &&
+            c.rc.out_device != RADIO_DEV_LOOP) {
+            const wchar_t *msg =
+                c.gw_net_to_rf
+                    ? L"中継モードで「リフレクターの通話を無線機から送信する」が入っています。\n"
+                      L"リフレクターに誰かが話すたびに、あなたの無線機から自動で電波が出ます。\n\n"
+                      L"・ほかの人の通話を自局の電波で送ることが、あなたの免許・運用の条件で認められているか確かめてください。\n"
+                      L"・無人で動かさず、そばで監視してください。\n"
+                      L"・調整のうちはダミーロードで。\n\n"
+                      L"この設定で接続しますか？"
+                    : L"中継モードで「無線機からの操作」が入っています。\n"
+                      L"無線機から操作（宛先 M17-XXX A・UNLINK・ECHO・INFO）を受けると、返事として自動で短く電波が出ます。\n\n"
+                      L"・無人で動かさず、そばで監視してください。\n"
+                      L"・調整のうちはダミーロードで。\n\n"
+                      L"この設定で接続しますか？";
+            int a = MessageBoxW(s_wnd, msg, L"m17_pc  中継の確認", MB_OKCANCEL | MB_ICONWARNING);
             if (a != IDOK) {
                 return;
             }
@@ -996,6 +1101,8 @@ static void update_status(void)
         } else {
             wcscpy(t, L"接続中（待受）");
         }
+    } else if (st.link == ML_OFF && st.radio_up) {
+        wcscpy(t, L"中継  リフレクター未接続");
     } else if (st.link == ML_REFUSED) {
         wcscpy(t, L"接続を断られました");
     } else {

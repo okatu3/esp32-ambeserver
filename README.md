@@ -28,6 +28,12 @@ defaults in the file.
 ## BlueDV
 Setup → AMBE: **AMBE server**, IP = the ESP32's address, port **2460**.
 
+## M17 (Codec 2) — `m17_pc`, `m17_modem`, `taikou-test1-1`
+The M17 work (formerly the separate `m17` branch, folder `Desktop\ambe_m17`) is included in this branch as its own
+folders. It does not use any AMBE code (mbelib-neo, dstar_pc, ysf_pc) and builds on its own; see [M17.md](M17.md).
+
+M17（Codec 2）の部品も、このブランチに入っています。AMBE の部品とは独立していて、使い方は [M17.md](M17.md) にあります。
+
 ## mbelib-neo
 `components/mbelib_neo/vendor/mbelib-neo` is the release source archive of mbelib-neo 2.6.8, unchanged
 (`mbelib-neo-2.6.8-source.tar.gz`, SHA-256 `08a86407c641122b50bbdf0d240e25238acd2bbd20dd37a8b9a69f34477d73f5`).
