@@ -154,6 +154,56 @@ bool radio_cfg_save(const radio_cfg_t *c)
     return e == ESP_OK;
 }
 
+void scan_cfg_defaults(scan_cfg_t *s)
+{
+    memset(s, 0, sizeof(*s));
+    s->dwell_ms = 1000;
+    s->hang_s = 5;
+}
+
+bool scan_cfg_load(scan_cfg_t *s)
+{
+    scan_cfg_defaults(s);
+    nvs_handle_t h;
+    if (nvs_open(NS, NVS_READONLY, &h) != ESP_OK) {
+        return false;
+    }
+    static scan_cfg_t t;
+    size_t len = sizeof(t);
+    esp_err_t e = nvs_get_blob(h, "scan", &t, &len);
+    nvs_close(h);
+    if (e != ESP_OK || len != sizeof(t) || t.n > SCAN_MAX || t.dwell_ms < 300 || t.hang_s > 600) {
+        return false;
+    }
+    for (int i = 0; i < t.n; ++i) {
+        const scan_chan_t *c = &t.ch[i];
+        if (!memchr(c->reflector, 0, sizeof(c->reflector)) || !memchr(c->host, 0, sizeof(c->host)) ||
+            !radio_cfg_valid_reflector(c->reflector) || !isalpha((unsigned char)c->module) || !c->host[0] ||
+            (c->proto != REFL_DEXTRA && c->proto != REFL_DCS)) {
+            return false;
+        }
+    }
+    *s = t;
+    return true;
+}
+
+bool scan_cfg_save(const scan_cfg_t *s)
+{
+    nvs_handle_t h;
+    esp_err_t e = nvs_open(NS, NVS_READWRITE, &h);
+    if (e == ESP_OK) {
+        e = nvs_set_blob(h, "scan", s, sizeof(*s));
+        if (e == ESP_OK) {
+            e = nvs_commit(h);
+        }
+        nvs_close(h);
+    }
+    if (e != ESP_OK) {
+        ESP_LOGE(TAG, "scan save failed: %s", esp_err_to_name(e));
+    }
+    return e == ESP_OK;
+}
+
 bool radio_cfg_erase(void)
 {
     nvs_handle_t h;

@@ -47,13 +47,25 @@ ESP32-S3 には D/A が内蔵されていないので、音は I2S の D/A 基�
 
 ESP32-S3 SuperMini の端子（GPIO 1〜13）だけで足ります。GPIO 0・3・45・46（起動の設定）、19・20（USB）は使っていません。
 
+## 2 つの版：SIMPLE と SCAN
+同じソースから 2 つのファームウェアを作ります。違いはスキャン機能があるかどうかだけです。
+
+| 版 | 中身 |
+|---|---|
+| **SIMPLE** | 1 つのモジュールを聞き続ける（既定） |
+| **SCAN** | SIMPLE ＋ スキャン（登録したチャンネルを順に回り、交信が来たら止まる） |
+
+起動したときのシリアルの表示（`=== XLX radio SIMPLE ...` / `=== XLX radio SCAN ...`）で、どちらの版かわかります。
+
 ## ビルドと書き込み
 ESP-IDF 5.1.6（このリポジトリのほかのファームウェアと同じ）で、このフォルダーから：
 ```
-idf.py set-target esp32s3
-idf.py build
-idf.py -p COMx flash monitor
+idf.py -B build_simple -D SDKCONFIG=build_simple/sdkconfig -D "SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.simple" build
+idf.py -B build_scan   -D SDKCONFIG=build_scan/sdkconfig   -D "SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.scan"   build
+idf.py -B build_scan -D SDKCONFIG=build_scan/sdkconfig -p COMx flash monitor      ← 書き込み（SIMPLE なら build_simple）
 ```
+版ごとに別のフォルダー（`build_simple` / `build_scan`）にでき、どちらも同時に置いておけます。
+`menuconfig` の「XLX radio」→「Edition」でも選べます。
 `..\idf_env.bat` を使う場合は、このフォルダーで `..\idf_env.bat set-target esp32s3` などと同じように使えます。
 
 ## 最初の設定（USB シリアル、115200 bps でなくてもよい）
@@ -75,7 +87,26 @@ host xlx080.example.org               ← アドレスだけ変える（IP で�
 自動でつながり直します。リフレクター名を変えるときは、アドレスも一緒に入れてください（前のアドレスのままにならないように）。
 `status` で、いまの DNS 名と引いた結果の IP アドレスを確かめられます。
 そのほか：`show`（設定）、`status`（Wi-Fi・リンク・受信中の局・落ちたフレームの数）、`vol 0..20`、`mute`、`beep`（1 kHz を 1 秒、配線の確認）、
-`scan`（Wi-Fi の一覧）、`ip dhcp`／`ip 192.168.1.60 255.255.255.0 192.168.1.1`、`relink`、`factory`（設定を消す）。
+`wifiscan`（Wi-Fi の一覧）、`ip dhcp`／`ip 192.168.1.60 255.255.255.0 192.168.1.1`、`relink`、`factory`（設定を消す）。
+
+## スキャン（SCAN 版だけ）
+登録したチャンネル（リフレクター＋モジュール）を **1 秒ごと**に順に回り、交信が来たらそのチャンネルで止まります。
+交信が終わってから 5 秒たっても次の交信がなければ、また回り始めます。
+```
+scan add XLX080 ABCD                         ← XLX080 の A・B・C・D をまとめて登録（アドレスは refl の設定から）
+scan add XLX123 C xlx123.example.org dcs     ← ほかのリフレクター（アドレスは IP でも DNS 名でもよい）
+scan on                                      ← 回り始める（scan off で refl のチャンネルに戻る）
+scan                                         ← 一覧といまのチャンネル（> 印）
+scan del 3 / scan clear                      ← 3 番を消す／全部消す
+scan dwell 1000                              ← 1 チャンネルにいる時間（ミリ秒、300〜10000）
+scan hang 5                                  ← 交信のあと止まっている時間（秒）
+```
+チャンネルは 12 個まで登録でき、フラッシュに保存されます。つまみを長押しして、Z の次の「SCAN」で押すと、スキャンの入／切ができます。
+モジュールを選ぶとスキャンは止まります。
+
+**しくみと注意**：1 つのチャンネルにいる間だけ、そのモジュールにリンクします。次のチャンネルに移るときに、リンクを解除してからつなぎ直します。
+そのため、交信の始まりの部分を聞き逃すことがあります（その局が話している途中から聞こえ、相手のコールサインは「?」になることがあります）。
+応答のないチャンネルは 2 秒で飛ばします。リフレクターに 1 秒ごとにリンクと解除を送るので、回るチャンネルは必要なものだけにしてください。
 
 ## 画面
 ```

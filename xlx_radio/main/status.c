@@ -11,6 +11,7 @@ static SemaphoreHandle_t s_mx;
 static radio_status_t s_st;
 static radio_cfg_t s_cfg;
 static uint32_t s_gen;
+static scan_cfg_t s_scan;
 
 #define LOCK()   xSemaphoreTake(s_mx, portMAX_DELAY)
 #define UNLOCK() xSemaphoreGive(s_mx)
@@ -22,6 +23,7 @@ void status_init(const radio_cfg_t *cfg)
     s_st.link = LINK_NO_WIFI;
     s_cfg = *cfg;
     s_gen = 1;
+    scan_cfg_load(&s_scan);
 }
 
 void status_get(radio_status_t *out)
@@ -44,6 +46,40 @@ void status_set_addr(const char *ip, uint16_t port)
     snprintf(s_st.addr, sizeof(s_st.addr), "%s", ip);
     s_st.port = port;
     UNLOCK();
+}
+
+void status_set_target(const char *reflector, char module, uint8_t proto, bool scanning, int idx)
+{
+    LOCK();
+    snprintf(s_st.cur_reflector, sizeof(s_st.cur_reflector), "%s", reflector);
+    s_st.cur_module = module;
+    s_st.cur_proto = proto;
+    s_st.scanning = scanning;
+    s_st.scan_idx = idx;
+    UNLOCK();
+}
+
+void status_set_scan_hold(bool hold)
+{
+    LOCK();
+    s_st.scan_hold = hold;
+    UNLOCK();
+}
+
+void scan_get(scan_cfg_t *out)
+{
+    LOCK();
+    *out = s_scan;
+    UNLOCK();
+}
+
+bool scan_set(const scan_cfg_t *in, bool save)
+{
+    LOCK();
+    s_scan = *in;
+    s_gen++;
+    UNLOCK();
+    return save ? scan_cfg_save(in) : true;
 }
 
 void status_rx_start(const char *my, const char *suffix, const char *ur, const char *rpt1)

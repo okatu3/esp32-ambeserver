@@ -114,9 +114,18 @@ static void draw_main(void)
     char b[32];
 
     oled_clear();
-    snprintf(b, sizeof(b), "%s %c", cfg.reflector, cfg.module);
+    if (st.cur_reflector[0]) {
+        snprintf(b, sizeof(b), "%s %c", st.cur_reflector, st.cur_module);
+    } else {
+        snprintf(b, sizeof(b), "%s %c", cfg.reflector, cfg.module);
+    }
     oled_text2x(0, 0, b);
-    snprintf(b, sizeof(b), "%-11s %s", link_state_name(st.link), cfg.proto == REFL_DCS ? "DCS" : "DExtra");
+    if (st.scanning) {
+        snprintf(b, sizeof(b), "SCAN %-4s %-6s %s", st.scan_hold ? "HOLD" : "", st.link == LINK_UP ? "" : "...",
+                 st.cur_proto == REFL_DCS ? "DCS" : "DEx");
+    } else {
+        snprintf(b, sizeof(b), "%-11s %s", link_state_name(st.link), st.cur_proto == REFL_DCS ? "DCS" : "DExtra");
+    }
     oled_text(0, 2, b);
 
     if (st.rx_active) {
@@ -158,17 +167,27 @@ static void draw_main(void)
     oled_flush();
 }
 
-static void draw_select(char module)
+#define SEL_SCAN 26                   /* position after Z in the select menu */
+
+static void draw_select(int pos)
 {
     radio_cfg_t cfg;
+    scan_cfg_t sc;
     cfg_get(&cfg);
+    scan_get(&sc);
     char b[24];
     oled_clear();
-    oled_text(0, 0, "MODULE");
-    snprintf(b, sizeof(b), "%s  %c", cfg.reflector, module);
-    oled_text2x(0, 2, b);
-    oled_text(0, 5, "turn: A..Z");
-    oled_text(0, 6, "press: link");
+    oled_text(0, 0, XR_HAVE_SCAN ? "MODULE / SCAN" : "MODULE");
+    if (pos == SEL_SCAN) {
+        oled_text2x(0, 2, sc.on ? "SCAN OFF?" : "SCAN ON?");
+        snprintf(b, sizeof(b), "%u channel(s)", (unsigned)sc.n);
+        oled_text(0, 4, sc.n ? b : "list empty (console)");
+    } else {
+        snprintf(b, sizeof(b), "%s  %c", cfg.reflector, 'A' + pos);
+        oled_text2x(0, 2, b);
+    }
+    oled_text(0, 5, XR_HAVE_SCAN ? "turn: A..Z, SCAN" : "turn: A..Z");
+    oled_text(0, 6, "press: select");
     oled_text(0, 7, "hold: cancel");
     oled_flush();
 }
@@ -178,7 +197,7 @@ static void ui_task(void *arg)
 {
     (void)arg;
     bool selecting = false;
-    char sel = 'A';
+    int sel = 0;                  /* 0..25 = module A..Z, SEL_SCAN = scan on/off */
     int64_t t_down = -1;          /* ms when the button went down, -1 = up */
     bool long_done = false;
     int64_t t_last_input = 0, t_vol_change = -1;
@@ -220,7 +239,7 @@ static void ui_task(void *arg)
             if (long_press) {
                 radio_cfg_t c;
                 cfg_get(&c);
-                sel = c.module;
+                sel = c.module - 'A';
                 selecting = true;
             }
             if (t_vol_change >= 0 && t - t_vol_change > VOL_SAVE_MS) {
@@ -229,16 +248,31 @@ static void ui_task(void *arg)
             }
         } else {
             if (steps) {
-                int m = (sel - 'A' + steps) % 26;
-                sel = (char)('A' + (m < 0 ? m + 26 : m));
+                int npos = XR_HAVE_SCAN ? 27 : 26;   /* SIMPLE: no SCAN item */
+                int m = (sel + steps) % npos;
+                sel = m < 0 ? m + npos : m;
             }
             if (short_press) {
-                radio_cfg_t c;
-                cfg_get(&c);
-                if (c.module != sel) {
-                    c.module = sel;
-                    cfg_set(&c, true);                     /* the link task links to the new module */
-                    ESP_LOGI(TAG, "module %c selected", sel);
+                scan_cfg_t sc;
+                scan_get(&sc);
+                if (sel == SEL_SCAN) {
+                    if (sc.n > 0) {
+                        sc.on = !sc.on;
+                        scan_set(&sc, true);
+                        ESP_LOGI(TAG, "scan %s", sc.on ? "on" : "off");
+                    }
+                } else {
+                    radio_cfg_t c;
+                    cfg_get(&c);
+                    if (sc.on) {                           /* choosing a module ends the scan */
+                        sc.on = false;
+                        scan_set(&sc, true);
+                    }
+                    if (c.module != 'A' + sel) {
+                        c.module = (char)('A' + sel);
+                        cfg_set(&c, true);                 /* the link task links to the new module */
+                    }
+                    ESP_LOGI(TAG, "module %c selected", 'A' + sel);
                 }
                 selecting = false;
             }

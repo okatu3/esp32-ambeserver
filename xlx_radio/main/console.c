@@ -179,10 +179,16 @@ static void status(void)
     radio_cfg_t c;
     cfg_get(&c);
     if (st.addr[0]) {
-        outf("Link      : %s  %s %c  %s -> %s:%u\n", link_state_name(st.link), c.reflector, c.module, c.host, st.addr,
+        outf("Link      : %s  %s %c  -> %s:%u\n", link_state_name(st.link), st.cur_reflector, st.cur_module, st.addr,
              (unsigned)st.port);
     } else {
-        outf("Link      : %s  %s %c  %s (not resolved yet)\n", link_state_name(st.link), c.reflector, c.module, c.host);
+        outf("Link      : %s  %s %c  (address not resolved yet)\n", link_state_name(st.link), st.cur_reflector,
+             st.cur_module);
+    }
+    if (st.scanning) {
+        outf("Scan      : ON, channel %d%s\n", st.scan_idx + 1, st.scan_hold ? "  (holding: call heard)" : "");
+    } else {
+        outf("Host      : %s\n", c.host);
     }
     if (st.rx_active) {
         outf("Receiving : %s/%s  UR %s  RPT1 %s  \"%s\"\n", st.rx_my, st.rx_suffix, st.rx_ur, st.rx_rpt1, st.rx_msg);
@@ -202,7 +208,7 @@ static void help(void)
         "  wifi <SSID> [password]        Wi-Fi network (use \"quotes\" for spaces); reboot to apply\n"
         "  ip dhcp                       get the address by DHCP (default); reboot to apply\n"
         "  ip <addr> <mask> <gw> [dns]   static address; reboot to apply\n"
-        "  scan                          list Wi-Fi networks\n"
+        "  wifiscan                      list Wi-Fi networks\n"
         "  call <CALLSIGN>               your callsign for the link (required)\n"
         "  refl <NAME> <MODULE> [HOST] [dextra|dcs] [port]\n"
         "                                reflector; HOST = IP address or DNS name, e.g.\n"
@@ -213,12 +219,199 @@ static void help(void)
         "  module <A..Z>                 change only the module\n"
         "  proto <dextra|dcs>            link protocol (DExtra UDP 30001, DCS UDP 30051)\n"
         "  relink                        unlink and link again\n"
+#if XR_HAVE_SCAN
+        "  scan                          scan list and state\n"
+        "  scan add <NAME> <MODULES> [HOST] [dextra|dcs]\n"
+        "                                add channels, e.g.  scan add XLX080 ABCD\n"
+        "                                (HOST may be left out for a reflector already set or listed)\n"
+        "  scan del <n> | scan clear     remove channel n / all\n"
+        "  scan on | scan off            start / stop scanning (off = back to the 'refl' channel)\n"
+        "  scan dwell <ms>               time on each quiet channel (300..10000, default 1000)\n"
+        "  scan hang <s>                 stay after a call ended (0..600, default 5)\n"
+#endif
         "  vol <0..20>                   volume (14 = 0 dB)\n"
         "  mute | unmute\n"
         "  beep                          1 kHz test tone for 1 s (check the speaker wiring)\n"
         "  reboot\n"
         "  factory                       erase all settings and reboot\n");
 }
+
+#if XR_HAVE_SCAN
+static bool valid_host(const char *h)
+{
+    if (!h[0] || strlen(h) > RCFG_HOST_MAX) {
+        return false;
+    }
+    for (; *h; ++h) {
+        if (!isalnum((unsigned char)*h) && *h != '.' && *h != '-') {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void scan_list(void)
+{
+    scan_cfg_t sc;
+    radio_status_t st;
+    scan_get(&sc);
+    status_get(&st);
+    outf("Scan %s, %u channel(s), dwell %u ms, hang %u s\n", sc.on ? "ON" : "off", (unsigned)sc.n,
+         (unsigned)sc.dwell_ms, (unsigned)sc.hang_s);
+    for (int i = 0; i < sc.n; ++i) {
+        const scan_chan_t *c = &sc.ch[i];
+        bool here = st.scanning && st.scan_idx == i;
+        outf(" %c%2d  %-8s %c  %-6s %s%s\n", here ? '>' : ' ', i + 1, c->reflector, c->module,
+             c->proto == REFL_DCS ? "DCS" : "DExtra", c->host, here && st.scan_hold ? "  (holding: call heard)" : "");
+    }
+}
+
+static void scan_cmd(int argc, char **argv, const radio_cfg_t *rc)
+{
+    static scan_cfg_t sc;
+    scan_get(&sc);
+    const char *sub = argc >= 2 ? argv[1] : "";
+
+    if (argc == 1 || !strcasecmp(sub, "list")) {
+        scan_list();
+        return;
+    }
+    if (!strcasecmp(sub, "on") || !strcasecmp(sub, "off")) {
+        sc.on = !strcasecmp(sub, "on");
+        if (sc.on && sc.n == 0) {
+            out("ERR: the scan list is empty:  scan add XLX080 ABCD\n");
+            return;
+        }
+        scan_set(&sc, true) ? outf("scan %s\n", sc.on ? "ON" : "off") : out("ERR: save failed\n");
+        return;
+    }
+    if (!strcasecmp(sub, "clear")) {
+        sc.n = 0;
+        sc.on = false;
+        scan_set(&sc, true);
+        out("scan list cleared\n");
+        return;
+    }
+    if (!strcasecmp(sub, "del") && argc == 3) {
+        int i = atoi(argv[2]);
+        if (i < 1 || i > sc.n) {
+            out("ERR: no such channel (see 'scan')\n");
+            return;
+        }
+        memmove(&sc.ch[i - 1], &sc.ch[i], (size_t)(sc.n - i) * sizeof(sc.ch[0]));
+        sc.n--;
+        if (sc.n == 0) {
+            sc.on = false;
+        }
+        scan_set(&sc, true);
+        scan_list();
+        return;
+    }
+    if (!strcasecmp(sub, "dwell") && argc == 3) {
+        int v = atoi(argv[2]);
+        if (v < 300 || v > 10000) {
+            out("ERR: dwell 300..10000 ms\n");
+            return;
+        }
+        sc.dwell_ms = (uint16_t)v;
+        scan_set(&sc, true);
+        outf("dwell %d ms\n", v);
+        return;
+    }
+    if (!strcasecmp(sub, "hang") && argc == 3) {
+        int v = atoi(argv[2]);
+        if (v < 0 || v > 600) {
+            out("ERR: hang 0..600 s\n");
+            return;
+        }
+        sc.hang_s = (uint16_t)v;
+        scan_set(&sc, true);
+        outf("hang %d s\n", v);
+        return;
+    }
+    if (!strcasecmp(sub, "add") && argc >= 4 && argc <= 6) {
+        char *name = argv[2], *mods = argv[3];
+        upcase(name);
+        upcase(mods);
+        if (!radio_cfg_valid_reflector(name) || !mods[0]) {
+            out("ERR: e.g.  scan add XLX080 ABCD  or  scan add XLX123 C xlx123.example.org dcs\n");
+            return;
+        }
+        for (const char *m = mods; *m; ++m) {
+            if (!isalpha((unsigned char)*m)) {
+                out("ERR: modules are letters A..Z, e.g. ABCD\n");
+                return;
+            }
+        }
+        /* address and protocol: given, or taken from the reflector already set or already in the list */
+        const char *host = NULL;
+        uint8_t proto = REFL_DEXTRA;
+        uint16_t port = 0;
+        if (!strcmp(name, rc->reflector)) {
+            host = rc->host;
+            proto = rc->proto;
+            port = rc->port;
+        }
+        for (int i = 0; i < sc.n && !host; ++i) {
+            if (!strcmp(sc.ch[i].reflector, name)) {
+                host = sc.ch[i].host;
+                proto = sc.ch[i].proto;
+                port = sc.ch[i].port;
+            }
+        }
+        if (argc >= 5) {
+            if (!valid_host(argv[4])) {
+                out("ERR: host is an IPv4 address or a DNS name\n");
+                return;
+            }
+            host = argv[4];
+            port = 0;
+        }
+        if (argc == 6) {
+            if (!strcasecmp(argv[5], "dcs")) {
+                proto = REFL_DCS;
+            } else if (!strcasecmp(argv[5], "dextra")) {
+                proto = REFL_DEXTRA;
+            } else {
+                out("ERR: protocol is dextra or dcs\n");
+                return;
+            }
+            port = 0;
+        }
+        if (!host) {
+            outf("ERR: give the address of %s (IP or DNS name):  scan add %s %s <HOST>\n", name, name, mods);
+            return;
+        }
+        int added = 0;
+        for (const char *m = mods; *m; ++m) {
+            if (sc.n >= SCAN_MAX) {
+                outf("ERR: the list holds %d channels\n", SCAN_MAX);
+                break;
+            }
+            bool dup = false;
+            for (int i = 0; i < sc.n; ++i) {
+                dup |= !strcmp(sc.ch[i].reflector, name) && sc.ch[i].module == *m;
+            }
+            if (dup) {
+                continue;
+            }
+            scan_chan_t *c = &sc.ch[sc.n++];
+            memset(c, 0, sizeof(*c));
+            snprintf(c->reflector, sizeof(c->reflector), "%s", name);
+            c->module = *m;
+            c->proto = proto;
+            c->port = port;
+            snprintf(c->host, sizeof(c->host), "%s", host);
+            added++;
+        }
+        scan_set(&sc, true);
+        outf("%d channel(s) added%s\n", added, sc.on ? "" : "  (start with 'scan on')");
+        scan_list();
+        return;
+    }
+    out("ERR: see 'help' for the scan commands\n");
+}
+#endif
 
 static void execute(char *line)
 {
@@ -243,8 +436,14 @@ static void execute(char *line)
         show();
     } else if (!strcmp(cmd, "status")) {
         status();
-    } else if (!strcmp(cmd, "scan")) {
+    } else if (!strcmp(cmd, "wifiscan")) {
         wifi_net_scan_print(out);
+    } else if (!strcmp(cmd, "scan")) {
+#if XR_HAVE_SCAN
+        scan_cmd(argc, argv, &c);
+#else
+        out("scan is not in the SIMPLE edition (Wi-Fi networks: wifiscan)\n");
+#endif
     } else if (!strcmp(cmd, "wifi") && (argc == 2 || argc == 3)) {
         const char *pass = argc == 3 ? argv[2] : "";
         if (!cfg_valid_ssid(argv[1]) || !cfg_valid_pass(pass)) {
@@ -388,7 +587,7 @@ static void console_task(void *arg)
     (void)arg;
     static char line[160];
     vTaskDelay(pdMS_TO_TICKS(500));
-    out("\n=== XLX radio (D-STAR reflector receiver) ===  type 'help'\n");
+    out("\n=== XLX radio " XR_EDITION " (D-STAR reflector receiver) ===  type 'help'\n");
     radio_cfg_t c;
     cfg_get(&c);
     if (!c.net.ssid[0]) {

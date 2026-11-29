@@ -17,6 +17,9 @@
 
 static const char *TAG = "link";
 
+/* Messages that would repeat every second while scanning go to debug level then. */
+#define LOG_QUIET(quiet, ...) do { if (quiet) { ESP_LOGD(TAG, __VA_ARGS__); } else { ESP_LOGI(TAG, __VA_ARGS__); } } while (0)
+
 /* Same timing as dstar_pc/engine.c */
 #define CONNECT_RETRY_MS  5000
 #define KEEPALIVE_MS      3000
@@ -24,6 +27,7 @@ static const char *TAG = "link";
 #define STREAM_TIMEOUT_MS 1000
 #define REFUSED_RETRY_MS  60000
 #define RESOLVE_AGAIN_MS  30000    /* no ACK for this long: look the host name up again (dynamic DNS) */
+#define SCAN_NO_ACK_MS    2000       /* scanning: give up on a channel that does not answer within this */
 #define MAX_GAP_FILL      10        /* missing frames we fill with silence; a bigger jump is treated as a resync */
 
 static int64_t now_ms(void)
@@ -126,6 +130,8 @@ static void link_task(void *arg)
 {
     (void)arg;
     static uint8_t pkt[REFL_MAX_PKT];
+    int scan_idx = 0;
+    uint32_t last_gen = 0;
 
     for (;;) {
         /* ---- wait for the network and a callsign */
@@ -144,15 +150,41 @@ static void link_task(void *arg)
             }
             continue;
         }
+        static scan_cfg_t sc;
+        scan_get(&sc);
+        bool scanning = XR_HAVE_SCAN && sc.on && sc.n > 0;
+        if (gen != last_gen) {
+            scan_idx = 0;                     /* settings changed: scan from the first channel */
+            last_gen = gen;
+        }
         refl_cfg_t rc;
         radio_cfg_to_refl(&cfg, &rc);
+        const char *host = cfg.host;
+        uint16_t port = radio_cfg_port(&cfg);
+        if (scanning) {
+            scan_idx %= sc.n;
+            const scan_chan_t *ch = &sc.ch[scan_idx];
+            rc.proto = (refl_proto_t)ch->proto;
+            snprintf(rc.reflector, sizeof(rc.reflector), "%s", ch->reflector);
+            rc.module = ch->module;
+            host = ch->host;
+            port = ch->port ? ch->port : refl_default_port(rc.proto);
+        }
+        status_set_target(rc.reflector, rc.module, (uint8_t)rc.proto, scanning, scan_idx);
+        status_set_scan_hold(false);
 
         status_set_link(LINK_RESOLVING);
         struct sockaddr_in to;
         status_set_addr("", 0);
-        if (!resolve(cfg.host, radio_cfg_port(&cfg), &to)) {
-            ESP_LOGW(TAG, "cannot resolve %s (DNS), retrying in 5 s", cfg.host);
-            vTaskDelay(pdMS_TO_TICKS(5000));
+        if (!resolve(host, port, &to)) {
+            if (scanning) {
+                ESP_LOGW(TAG, "scan: cannot resolve %s, next channel", host);
+                scan_idx++;
+                vTaskDelay(pdMS_TO_TICKS(200));
+            } else {
+                ESP_LOGW(TAG, "cannot resolve %s (DNS), retrying in 5 s", host);
+                vTaskDelay(pdMS_TO_TICKS(5000));
+            }
             continue;
         }
         int sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
@@ -163,26 +195,39 @@ static void link_task(void *arg)
         struct timeval tv = { .tv_sec = 0, .tv_usec = 20000 };
         setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
         /* Bind to the protocol port when it is free: some reflectors answer only to the standard source port. */
-        struct sockaddr_in me = { .sin_family = AF_INET, .sin_port = htons(radio_cfg_port(&cfg)),
+        struct sockaddr_in me = { .sin_family = AF_INET, .sin_port = htons(port),
                                   .sin_addr.s_addr = htonl(INADDR_ANY) };
         if (bind(sock, (struct sockaddr *)&me, sizeof(me)) != 0) {
-            ESP_LOGW(TAG, "local port %u busy, using any port", (unsigned)radio_cfg_port(&cfg));
+            ESP_LOGW(TAG, "local port %u busy, using any port", (unsigned)port);
         }
         char ipstr[16];
         inet_ntoa_r(to.sin_addr, ipstr, sizeof(ipstr));
-        ESP_LOGI(TAG, "%s %s %c at %s:%u as %s %c", rc.proto == REFL_DCS ? "DCS" : "DExtra", rc.reflector, rc.module,
+        LOG_QUIET(scanning, "%s %s %c at %s:%u as %s %c", rc.proto == REFL_DCS ? "DCS" : "DExtra", rc.reflector, rc.module,
                  ipstr, (unsigned)ntohs(to.sin_port), rc.mycall, rc.mymod);
 
         status_set_addr(ipstr, ntohs(to.sin_port));
         link_state_t link = LINK_CONNECTING;
         status_set_link(link);
-        int64_t t_try = -1000000, t_ka = 0, t_rx = now_ms(), t_conn = now_ms();
+        int64_t t_try = -1000000, t_ka = 0, t_rx = now_ms(), t_conn = now_ms(), t_up = 0;
         memset(&R, 0, sizeof(R));
         bool again = false;          /* leave the loop and resolve the host name again */
+        bool sent_connect = false;
+        bool heard = false;          /* scanning: something was heard on this channel */
 
         while (cfg_generation() == gen && have_ip() && !again) {
             int64_t t = now_ms();
-            if (link == LINK_CONNECTING && t - t_conn > RESOLVE_AGAIN_MS) {
+            if (scanning) {
+                /* Stay while a call is heard and for hang_s after it; otherwise move on after dwell_ms (or
+                 * after SCAN_NO_ACK_MS when the channel does not answer). */
+                bool hold = R.active || (heard && t - R.ended_at < (int64_t)sc.hang_s * 1000);
+                status_set_scan_hold(hold);
+                bool done = link == LINK_UP ? t - t_up > sc.dwell_ms
+                                            : t - t_conn > (sc.dwell_ms > SCAN_NO_ACK_MS ? sc.dwell_ms : SCAN_NO_ACK_MS);
+                if (!hold && done) {
+                    scan_idx++;
+                    break;
+                }
+            } else if (link == LINK_CONNECTING && t - t_conn > RESOLVE_AGAIN_MS) {
                 again = true;        /* the reflector may have moved to another address */
                 break;
             }
@@ -191,11 +236,12 @@ static void link_task(void *arg)
                 size_t n = refl_connect(&rc, pkt);
                 sendto(sock, pkt, n, 0, (struct sockaddr *)&to, sizeof(to));
                 t_try = t;
+                sent_connect = true;
                 if (link == LINK_REFUSED) {
                     link = LINK_CONNECTING;
                     status_set_link(link);
                 }
-                ESP_LOGI(TAG, "connecting ...");
+                LOG_QUIET(scanning, "connecting ...");
             }
             if (link == LINK_UP && t - t_ka > KEEPALIVE_MS) {
                 size_t n = refl_keepalive(&rc, pkt);
@@ -221,7 +267,9 @@ static void link_task(void *arg)
                     link = LINK_UP;
                     status_set_link(link);
                     t_ka = 0;
-                    ESP_LOGI(TAG, "linked to %s %c", rc.reflector, rc.module);
+                    t_up = t;
+                    LOG_QUIET(scanning, "linked to %s %c", rc.reflector,
+                                  rc.module);
                 } else if (r.kind == RP_NAK) {
                     ESP_LOGE(TAG, "the reflector refused the link (NAK): callsign not allowed or wrong module");
                     rx_finish("");
@@ -234,6 +282,10 @@ static void link_task(void *arg)
                         /* DExtra sends the header first; if we joined in the middle of a call (or the header
                          * was lost) start anyway with an unknown caller. DCS carries it in every packet. */
                         rx_start(r.has_header ? r.header : NULL, r.sid, t);
+                        if (scanning && !heard) {
+                            ESP_LOGI(TAG, "scan: stopped on %s %c", rc.reflector, rc.module);
+                        }
+                        heard = true;
                     }
                     if (r.kind == RP_VOICE && R.active && r.sid == R.sid) {
                         if (r.end) {
@@ -249,12 +301,13 @@ static void link_task(void *arg)
             }
         }
 
-        /* settings changed or Wi-Fi lost */
+        /* settings changed, Wi-Fi lost or the next scan channel. Unlink even when no ACK came yet: a late
+         * ACK would leave the reflector sending us this module while we listen to the next one. */
         rx_finish("");
-        if (link == LINK_UP) {
+        if (sent_connect) {
             size_t n = refl_disconnect(&rc, pkt);
             sendto(sock, pkt, n, 0, (struct sockaddr *)&to, sizeof(to));
-            ESP_LOGI(TAG, "unlinked");
+            LOG_QUIET(scanning, "unlinked");
         }
         close(sock);
     }

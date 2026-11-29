@@ -1,5 +1,17 @@
 menu "XLX radio"
 
+    choice XR_EDITION
+        prompt "Edition"
+        default XR_EDITION_SIMPLE
+        help
+            SIMPLE: stays on one reflector module. SCAN: also visits a list of channels in turn and stops on the
+            one where a call is heard. The two are built from the same source (see README: build_simple / build_scan).
+        config XR_EDITION_SIMPLE
+            bool "SIMPLE (one channel)"
+        config XR_EDITION_SCAN
+            bool "SCAN (channel scan)"
+    endchoice
+
     menu "Defaults (until changed with the console)"
         config XR_DEF_REFLECTOR
             string "Reflector name"
