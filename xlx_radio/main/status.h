@@ -29,6 +29,8 @@ typedef struct {
     uint32_t lost_frames;         /* frames missing in the stream (packet loss), since boot */
     uint32_t underruns;           /* times the jitter buffer ran empty during a call */
     bool muted;
+    char addr[16];                /* reflector address the host name resolved to ("" = not yet) */
+    uint16_t port;
 } radio_status_t;
 
 void status_init(const radio_cfg_t *cfg);
@@ -36,6 +38,7 @@ void status_init(const radio_cfg_t *cfg);
 /* Status snapshot / update. */
 void status_get(radio_status_t *out);
 void status_set_link(link_state_t s);
+void status_set_addr(const char *ip, uint16_t port);
 void status_rx_start(const char *my, const char *suffix, const char *ur, const char *rpt1);
 void status_rx_message(const char *msg);
 void status_rx_level(float dbfs);

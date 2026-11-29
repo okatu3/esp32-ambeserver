@@ -23,6 +23,7 @@ static const char *TAG = "link";
 #define LINK_TIMEOUT_MS   30000
 #define STREAM_TIMEOUT_MS 1000
 #define REFUSED_RETRY_MS  60000
+#define RESOLVE_AGAIN_MS  30000    /* no ACK for this long: look the host name up again (dynamic DNS) */
 #define MAX_GAP_FILL      10        /* missing frames we fill with silence; a bigger jump is treated as a resync */
 
 static int64_t now_ms(void)
@@ -148,8 +149,9 @@ static void link_task(void *arg)
 
         status_set_link(LINK_RESOLVING);
         struct sockaddr_in to;
+        status_set_addr("", 0);
         if (!resolve(cfg.host, radio_cfg_port(&cfg), &to)) {
-            ESP_LOGW(TAG, "cannot resolve %s, retrying", cfg.host);
+            ESP_LOGW(TAG, "cannot resolve %s (DNS), retrying in 5 s", cfg.host);
             vTaskDelay(pdMS_TO_TICKS(5000));
             continue;
         }
@@ -171,13 +173,19 @@ static void link_task(void *arg)
         ESP_LOGI(TAG, "%s %s %c at %s:%u as %s %c", rc.proto == REFL_DCS ? "DCS" : "DExtra", rc.reflector, rc.module,
                  ipstr, (unsigned)ntohs(to.sin_port), rc.mycall, rc.mymod);
 
+        status_set_addr(ipstr, ntohs(to.sin_port));
         link_state_t link = LINK_CONNECTING;
         status_set_link(link);
-        int64_t t_try = -1000000, t_ka = 0, t_rx = now_ms();
+        int64_t t_try = -1000000, t_ka = 0, t_rx = now_ms(), t_conn = now_ms();
         memset(&R, 0, sizeof(R));
+        bool again = false;          /* leave the loop and resolve the host name again */
 
-        while (cfg_generation() == gen && have_ip()) {
+        while (cfg_generation() == gen && have_ip() && !again) {
             int64_t t = now_ms();
+            if (link == LINK_CONNECTING && t - t_conn > RESOLVE_AGAIN_MS) {
+                again = true;        /* the reflector may have moved to another address */
+                break;
+            }
             if ((link == LINK_CONNECTING && t - t_try > CONNECT_RETRY_MS) ||
                 (link == LINK_REFUSED && t - t_try > REFUSED_RETRY_MS)) {
                 size_t n = refl_connect(&rc, pkt);
@@ -195,11 +203,11 @@ static void link_task(void *arg)
                 t_ka = t;
             }
             if (link == LINK_UP && t - t_rx > LINK_TIMEOUT_MS) {
-                ESP_LOGW(TAG, "nothing from the reflector for 30 s: linking again");
+                ESP_LOGW(TAG, "nothing from the reflector for 30 s: looking up the host and linking again");
                 rx_finish(" (link lost)");
                 link = LINK_CONNECTING;
                 status_set_link(link);
-                t_try = -1000000;
+                again = true;
             }
 
             struct sockaddr_in from;

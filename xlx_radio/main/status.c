@@ -38,6 +38,14 @@ void status_set_link(link_state_t s)
     UNLOCK();
 }
 
+void status_set_addr(const char *ip, uint16_t port)
+{
+    LOCK();
+    snprintf(s_st.addr, sizeof(s_st.addr), "%s", ip);
+    s_st.port = port;
+    UNLOCK();
+}
+
 void status_rx_start(const char *my, const char *suffix, const char *ur, const char *rpt1)
 {
     LOCK();

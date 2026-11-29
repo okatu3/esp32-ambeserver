@@ -176,7 +176,14 @@ static void status(void)
     radio_status_t st;
     status_get(&st);
     wifi_net_print_status(out);
-    outf("Link      : %s\n", link_state_name(st.link));
+    radio_cfg_t c;
+    cfg_get(&c);
+    if (st.addr[0]) {
+        outf("Link      : %s  %s %c  %s -> %s:%u\n", link_state_name(st.link), c.reflector, c.module, c.host, st.addr,
+             (unsigned)st.port);
+    } else {
+        outf("Link      : %s  %s %c  %s (not resolved yet)\n", link_state_name(st.link), c.reflector, c.module, c.host);
+    }
     if (st.rx_active) {
         outf("Receiving : %s/%s  UR %s  RPT1 %s  \"%s\"\n", st.rx_my, st.rx_suffix, st.rx_ur, st.rx_rpt1, st.rx_msg);
     }
@@ -198,7 +205,11 @@ static void help(void)
         "  scan                          list Wi-Fi networks\n"
         "  call <CALLSIGN>               your callsign for the link (required)\n"
         "  refl <NAME> <MODULE> [HOST] [dextra|dcs] [port]\n"
-        "                                reflector, e.g.  refl XLX080 B 121.81.85.6\n"
+        "                                reflector; HOST = IP address or DNS name, e.g.\n"
+        "                                  refl XLX080 B 121.81.85.6\n"
+        "                                  refl XLX123 C xlx123.example.org dcs\n"
+        "                                (HOST may be left out only when NAME stays the same)\n"
+        "  host <HOST>                   change only the address (IP or DNS name)\n"
         "  module <A..Z>                 change only the module\n"
         "  proto <dextra|dcs>            link protocol (DExtra UDP 30001, DCS UDP 30051)\n"
         "  relink                        unlink and link again\n"
@@ -279,12 +290,23 @@ static void execute(char *line)
             out("ERR: e.g.  refl XLX080 B 121.81.85.6 dextra\n");
             return;
         }
+        if (argc < 4 && strcmp(c.reflector, argv[1]) != 0) {
+            outf("ERR: give the address of %s too (IP or DNS name), e.g.  refl %s %c xlx.example.org\n", argv[1], argv[1],
+                 argv[2][0]);
+            return;
+        }
         snprintf(c.reflector, sizeof(c.reflector), "%s", argv[1]);
         c.module = argv[2][0];
         if (argc >= 4) {
             if (strlen(argv[3]) > RCFG_HOST_MAX) {
                 out("ERR: host name too long\n");
                 return;
+            }
+            for (const char *h = argv[3]; *h; ++h) {
+                if (!isalnum((unsigned char)*h) && *h != '.' && *h != '-') {
+                    out("ERR: host is an IPv4 address or a DNS name (letters, digits, '.', '-')\n");
+                    return;
+                }
             }
             snprintf(c.host, sizeof(c.host), "%s", argv[3]);
         }
@@ -309,6 +331,19 @@ static void execute(char *line)
         }
         cfg_set(&c, true) ? out("saved. Linking.\n") : out("ERR: save failed\n");
         show();
+    } else if (!strcmp(cmd, "host") && argc == 2) {
+        if (strlen(argv[1]) > RCFG_HOST_MAX) {
+            out("ERR: host name too long\n");
+            return;
+        }
+        for (const char *h = argv[1]; *h; ++h) {
+            if (!isalnum((unsigned char)*h) && *h != '.' && *h != '-') {
+                out("ERR: host is an IPv4 address or a DNS name (letters, digits, '.', '-')\n");
+                return;
+            }
+        }
+        snprintf(c.host, sizeof(c.host), "%s", argv[1]);
+        cfg_set(&c, true) ? outf("saved: host %s. Linking.\n", c.host) : out("ERR: save failed\n");
     } else if (!strcmp(cmd, "module") && argc == 2 && strlen(argv[1]) == 1 && isalpha((unsigned char)argv[1][0])) {
         c.module = (char)toupper((unsigned char)argv[1][0]);
         cfg_set(&c, true) ? outf("saved: module %c. Linking.\n", c.module) : out("ERR: save failed\n");
