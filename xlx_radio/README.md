@@ -25,7 +25,13 @@
 
 ESP32-S3 には D/A が内蔵されていないので、音は I2S の D/A 基板から出します。
 
-## 配線（既定のピン。`idf.py menuconfig` →「XLX radio」→「Pins」で変えられる）
+## 配線
+
+![配線図](docs/wiring.png)
+
+（元の図は [docs/wiring.svg](docs/wiring.svg)）
+
+### ピンの一覧（既定のピン。`idf.py menuconfig` →「XLX radio」→「Pins」で変えられる）
 | つなぐ先 | ピン | ESP32-S3 |
 |---|---|---|
 | MAX98357A | VIN / GND | 5V / GND |
