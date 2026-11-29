@@ -9,6 +9,8 @@
  *   c CALL       set the callsign (kept)      s        status
  *   lvl DB       TX level of +-3 symbols, dBFS (default -10)    inv   invert the TX polarity
  *   mic DB       mic gain 0..24 dB            vol N    voice volume 0..33 (30 = 0 dB)
+ *   mic ext      take the voice from an external mic on the LINE IN ring (left ADC, LIN2); "mic board" = the
+ *                board mic (LIN1, the default). Kept.
  *   rxg DB       radio input (LINE IN) gain, 0..24 dB in 3 dB steps (kept)
  *   mute V E     do not play a received voice frame whose Viterbi metric (bits) is above V or EVM above E
  *                (kept; "mute 0" plays everything)       qlog  print the quality of every received frame
@@ -61,7 +63,7 @@ static const int KEY_PINS[6] = { 36, 13, 19, 23, 18, 5 };
  * the radio shows up only when the right ADC is on RIN2, and only in word 1; the left ADC on LIN1 or LIN2 stays
  * quiet. So on this board the LINE IN tip goes to RIN2 (right ADC, word 1), and the board mic is taken from LIN1
  * (left ADC, word 0): ES_IN_SPLIT = LIN1/RIN2, so the radio and the mic work at the same time. */
-#define IN_MIC     0            /* left ADC: LIN1 = board mic */
+#define IN_MIC     0            /* left ADC: LIN1 = board mic, or LIN2 = external mic ("mic ext") */
 #define IN_LINE    1            /* right ADC: RIN2 = LINE IN tip (from the radio) */
 
 /* ------------------------------------------------------------------ settings */
@@ -69,6 +71,7 @@ static char s_call[10] = "N0CALL";
 static float s_tx_dbfs = -10.0f;
 static bool s_tx_invert;
 static int s_mic_db = 24, s_vol = 30;
+static bool s_mic_ext;                            /* voice from the LINE IN ring (LIN2) instead of the board mic */
 static int s_rx_db;                               /* radio input gain (LINE IN), 0..24 dB */
 static int s_mute_vit = 35;                       /* bad-frame mute: Viterbi metric in bits, 0 = off */
 static float s_mute_evm = 0.5f;                   /* bad-frame mute: EVM */
@@ -101,6 +104,9 @@ static void settings_load(void)
         }
         if (nvs_get_i32(h, "mic", &v) == ESP_OK) {
             s_mic_db = (int)v;
+        }
+        if (nvs_get_i32(h, "micext", &v) == ESP_OK) {
+            s_mic_ext = v != 0;
         }
         if (nvs_get_i32(h, "rxg", &v) == ESP_OK && v >= 0 && v <= 24) {
             s_rx_db = (int)v;
@@ -148,6 +154,7 @@ static void settings_save(void)
         nvs_set_i32(h, "mutev", s_mute_vit);
         nvs_set_i32(h, "mutee", (int32_t)(s_mute_evm * 1000.0f + 0.5f));
         nvs_set_i32(h, "rxg", s_rx_db);
+        nvs_set_i32(h, "micext", s_mic_ext ? 1 : 0);
         nvs_set_i32(h, "can", s_can);
         nvs_set_i32(h, "mode", (int32_t)s_mode);
         nvs_set_i32(h, "pttio", s_ptt_gpio);
@@ -837,16 +844,24 @@ void app_set_tx_level(float dbfs)
     settings_save();
 }
 
-/* left ADC = LIN1 (board mic, mic gain), right ADC = RIN2 (LINE IN tip = the radio, rxg) */
+/* left ADC = LIN1 (board mic) or LIN2 (external mic on the LINE IN ring), with the mic gain;
+ * right ADC = RIN2 (LINE IN tip = the radio, rxg). The right ADC stays on RIN2 either way. */
 static void apply_input(void)
 {
-    es8388_set_input(ES_IN_SPLIT, 0);
+    es8388_set_input(s_mic_ext ? ES_IN_LINE : ES_IN_SPLIT, 0);
     es8388_set_gains(s_mic_db, s_rx_db);
 }
 
 void app_set_mic(int db)
 {
     s_mic_db = db;
+    apply_input();
+    settings_save();
+}
+
+static void app_set_mic_ext(bool ext)
+{
+    s_mic_ext = ext;
     apply_input();
     settings_save();
 }
@@ -919,7 +934,8 @@ static void status(void)
            s_tx_invert ? " (inverted)" : "", s_mic_db, s_vol, s_can);
     printf("destination %s%s, relay %s answers %s, reflectors %s\n", s_dst, s_dst_once ? " (next only)" : "",
            s_relay_call[0] ? s_relay_call : "(not learned)", s_relay_state[0] ? s_relay_state : "-", s_refl);
-    printf("radio input: LINE IN tip (RIN2), gain %d dB; board mic LIN1\n", s_rx_db);
+    printf("radio input: LINE IN tip (RIN2), gain %d dB; voice from %s\n", s_rx_db,
+           s_mic_ext ? "external mic (LINE IN ring, LIN2)" : "board mic (LIN1)");
     if (s_mute_vit > 0) {
         printf("bad-frame mute: Viterbi above %d bits or EVM above %.2f\n", s_mute_vit, s_mute_evm);
     } else {
@@ -1073,6 +1089,9 @@ static void console_task(void *arg)
             apply_input();
             settings_save();
             printf("radio input gain %d dB (saved)\n", s_rx_db);
+        } else if (!strcmp(line, "mic ext") || !strcmp(line, "mic board")) {
+            app_set_mic_ext(line[4] == 'e');
+            printf("voice from %s (saved)\n", s_mic_ext ? "external mic (LINE IN ring, LIN2)" : "board mic (LIN1)");
         } else if (!strncmp(line, "mic ", 4)) {
             app_set_mic(atoi(line + 4));
             printf("mic gain %d dB\n", s_mic_db);
