@@ -16,6 +16,10 @@
  *                (kept; "mute 0" plays everything)       qlog  print the quality of every received frame
  *   ptt G [D H]  key the radio from GPIO G while transmitting (active high, through a transistor or an optocoupler
  *                to the DATA jack PTT pin), D ms before the preamble, H ms after the last symbol (kept; "ptt 0" = off)
+ *   pttin G      a PTT switch on GPIO G (to GND, internal pull-up), e.g. the switch of an external hand mic: hold to
+ *                transmit, like KEY1 (kept; "pttin 0" = off)
+ *   tot S        transmit time-out: a held PTT ("t", KEY1, pttin) stops after S seconds and must be released before
+ *                the next transmission (kept; default 180, "tot 0" = off)
  * Front panel (ui.c): a menu for a rotary encoder and a 21 x 8 character screen; until they are fitted, the serial
  * console drives it: r / l (turn), p (push), b (long push), "ui" prints the screen, "ui auto" on every change.
  * Tasks: audio (core 0: I2S, resampling, modulator output, demodulator), codec (core 1: Codec 2, framing), ui. */
@@ -83,6 +87,8 @@ static char s_relay_call[10];                     /* the relay that answers our 
 static int s_ptt_gpio;                            /* radio PTT output, active high; 0 = off (the default) */
 static int s_ptt_delay_ms = 150;                  /* radio key-up time before the preamble */
 static int s_ptt_hang_ms = 150;                   /* keep the radio keyed after the last symbol */
+static int s_pttin_gpio;                          /* external PTT switch input, active low; 0 = off (the default) */
+static int s_tot_s = 180;                         /* transmit time-out in seconds, 0 = off */
 
 /* GPIOs free on the ES8388 audio kit and safe as an output: not I2S (0 25 26 27 35), I2C (32 33), the speaker
  * amplifier (21), KEY1 (36), input-only pins (34-39), UART (1 3), flash/PSRAM (6-11 16 17) or strapping pins that
@@ -135,6 +141,12 @@ static void settings_load(void)
         if (nvs_get_i32(h, "ptth", &v) == ESP_OK && v >= 0 && v <= 1000) {
             s_ptt_hang_ms = (int)v;
         }
+        if (nvs_get_i32(h, "pttin", &v) == ESP_OK && (v == 0 || (ptt_gpio_ok((int)v) && v != s_ptt_gpio))) {
+            s_pttin_gpio = (int)v;
+        }
+        if (nvs_get_i32(h, "tot", &v) == ESP_OK && v >= 0 && v <= 600) {
+            s_tot_s = (int)v;
+        }
         n = sizeof(s_refl);
         nvs_get_str(h, "refl", s_refl, &n);
         n = sizeof(s_relay_call);
@@ -160,6 +172,8 @@ static void settings_save(void)
         nvs_set_i32(h, "pttio", s_ptt_gpio);
         nvs_set_i32(h, "pttd", s_ptt_delay_ms);
         nvs_set_i32(h, "ptth", s_ptt_hang_ms);
+        nvs_set_i32(h, "pttin", s_pttin_gpio);
+        nvs_set_i32(h, "tot", s_tot_s);
         nvs_set_str(h, "refl", s_refl);
         nvs_set_str(h, "relay", s_relay_call);
         nvs_commit(h);
@@ -477,8 +491,25 @@ static void ptt_config(int old_gpio)
     s_ptt_idle_us = 0;
 }
 
+/* external PTT switch (pttin): an input with the internal pull-up, pressed = low, debounced in codec_task */
+static void pttin_config(int old_gpio)
+{
+    if (old_gpio > 0 && old_gpio != s_pttin_gpio) {
+        gpio_reset_pin(old_gpio);
+    }
+    if (s_pttin_gpio > 0) {
+        gpio_config_t c = { .pin_bit_mask = 1ULL << s_pttin_gpio, .mode = GPIO_MODE_INPUT,
+                            .pull_up_en = GPIO_PULLUP_ENABLE };
+        gpio_config(&c);
+    }
+}
+
+static int64_t s_tx_start_us;                     /* when the current transmission started (time-out) */
+static bool s_tot_lock;                           /* timed out: ignore the PTT until it is released */
+
 static void tx_start(void)
 {
+    s_tx_start_us = esp_timer_get_time();
     build_lsf();
     m17_mod_init(&s_mod, 32767.0f * powf(10.0f, s_tx_dbfs / 20.0f));
     ring_clear(&s_mic8);
@@ -706,12 +737,30 @@ static void codec_task(void *arg)
             rx_frame(m);
         }
         bool key = gpio_get_level(KEY_PTT) == 0;
-        bool want = s_ptt_req || key || s_tx_test_frames > 0;
+        static int ext_cnt;                       /* external PTT switch, 10 ms debounce (2 ms loop) */
+        static bool ext;
+        if (s_pttin_gpio > 0) {
+            bool lvl = gpio_get_level(s_pttin_gpio) == 0;
+            if (lvl == ext) {
+                ext_cnt = 0;
+            } else if (++ext_cnt >= 5) {
+                ext = lvl;
+                ext_cnt = 0;
+            }
+        } else {
+            ext = false;
+        }
+        if (s_tot_lock && !key && !ext && !s_ptt_req) {
+            s_tot_lock = false;                   /* released after a time-out: the next press transmits again */
+            printf("PTT released, ready\n");
+        }
+        key = !s_tot_lock && (key || ext || s_ptt_req);   /* held PTT: KEY1, the external switch or "t" */
+        bool want = key || s_tx_test_frames > 0;
         if (want && !s_tx_active) {
             tx_start();
         }
         if (s_tx_active) {
-            while (ring_count(&s_mic8) >= 320 && (s_ptt_req || key || s_tx_test_frames > 0)) {
+            while (ring_count(&s_mic8) >= 320 && (key || s_tx_test_frames > 0)) {
                 ring_get(&s_mic8, pcm, 320);
                 if (s_tx_silent && s_tx_test_frames > 0) {      /* a relay command: a short, silent call */
                     memset(pcm, 0, sizeof(pcm));
@@ -736,7 +785,14 @@ static void codec_task(void *arg)
                     s_tx_silent = false;
                 }
             }
-            if (s_tx_active && !(s_ptt_req || key || s_tx_test_frames > 0)) {
+            if (s_tx_active && s_tx_test_frames < 0 && s_tot_s > 0 &&
+                esp_timer_get_time() - s_tx_start_us >= (int64_t)s_tot_s * 1000000) {
+                s_tot_lock = true;                /* time-out: stop, and wait for the PTT to be released */
+                s_ptt_req = false;
+                key = false;
+                printf("TX time-out (%d s): transmission stopped, release the PTT\n", s_tot_s);
+            }
+            if (s_tx_active && !(key || s_tx_test_frames > 0)) {
                 tx_finish();
             }
         }
@@ -947,6 +1003,17 @@ static void status(void)
     } else {
         printf("radio PTT: off (key the radio yourself)\n");
     }
+    if (s_pttin_gpio > 0) {
+        printf("PTT switches: KEY1 (GPIO36) and GPIO %d (now %s)", s_pttin_gpio,
+               gpio_get_level(s_pttin_gpio) == 0 ? "PRESSED" : "released");
+    } else {
+        printf("PTT switches: KEY1 (GPIO36) only");
+    }
+    if (s_tot_s > 0) {
+        printf(", time-out %d s%s\n", s_tot_s, s_tot_lock ? " (timed out, release the PTT)" : "");
+    } else {
+        printf(", time-out off\n");
+    }
     printf("mic %.1f dBFS, line in %.1f dBFS, TX %s, RX %s, polarity learned %+d, frames dropped %u\n", s_mic_dbfs,
            s_line_dbfs, s_tx_active ? "on" : "off", R.active ? "on" : "off", s_demod.polarity,
            (unsigned)s_frames_dropped);
@@ -1057,6 +1124,9 @@ static void console_task(void *arg)
         } else if (!strcmp(line, "keys")) {
             /* 15 s: print the key GPIOs whenever one changes (press the keys one by one) */
             for (int i = 0; i < 6; ++i) {
+                if (KEY_PINS[i] == s_ptt_gpio) {      /* the radio PTT output stays an output */
+                    continue;
+                }
                 gpio_config_t k = { .pin_bit_mask = 1ULL << KEY_PINS[i], .mode = GPIO_MODE_INPUT,
                                     .pull_up_en = KEY_PINS[i] < 34 ? GPIO_PULLUP_ENABLE : GPIO_PULLUP_DISABLE };
                 gpio_config(&k);
@@ -1103,6 +1173,8 @@ static void console_task(void *arg)
                     printf("not while transmitting\n");
                 } else if (g != 0 && !ptt_gpio_ok(g)) {
                     printf("GPIO %d cannot be used for PTT; use 22 (or 2 4 5 13 14 18 19 23)\n", g);
+                } else if (g != 0 && g == s_pttin_gpio) {
+                    printf("GPIO %d is the PTT switch input (pttin); pick another\n", g);
                 } else if (d < 0 || d > 500 || hh < 0 || hh > 1000) {
                     printf("delay 0..500 ms, hang 0..1000 ms\n");
                 } else {
@@ -1119,6 +1191,41 @@ static void console_task(void *arg)
                        s_ptt_delay_ms, s_ptt_hang_ms);
             } else {
                 printf("radio PTT output off (key the radio yourself); \"ptt 22\" turns it on\n");
+            }
+        } else if (!strcmp(line, "pttin") || !strncmp(line, "pttin ", 6)) {
+            int g = s_pttin_gpio;
+            if (line[5] && sscanf(line + 6, "%d", &g) == 1) {
+                if (g != 0 && !ptt_gpio_ok(g)) {
+                    printf("GPIO %d cannot be used; use 23 (or 2 4 5 13 14 18 19 22)\n", g);
+                } else if (g != 0 && g == s_ptt_gpio) {
+                    printf("GPIO %d is the radio PTT output (ptt); pick another\n", g);
+                } else {
+                    int old = s_pttin_gpio;
+                    s_pttin_gpio = g;
+                    pttin_config(old);
+                    settings_save();
+                }
+            }
+            if (s_pttin_gpio > 0) {
+                printf("PTT switch on GPIO %d (to GND = transmit, internal pull-up), as well as KEY1 (saved)\n",
+                       s_pttin_gpio);
+            } else {
+                printf("PTT switch input off (KEY1 only); \"pttin 23\" turns it on\n");
+            }
+        } else if (!strcmp(line, "tot") || !strncmp(line, "tot ", 4)) {
+            int v = s_tot_s;
+            if (line[3] && sscanf(line + 4, "%d", &v) == 1) {
+                if (v < 0 || v > 600) {
+                    printf("time-out 0..600 s (0 = off)\n");
+                } else {
+                    s_tot_s = v;
+                    settings_save();
+                }
+            }
+            if (s_tot_s > 0) {
+                printf("TX time-out %d s (saved)\n", s_tot_s);
+            } else {
+                printf("TX time-out off (saved)\n");
             }
         } else if (!strncmp(line, "mute ", 5)) {
             int v = 0;
@@ -1237,6 +1344,7 @@ void app_main(void)
     gpio_config_t key = { .pin_bit_mask = 1ULL << KEY_PTT, .mode = GPIO_MODE_INPUT };
     gpio_config(&key);
     ptt_config(0);                                /* radio PTT output low (off) from the start */
+    pttin_config(0);
 
     i2s_start();
     ESP_ERROR_CHECK(es8388_init(ES_IN_SPLIT, 0));          /* left ADC = LIN1 (mic), right ADC = RIN2 (radio) */
