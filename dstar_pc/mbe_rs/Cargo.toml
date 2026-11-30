@@ -1,4 +1,5 @@
-# The mbe-rs D-STAR decoder (https://github.com/enactive-systems/mbe-rs, MIT) as a static library with a C ABI,
+# The mbe-rs D-STAR decoder and encoder (MIT; okatu3/mbe-rs, a fork of https://github.com/enactive-systems/mbe-rs that adds
+# the D-STAR encoder) as a static library with a C ABI,
 # linked into dstar_pc when Rust is installed (dstar_pc/CMakeLists.txt, option DSTAR_PC_MBE_RS). See mbe_rs.h.
 [package]
 name = "dstar_mbe_rs"
@@ -12,7 +13,7 @@ crate-type = ["staticlib"]
 path = "src/lib.rs"
 
 [dependencies]
-mbe = { git = "https://github.com/enactive-systems/mbe-rs", rev = "d51957249d6a359bd2ca27f20cc81fd35e6142d2" }
+mbe = { git = "https://github.com/okatu3/mbe-rs", rev = "69b0beb2135a9c4c8aa3c1b7ee79532f16cbd99f" }
 
 [profile.release]
 panic = "abort"

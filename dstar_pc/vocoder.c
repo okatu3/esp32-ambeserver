@@ -20,6 +20,58 @@ static vocoder_decoder_t s_decoder = VOCODER_DEC_MBELIB;
 static mbers_dstar *s_mbers;             /* made on first use */
 #endif
 
+/* ---------------------------------------------------------------- built-in encoder choice */
+static vocoder_encoder_t s_encoder = VOCODER_ENC_MBELIB;
+#ifdef DSTAR_PC_HAVE_MBE_RS
+static mbers_dstar_enc *s_mbers_enc;     /* made on first use */
+#endif
+
+bool vocoder_encoder_available(vocoder_encoder_t e)
+{
+#ifdef DSTAR_PC_HAVE_MBE_RS
+    return e == VOCODER_ENC_MBELIB || e == VOCODER_ENC_MBERS;
+#else
+    return e == VOCODER_ENC_MBELIB;
+#endif
+}
+
+const char *vocoder_encoder_name(vocoder_encoder_t e)
+{
+    return e == VOCODER_ENC_MBERS ? "mbe-rs" : "mbelib-neo";
+}
+
+bool vocoder_set_encoder(vocoder_encoder_t e)
+{
+    if (!vocoder_encoder_available(e)) {
+        s_encoder = VOCODER_ENC_MBELIB;
+        return false;
+    }
+#ifdef DSTAR_PC_HAVE_MBE_RS
+    if (e == VOCODER_ENC_MBERS && !s_mbers_enc) {
+        s_mbers_enc = mbers_dstar_enc_new();
+    }
+    if (s_mbers_enc) {
+        mbers_dstar_enc_reset(s_mbers_enc);
+    }
+#endif
+    s_encoder = e;
+    return true;
+}
+
+vocoder_encoder_t vocoder_encoder(void)
+{
+    return s_encoder;
+}
+
+static bool mbers_encoding(void)
+{
+#ifdef DSTAR_PC_HAVE_MBE_RS
+    return s_encoder == VOCODER_ENC_MBERS && s_mbers_enc;
+#else
+    return false;
+#endif
+}
+
 bool vocoder_init(void)
 {
     audio_pre_init();
@@ -298,7 +350,18 @@ void vocoder_disconnect(void)
 
 int vocoder_latency_frames(void)
 {
-    return remote() ? UDP_DEPTH : 0;
+    if (remote()) {
+        return UDP_DEPTH;
+    }
+#ifdef DSTAR_PC_HAVE_MBE_RS
+    if (mbers_encoding()) {
+        /* Relative to the built-in mbelib-neo chain, whose own delay is in the callers' constants (TX_AB_DELAY):
+         * mbe-rs looks ahead 3 frames, and its output lags mbelib-neo's by 2 frames (310-320 samples, measured
+         * 2026-11-30 on TTS speech through both encoders and the same decoder). */
+        return mbers_dstar_enc_latency() - 1;
+    }
+#endif
+    return 0;
 }
 
 void vocoder_tx_start(void)
@@ -315,6 +378,11 @@ void vocoder_tx_start(void)
     }
     audio_pre_reset();
     ambe_codec_reset();
+#ifdef DSTAR_PC_HAVE_MBE_RS
+    if (s_mbers_enc) {
+        mbers_dstar_enc_reset(s_mbers_enc);
+    }
+#endif
 }
 
 void vocoder_seed_noise(const int16_t *pcm, int frames)
@@ -358,6 +426,14 @@ void vocoder_encode(const int16_t pcm[160], uint8_t ambe[9])
     int16_t work[160];
     memcpy(work, pcm, sizeof(work));
     audio_pre_process(work);
+#ifdef DSTAR_PC_HAVE_MBE_RS
+    if (mbers_encoding()) {
+        if (mbers_dstar_enc_encode(s_mbers_enc, work, ambe) < 0) {
+            memcpy(ambe, SILENCE, 9);
+        }
+        return;
+    }
+#endif
     if (!ambe_encode_dstar(work, ambe)) {
         memcpy(ambe, ambe_codec_is_2450() ? ambe_codec_silence() : SILENCE, 9);
     }
