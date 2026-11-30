@@ -10,11 +10,57 @@
 #include "ambe_codec.h"
 #include "audio_pre.h"
 #include "serial_win.h"
+#ifdef DSTAR_PC_HAVE_MBE_RS
+#include "mbe_rs.h"
+#endif
+
+/* ---------------------------------------------------------------- decoder choice */
+static vocoder_decoder_t s_decoder = VOCODER_DEC_MBELIB;
+#ifdef DSTAR_PC_HAVE_MBE_RS
+static mbers_dstar *s_mbers;             /* made on first use */
+#endif
 
 bool vocoder_init(void)
 {
     audio_pre_init();
     return ambe_codec_init();
+}
+
+bool vocoder_decoder_available(vocoder_decoder_t d)
+{
+#ifdef DSTAR_PC_HAVE_MBE_RS
+    return d == VOCODER_DEC_MBELIB || d == VOCODER_DEC_MBERS;
+#else
+    return d == VOCODER_DEC_MBELIB;
+#endif
+}
+
+const char *vocoder_decoder_name(vocoder_decoder_t d)
+{
+    return d == VOCODER_DEC_MBERS ? "mbe-rs" : "mbelib-neo";
+}
+
+bool vocoder_set_decoder(vocoder_decoder_t d)
+{
+    if (!vocoder_decoder_available(d)) {
+        s_decoder = VOCODER_DEC_MBELIB;
+        return false;
+    }
+#ifdef DSTAR_PC_HAVE_MBE_RS
+    if (d == VOCODER_DEC_MBERS && !s_mbers) {
+        s_mbers = mbers_dstar_new();
+    }
+    if (s_mbers) {
+        mbers_dstar_reset(s_mbers);
+    }
+#endif
+    s_decoder = d;
+    return true;
+}
+
+vocoder_decoder_t vocoder_decoder(void)
+{
+    return s_decoder;
 }
 
 /* ---------------------------------------------------------------- remote encoder (ESP32 / pc_server over UDP) */
@@ -325,10 +371,20 @@ unsigned vocoder_lost(void)
 void vocoder_rx_start(void)
 {
     ambe_codec_reset();
+#ifdef DSTAR_PC_HAVE_MBE_RS
+    if (s_mbers) {
+        mbers_dstar_reset(s_mbers);
+    }
+#endif
 }
 
 bool vocoder_decode(const uint8_t ambe[9], int16_t pcm[160])
 {
+#ifdef DSTAR_PC_HAVE_MBE_RS
+    if (s_decoder == VOCODER_DEC_MBERS && s_mbers) {
+        return mbers_dstar_decode(s_mbers, ambe, pcm) > 0;   /* a repeated / muted frame is still played */
+    }
+#endif
     if (!ambe_decode_dstar(ambe, pcm)) {
         memset(pcm, 0, 160 * sizeof(int16_t));
         return false;

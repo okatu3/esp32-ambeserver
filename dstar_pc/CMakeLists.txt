@@ -16,6 +16,42 @@ target_include_directories(dstar_core PUBLIC "${CMAKE_CURRENT_LIST_DIR}" "${ROOT
 target_compile_definitions(dstar_core PRIVATE _USE_MATH_DEFINES _CRT_SECURE_NO_WARNINGS)
 target_link_libraries(dstar_core PUBLIC mbelib_neo ws2_32 winmm)
 
+# The mbe-rs decoder (Rust, mbe_rs/): built with Cargo and linked in when cargo is found, so that the decoder can be
+# chosen in the settings (decoder= in dstar_pc.ini, dstar_cli --decoder). Without Rust, dstar_pc is built as before
+# with mbelib-neo only. -DDSTAR_PC_MBE_RS=OFF leaves it out on purpose.
+option(DSTAR_PC_MBE_RS "Link the mbe-rs D-STAR decoder (needs Rust: cargo and the target below)" ON)
+if(DSTAR_PC_MBE_RS)
+    find_program(CARGO cargo HINTS "$ENV{USERPROFILE}/.cargo/bin" "$ENV{HOME}/.cargo/bin")
+endif()
+if(DSTAR_PC_MBE_RS AND CARGO)
+    if(MSVC)
+        set(MBERS_TRIPLE x86_64-pc-windows-msvc)
+        set(MBERS_FILE dstar_mbe_rs.lib)
+    else()
+        set(MBERS_TRIPLE x86_64-pc-windows-gnu)       # w64devkit (rustup target add x86_64-pc-windows-gnu)
+        set(MBERS_FILE libdstar_mbe_rs.a)
+    endif()
+    set(MBERS_SRC "${CMAKE_CURRENT_LIST_DIR}/mbe_rs")
+    set(MBERS_OUT "${CMAKE_CURRENT_BINARY_DIR}/mbe_rs")
+    set(MBERS_LIB "${MBERS_OUT}/${MBERS_TRIPLE}/release/${MBERS_FILE}")
+    add_custom_command(OUTPUT "${MBERS_LIB}"
+        COMMAND "${CARGO}" build --release --locked --target ${MBERS_TRIPLE}
+                --manifest-path "${MBERS_SRC}/Cargo.toml" --target-dir "${MBERS_OUT}"
+        DEPENDS "${MBERS_SRC}/Cargo.toml" "${MBERS_SRC}/Cargo.lock" "${MBERS_SRC}/src/lib.rs"
+        COMMENT "Building the mbe-rs decoder with Cargo (${MBERS_TRIPLE})" USES_TERMINAL VERBATIM)
+    add_custom_target(mbe_rs_build DEPENDS "${MBERS_LIB}")
+    add_library(mbe_rs STATIC IMPORTED)
+    set_target_properties(mbe_rs PROPERTIES IMPORTED_LOCATION "${MBERS_LIB}"
+        INTERFACE_LINK_LIBRARIES "kernel32;ntdll;userenv;ws2_32;dbghelp;advapi32;bcrypt")   # Rust std's needs
+    add_dependencies(dstar_core mbe_rs_build)
+    target_include_directories(dstar_core PUBLIC "${MBERS_SRC}")
+    target_compile_definitions(dstar_core PUBLIC DSTAR_PC_HAVE_MBE_RS)
+    target_link_libraries(dstar_core PUBLIC mbe_rs)
+    message(STATUS "dstar_pc: with the mbe-rs decoder (${CARGO}, ${MBERS_TRIPLE})")
+else()
+    message(STATUS "dstar_pc: without mbe-rs (no cargo found, or DSTAR_PC_MBE_RS=OFF) - decoder mbelib-neo only")
+endif()
+
 add_executable(dstar_cli cli_main.c dstar_cli.rc)   # version information
 target_link_libraries(dstar_cli PRIVATE dstar_core)
 

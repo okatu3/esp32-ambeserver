@@ -10,3 +10,7 @@ AMBETools (protocol reference, not included):
   https://github.com/g4klx/AMBETools   License: GPL-2.0-or-later
 
 esp_tinyusb (pulled by the ESP component manager on ESP32-S2/S3): Apache-2.0
+
+mbe-rs (dstar_pc only, fetched by Cargo when dstar_pc is built with Rust; not included in this repository):
+  https://github.com/enactive-systems/mbe-rs   License: MIT (compatible with GPL-2.0-or-later).
+  Used as the optional receive decoder of dstar_pc (dstar_pc/mbe_rs/).

@@ -732,6 +732,12 @@ static DWORD WINAPI run(LPVOID arg)
     s_ur_new[0] = 0;                             /* (and s_cfg.ur the destination) */
     LeaveCriticalSection(&s_cs);
     bool coder_ok = vocoder_connect(s_cfg.vocoder, s_log);   /* (logs the error itself) */
+    if (vocoder_set_decoder((vocoder_decoder_t)s_cfg.decoder)) {
+        logf_("decoder: %s", vocoder_decoder_name(vocoder_decoder()));
+    } else {
+        logf_("[W] decoder: %s is not in this build (built without Rust), using %s",
+              vocoder_decoder_name((vocoder_decoder_t)s_cfg.decoder), vocoder_decoder_name(vocoder_decoder()));
+    }
     bool ok = coder_ok &&
               (s_cfg.mode == MODE_RSMS3W ? open_rsms3w() : (s_cfg.mode == MODE_REFLECTOR ? open_reflector() : true));
     if (ok && s_cfg.radio_port[0]) {

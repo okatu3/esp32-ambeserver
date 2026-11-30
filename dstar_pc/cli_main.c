@@ -8,6 +8,8 @@
  *     --tx-wav FILE      transmit this WAV (8 kHz mono 16 bit) once, starting --tx-at S seconds after linking
  *     --encoder HOST[:PORT]  encode on a DV3000 over UDP (the ESP32 AMBE server, pc_server; port 2460) instead
  *                        of here. Decoding stays here. COMx = a DV3000 over USB (S3).
+ *     --decoder NAME     the decoder for received AMBE: mbelib (default, mbelib-neo) or mbe-rs (only in a build
+ *                        with Rust; otherwise mbelib-neo is used and a warning is logged). Encoding is unchanged.
  *     --tx-noise S       its first S seconds stand for the room noise heard before PTT (seeds the noise gate,
  *                        as the window does with the last second of the microphone); still sent
  *     --wav DIR          save received calls          -n            no speaker
@@ -84,6 +86,7 @@ int main(int argc, char **argv)
                         "   or: dstar_cli --rsms3w COM21 MYCALL [--ur /JP4YEFA] [same options]\n"
                         "   or: dstar_cli --local MYCALL --radio COM15 [same options]\n"
                         "   radio: [--radio COMx] [--radio-monitor] [--radio-no-play] [--radio-no-net]  encoder: [--encoder 192.168.0.100]\n"
+                        "   decoder: [--decoder mbelib | --decoder mbe-rs]\n"
                         "   or: dstar_cli -l\n"
                         "   or: dstar_cli --version\n");
         return 2;
@@ -101,6 +104,12 @@ int main(int argc, char **argv)
         else if (!strcmp(a, "--tx-wav")) { snprintf(c.tx_wav, sizeof(c.tx_wav), "%s", v); ++i; }
         else if (!strcmp(a, "--tx-at")) { tx_at = atof(v); ++i; }
         else if (!strcmp(a, "--encoder")) { snprintf(c.vocoder, sizeof(c.vocoder), "%s", v); ++i; }
+        else if (!strcmp(a, "--decoder")) {
+            if (!_stricmp(v, "mbe-rs") || !_stricmp(v, "mbers") || !strcmp(v, "1")) { c.decoder = 1; }
+            else if (!_stricmp(v, "mbelib") || !_stricmp(v, "mbelib-neo") || !strcmp(v, "0")) { c.decoder = 0; }
+            else { fprintf(stderr, "--decoder: mbelib or mbe-rs, not \"%s\"\n", v); return 2; }
+            ++i;
+        }
         else if (!strcmp(a, "--tx-noise")) { c.tx_wav_noise_ms = (int)(atof(v) * 1000); ++i; }
         else if (!strcmp(a, "--wav")) { snprintf(c.wav_dir, sizeof(c.wav_dir), "%s", v); ++i; }
         else if (!strcmp(a, "-n")) { c.no_speaker = true; }

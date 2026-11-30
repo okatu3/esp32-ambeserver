@@ -1,0 +1,56 @@
+//! C ABI over `mbe::dstar::decoder::Decoder` for dstar_pc (dstar_pc/vocoder.c). One decoder per handle; a handle is
+//! used from one thread at a time. The functions mirror mbe_rs.h.
+
+use mbe::dstar::decoder::{Decoder, FrameAction};
+
+/// A new decoder (2400 bps, the defaults of mbe-rs). Never null; free it with `mbers_dstar_free`.
+#[no_mangle]
+pub extern "C" fn mbers_dstar_new() -> *mut Decoder {
+    Box::into_raw(Box::new(Decoder::new()))
+}
+
+/// # Safety
+/// `d` is null or a handle from `mbers_dstar_new` not yet freed.
+#[no_mangle]
+pub unsafe extern "C" fn mbers_dstar_free(d: *mut Decoder) {
+    if !d.is_null() {
+        drop(Box::from_raw(d));
+    }
+}
+
+/// A new call: back to the initial state.
+///
+/// # Safety
+/// `d` is null or a live handle.
+#[no_mangle]
+pub unsafe extern "C" fn mbers_dstar_reset(d: *mut Decoder) {
+    if let Some(d) = d.as_mut() {
+        d.reset();
+    }
+}
+
+/// 9 bytes of D-STAR voice (AMBE 3600x2400 with FEC, as carried in DExtra / DCS / the radio) -> 160 samples at
+/// 8 kHz. Returns 1 when the frame was used as received, 0 when it was repeated or muted (bit errors beyond
+/// repair; `pcm` still holds what to play), -1 on a null argument (`pcm`, if given, is then silence).
+///
+/// # Safety
+/// `d` is null or a live handle; `in9` points to 9 readable bytes or is null; `pcm` points to 160 writable
+/// samples or is null.
+#[no_mangle]
+pub unsafe extern "C" fn mbers_dstar_decode(d: *mut Decoder, in9: *const u8, pcm: *mut i16) -> i32 {
+    if pcm.is_null() {
+        return -1;
+    }
+    let out = std::slice::from_raw_parts_mut(pcm, 160);
+    let (Some(d), false) = (d.as_mut(), in9.is_null()) else {
+        out.fill(0);
+        return -1;
+    };
+    let frame = &*(in9 as *const [u8; 9]);
+    let r = d.decode_bytes(frame);
+    out.copy_from_slice(&r.pcm);
+    match r.action {
+        FrameAction::Normal => 1,
+        FrameAction::Repeat | FrameAction::Mute => 0,
+    }
+}
