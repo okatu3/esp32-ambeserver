@@ -42,7 +42,7 @@ if(DSTAR_PC_MBE_RS AND CARGO)
     add_custom_target(mbe_rs_build DEPENDS "${MBERS_LIB}")
     add_library(mbe_rs STATIC IMPORTED)
     set_target_properties(mbe_rs PROPERTIES IMPORTED_LOCATION "${MBERS_LIB}"
-        INTERFACE_LINK_LIBRARIES "kernel32;ntdll;userenv;ws2_32;dbghelp;advapi32;bcrypt")   # Rust std's needs
+        INTERFACE_LINK_LIBRARIES "kernel32;ntdll;userenv;ws2_32;dbghelp;advapi32;bcrypt;synchronization")   # Rust std's needs (synchronization: WaitOnAddress, newer Rust)
     add_dependencies(dstar_core mbe_rs_build)
     target_include_directories(dstar_core PUBLIC "${MBERS_SRC}")
     target_compile_definitions(dstar_core PUBLIC DSTAR_PC_HAVE_MBE_RS)
