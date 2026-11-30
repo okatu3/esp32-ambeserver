@@ -41,6 +41,7 @@
 #endif
 
 #include "mbe_adaptive.h"
+#include "mbe_low_band.h"
 #include "mbe_math.h"
 #include "mbe_result.h"
 #include "mbe_subframe.h"
@@ -684,6 +685,88 @@ mbe_low_band_phase(float hz) {
     return (float)(M_PI - atan2(M_SQRT2 * x, 1.0 - (x * x)));
 }
 
+/*
+ * DVSI's fixed high-pass (mbe_low_band.h): a third-order Butterworth at
+ * MBE_LOW_BAND_DVSI_CORNER_HZ, H(s) = s^3 / ((s + 1)(s^2 + s + 1)) at
+ * s = j hz / corner, which the D-STAR, P25 and rate-33 renderings render in
+ * place of the second-order filter above. In double with the double-precision
+ * functions and rounded to float once, for the reason mbe_low_band_phase()
+ * gives. Total over every float, by the class of its bit pattern
+ * (dvsi_filter_class(): under fast-math a float test of a NaN or an infinity
+ * folds away): zero, a subnormal (zero under flush-to-zero and
+ * denormals-are-zero, which audio hosts set, as the synthesis treats a
+ * subnormal pitch), a negative value and a NaN give 0 for both (the
+ * second-order pair gives 0 for both at a NaN too, and is left as it is);
+ * +infinity gives the limits, a gain of 1 and a phase of 0; every positive
+ * normal value the formulas below. Near zero the gain is x^3 over a
+ * denominator of about 1 (never a division by zero): at FLT_MIN x^3 is about
+ * 3.85e-120 in double, which converts to 0 in float; the phase tends to
+ * 3 pi / 2. Bin 0 of the transform's table (mbe_unvoiced_fft.c) calls both at
+ * zero and takes 0 from them, as from the functions before.
+ */
+enum dvsi_filter_class { DVSI_FILTER_NONE, DVSI_FILTER_FINITE, DVSI_FILTER_INFINITE };
+
+static enum dvsi_filter_class
+dvsi_filter_class(float hz) {
+    uint32_t bits;
+    memcpy(&bits, &hz, sizeof(bits));
+    if (bits == UINT32_C(0x7F800000)) {
+        return DVSI_FILTER_INFINITE;
+    }
+    /* Under FLT_MIN (+0 and the subnormals), above +infinity (the positive
+     * NaNs) or with the sign bit set (every negative value, -0 and the
+     * negative NaNs among them). */
+    if (bits < UINT32_C(0x00800000) || bits > UINT32_C(0x7F800000)) {
+        return DVSI_FILTER_NONE;
+    }
+    return DVSI_FILTER_FINITE;
+}
+
+float
+mbe_low_band_dvsi_gain(float hz) {
+    const enum dvsi_filter_class kind = dvsi_filter_class(hz);
+    if (kind != DVSI_FILTER_FINITE) {
+        return (kind == DVSI_FILTER_INFINITE) ? 1.0f : 0.0f;
+    }
+    /* x is at most FLT_MAX / 75, so x^6 (under 1e220) stays finite in double. */
+    const double x = (double)hz / MBE_LOW_BAND_DVSI_CORNER_HZ;
+    const double cube = x * x * x;
+    return (float)(cube / sqrt(1.0 + (cube * cube)));
+}
+
+/* Above this x the phase is formed so that it does not cancel. */
+#define DVSI_PHASE_DIRECT_MAX_X 1024.0
+
+float
+mbe_low_band_dvsi_phase(float hz) {
+    if (dvsi_filter_class(hz) != DVSI_FILTER_FINITE) {
+        return 0.0f;
+    }
+    const double x = (double)hz / MBE_LOW_BAND_DVSI_CORNER_HZ;
+    if (x <= DVSI_PHASE_DIRECT_MAX_X) {
+        /* arg s^3 = 3 pi / 2, arg (s + 1) = atan x, arg (s^2 + s + 1) = atan2(x, 1 - x^2).
+         * The phase falls with x, toward its high-frequency asymptote 2 / x:
+         * here it is at least its value at x 1024, about 0.00195 rad, and the
+         * difference's rounding error a few ulps of 3 pi / 2 in double (under
+         * 1e-15 rad), far under a float ulp of the result. Every frequency the
+         * renderings give (under 4 kHz, x under 54) is formed so. */
+        return (float)((1.5 * M_PI) - atan(x) - atan2(x, 1.0 - (x * x)));
+    }
+    /* The same angle with nothing cancelled: pi / 2 - atan x = atan(1 / x) and
+     * pi - atan2(x, 1 - x^2) = atan2(x, x^2 - 1) for x > 1; it tends to 2 / x,
+     * so 1.5e-28 rad at 1e30 Hz rather than 0 from the difference above. */
+    return (float)(atan(1.0 / x) + atan2(x, (x * x) - 1.0));
+}
+
+float
+mbe_low_cut_gain(float hz, float corner) {
+    if (!(hz < corner)) {
+        return 1.0f;
+    }
+    const double ratio = (double)hz / (double)corner;
+    return (float)(ratio * ratio);
+}
+
 /* A model's decoded amplitudes and phases, kept while it is rendered. */
 struct mbe_render_saved {
     float Ml[57];
@@ -824,14 +907,59 @@ mbe_spectral_enhance_wide_range(mbe_parms* cur_mp, float high_band_gain) {
     return (rm0 > (double)FLT_MAX) ? FLT_MAX : (float)rm0;
 }
 
-/**
- * @brief Apply spectral amplitude enhancement to the current parameters.
- * @param cur_mp In/out parameter set to enhance.
+/*
+ * A magnitude Ml[1..L] that is negative (other than -0), a NaN or infinite is
+ * none in three functions, which set it to +0 in the model before they
+ * compute with it: the spectral enhancement (mbe_spectralAmpEnhanceWithRm0(),
+ * the codecs' and the public mbe_spectralAmpEnhance()), the public
+ * synthesizer (mbe_synthesizeSpeechf() and mbe_synthesizeSpeech(), both
+ * models, the current one through mbe_applyAdaptiveSmoothing()) and the
+ * public mbe_applyAdaptiveSmoothing(). In each build such a state then plays
+ * as the same state with those magnitudes at +0 plays in that build; nothing
+ * is claimed across builds beyond what holds for a valid state. What this
+ * removes is the square root of a negative magnitude, which played silence
+ * in nine of the ten local builds and noise in one. Such a value comes from
+ * a caller's state, or from a decode of one (a history with a log magnitude
+ * of 65536 decodes to an infinite magnitude).
  *
- * Uses SIMD optimizations for accumulation and scaling loops when available.
+ * Left as they are: P25's tone decisions on a repeated or previous model,
+ * which read stored magnitudes by their bits or square them (imbe_power(),
+ * imbe_progress_takes(), mbe_imbe4400_tone_model()), so that a tone history
+ * with such a magnitude plays as speech where its zeroed twin plays the tone;
+ * a model that a path does not pass through these functions keeps the
+ * caller's value; slots above L, which are not cleared and which vector
+ * arithmetic may read; a NaN's payload (a float copy quiets a signalling NaN
+ * in an x87 build); a pitch that is not finite, which this does not cover.
+ *
+ * Decided on the bit pattern, so that fast-math cannot fold the test: a
+ * negative value other than -0 (its sign bit and any other bit), or an
+ * exponent of all ones. -0 is left as it is. A positive magnitude (+0, a
+ * subnormal, a finite one) is never written, nor a slot above L, nor a model
+ * whose L is outside 1..56; running the pass again changes nothing. In the
+ * enhancement it runs before mbe_spectral_enhance(), which keeps the
+ * enhancement's body as it was, its checks included, not inlined and not
+ * static, so that it compiles as before: with the pass at the head of one
+ * function GCC's fast-math LTO build, and with the body static and without
+ * its checks the 32-bit Release build, compiled the enhancement otherwise and
+ * moved the samples of valid streams in every codec (the differential
+ * harness).
  */
-float
-mbe_spectralAmpEnhanceWithRm0(mbe_parms* cur_mp, float high_band_gain) {
+MBE_NOINLINE void
+mbe_clear_untrusted_magnitudes(mbe_parms* mp) {
+    const int L = mbe_harmonic_count_is_valid(mp->L) ? mp->L : 0;
+    for (int l = 1; l <= L; l++) {
+        uint32_t bits;
+        memcpy(&bits, &mp->Ml[l], sizeof(bits));
+        if ((bits > UINT32_C(0x80000000)) || ((bits & UINT32_C(0x7F800000)) == UINT32_C(0x7F800000))) {
+            mp->Ml[l] = 0.0f;
+        }
+    }
+}
+
+/* The enhancement proper (mbe_adaptive.h), of a model whose magnitudes the
+ * pass above has cleared: the body as it was, not inlined. */
+MBE_NOINLINE float
+mbe_spectral_enhance(mbe_parms* cur_mp, float high_band_gain) {
 
     float Rm0, Rm1;
     float cos_tab[57];
@@ -859,13 +987,42 @@ mbe_spectralAmpEnhanceWithRm0(mbe_parms* cur_mp, float high_band_gain) {
     return Rm0;
 }
 
+/**
+ * @brief Apply spectral amplitude enhancement to the current parameters.
+ * @param cur_mp In/out parameter set to enhance.
+ *
+ * Uses SIMD optimizations for accumulation and scaling loops when available.
+ * A magnitude that is negative (other than -0), a NaN or infinite is none:
+ * it is set to +0 first.
+ */
+float
+mbe_spectralAmpEnhanceWithRm0(mbe_parms* cur_mp, float high_band_gain) {
+    if (MBE_UNLIKELY(!cur_mp || !mbe_harmonic_count_is_valid(cur_mp->L))) {
+        return 0.0f;
+    }
+    mbe_clear_untrusted_magnitudes(cur_mp);
+    return mbe_spectral_enhance(cur_mp, high_band_gain);
+}
+
 void
 mbe_spectralAmpEnhance(mbe_parms* cur_mp) {
     (void)mbe_spectralAmpEnhanceWithRm0(cur_mp, MBE_HIGH_BAND_GAIN_IMBE);
 }
 
 /* Library output headroom and phase-accumulator policies; independently implemented. */
-#define MBE_FLOAT_LIMIT ((32767.0f * 0.95f) / 7.0f)
+/* (32767 * 0.95) / 7 as float arithmetic forms it, each step rounded to float
+ * (0x458af79a), written out: MSVC's /fp:fast folds the expression
+ * ((32767.0f * 0.95f) / 7.0f) without rounding the product, to the float one
+ * step below (0x458af799), and the library then limited there. */
+#define MBE_FLOAT_LIMIT            4446.9501953125f
+/* int16 full scale on the float scale (int16 / 7), where DVSI's decoders
+ * clip: 32767 / 7 is 4681 exactly, and the lower bound is the float nearest
+ * -32768 / 7 (0xc5924925), whose product with 7, -32768.00146484375 exactly,
+ * rounds to -32768 in float and to the nearest integer alike. So the 16-bit sample a
+ * float caller forms from a limited sample (7 x, rounded to nearest) is the
+ * one the `short` entry points give (mbe_floattoshort_nearest()). */
+#define MBE_FLOAT_FULL_SCALE_UPPER 4681.0f
+#define MBE_FLOAT_FULL_SCALE_LOWER (-4681.14306640625f)
 
 static float
 mbe_clipFloatSample(float sample) {
@@ -882,9 +1039,41 @@ mbe_clipFloatSample(float sample) {
     return sample;
 }
 
-static void
-mbe_clipFloatBuffer(float* samples, int count) {
-    if (samples == NULL || count <= 0) {
+/* mbe_clipFloatSample() at int16 full scale, whose two bounds differ: each
+ * side compared with its own bound's magnitude, an infinity limited, NaN
+ * passed through, by the bit pattern as there. */
+static float
+mbe_clipFullScaleSample(float sample) {
+    uint32_t bits;
+    uint32_t upper_bits;
+    uint32_t lower_bits;
+    const float upper = MBE_FLOAT_FULL_SCALE_UPPER;
+    const float lower = MBE_FLOAT_FULL_SCALE_LOWER;
+    memcpy(&bits, &sample, sizeof(bits));
+    memcpy(&upper_bits, &upper, sizeof(upper_bits));
+    memcpy(&lower_bits, &lower, sizeof(lower_bits));
+    const volatile uint32_t magnitude = bits & UINT32_C(0x7fffffff);
+    if (magnitude <= UINT32_C(0x7f800000)) {
+        if ((bits & UINT32_C(0x80000000)) != 0) {
+            if (magnitude > (lower_bits & UINT32_C(0x7fffffff))) {
+                return lower;
+            }
+        } else if (magnitude > upper_bits) {
+            return upper;
+        }
+    }
+    return sample;
+}
+
+void
+mbe_clipFloatBuffer(float* samples, int count, enum mbe_output_limit limit) {
+    if (samples == NULL || count <= 0 || limit == MBE_OUTPUT_UNLIMITED) {
+        return;
+    }
+    if (limit == MBE_OUTPUT_LIMITED_FULL_SCALE) {
+        for (int i = 0; i < count; ++i) {
+            samples[i] = mbe_clipFullScaleSample(samples[i]);
+        }
         return;
     }
     for (int i = 0; i < count; ++i) {
@@ -894,16 +1083,17 @@ mbe_clipFloatBuffer(float* samples, int count) {
 
 #ifndef DISABLE_AMBE_TONES
 static int
-finite_frequency(float value) {
+finite_gain(float value) {
     uint32_t bits;
     memcpy(&bits, &value, sizeof(bits));
     return (bits & UINT32_C(0x7fffffff)) <= UINT32_C(0x7f7fffff);
 }
 
+/* A component of m steps of 2^-19 cycle per sample (mbe_tone_played_steps())
+ * as the 32-bit phase step of the tone oscillators: exact. */
 static uint32_t
-frequency_increment(float frequency) {
-    const double fraction = fmod((double)frequency, 8000.0) / 8000.0;
-    return (uint32_t)(uint64_t)floor(fraction * 4294967296.0 + 0.5);
+tone_phase_step(unsigned m) {
+    return (uint32_t)(m << (32 - MBE_TONE_GRID_BITS));
 }
 
 static float
@@ -918,23 +1108,35 @@ mbe_toneAmplitude(double level_db) {
 }
 
 /* A tone whose gain moves linearly from from_gain to gain over the first
- * `ramp` samples (none for 0), clipped after the gain is applied. */
+ * `ramp` samples (none for 0), each sample limited after the gain is applied
+ * (at the library's headroom or at int16 full scale, as `output` says),
+ * unless the caller fades or mixes the tone and limits the result. The two
+ * oscillators advance by step1 and step2 a sample (one component when the two
+ * are equal or step2 is 0) from the phases mp carries. The sample loop is the
+ * same in every mode: it limits every sample at the library's headroom as it
+ * computes it (the limiter's classification keeps the loop scalar, so
+ * fast-math cannot vectorize it with other sine code) and keeps the unlimited
+ * sample beside it, and only after the loop is the unlimited frame chosen, or
+ * limited at full scale, sample by sample. So the rendering limited at the
+ * headroom is computed exactly as before, limiting the unlimited one at the
+ * same limit gives it bit for bit, and the loop that computes the samples is
+ * one for every mode: a limit chosen inside it moved the D-STAR path's tone
+ * samples by an ulp in GCC's fast-math LTO build. */
 static void
-mbe_renderToneRampf(float* out, mbe_parms* mp, float f1, float f2, float from_gain, float gain, int ramp) {
+mbe_renderToneRampf(float* out, mbe_parms* mp, uint32_t step1, uint32_t step2, float from_gain, float gain, int ramp,
+                    enum mbe_output_limit output) {
     if (out == NULL) {
         return;
     }
-    if (mp == NULL || !finite_frequency(f1) || !finite_frequency(f2) || !finite_frequency(gain)
-        || !finite_frequency(from_gain) || f1 <= 0.0f) {
+    if (mp == NULL || !finite_gain(gain) || !finite_gain(from_gain) || step1 == 0u) {
         memset(out, 0, 160 * sizeof(*out));
         return;
     }
-    const int dual = f2 > 0.0f && fabsf(f2 - f1) > 1.0e-6f;
+    const int dual = step2 != 0u && step2 != step1;
     uint32_t phase1;
     memcpy(&phase1, &mp->swn, sizeof(phase1));
     uint32_t phase2 = mp->tonePhase;
-    const uint32_t step1 = frequency_increment(f1);
-    const uint32_t step2 = dual ? frequency_increment(f2) : 0;
+    float unlimited[160];
     for (int n = 0; n < 160; ++n) {
         const float g = (n < ramp) ? from_gain + ((gain - from_gain) * ((float)n / (float)ramp)) : gain;
         phase1 += step1;
@@ -944,14 +1146,79 @@ mbe_renderToneRampf(float* out, mbe_parms* mp, float f1, float f2, float from_ga
             value += g * phase_sine(phase2);
         }
         out[n] = mbe_clipFloatSample(value);
+        unlimited[n] = value;
+    }
+    if (output == MBE_OUTPUT_UNLIMITED) {
+        memcpy(out, unlimited, sizeof(unlimited));
+    } else if (output == MBE_OUTPUT_LIMITED_FULL_SCALE) {
+        for (int n = 0; n < 160; ++n) {
+            out[n] = mbe_clipFullScaleSample(unlimited[n]);
+        }
     }
     memcpy(&mp->swn, &phase1, sizeof(phase1));
     mp->tonePhase = phase2;
 }
 
 static void
-mbe_renderTonef(float* out, mbe_parms* mp, float f1, float f2, float gain) {
-    mbe_renderToneRampf(out, mp, f1, f2, gain, gain, 0);
+mbe_renderTonef(float* out, mbe_parms* mp, uint32_t step1, uint32_t step2, float gain, enum mbe_output_limit output) {
+    mbe_renderToneRampf(out, mp, step1, step2, gain, gain, 0, output);
+}
+
+/*
+ * The oscillator phase that starts a component of m steps as DVSI's decoders
+ * start a tone after a frame with no voiced band: as a fresh pulse train from
+ * the frame's start, so that sample n (0..159) of the frame is
+ * cos(2 pi F (n - MBE_PULSE_PEAK) + p), F the frequency in cycles per sample
+ * and p the phase of DVSI's fixed high-pass at it (mbe_low_band_dvsi_phase(),
+ * the third-order filter at 75 Hz of D-STAR's and rate 33's renderings; before
+ * the low-band change the second-order one at 100 Hz). Measured on DVSI's
+ * rate-33 and D-STAR tone vectors: within one vector the phase at such
+ * onsets of one component varies by 0.00013 cycle at the most (between vectors
+ * by up to 0.00158), and the measured phase less this one is +0.0003 cycle on
+ * average over the 64 DTMF and KNOX components (766 starts), +0.0016 with the
+ * second-order filter (docs/dvsi-parity.md, "DVSI's low band"). After a voiced frame DVSI's decoders continue
+ * that frame's pulse train into the tone instead (cp2, cp31); the codec paths
+ * start every tone after a frame that was not a tone frame this way, the
+ * voiced case included, which is a known difference (docs/dvsi-parity.md,
+ * "Tones as harmonics of a fundamental"). The renderer plays phase_sine() of the phase
+ * after adding the step, -cos of it: the phase before sample 0 is
+ * step (-1 - MBE_PULSE_PEAK) + 2^32 (1/2 + p / (2 pi)).
+ */
+static uint32_t
+tone_start_phase(unsigned m) {
+    const uint32_t step = tone_phase_step(m);
+    const float hz = (float)((double)m * (8000.0 / (double)(1u << MBE_TONE_GRID_BITS)));
+    const double turn = 0.5 + ((double)mbe_low_band_dvsi_phase(hz) / (2.0 * M_PI));
+    const uint32_t offset = (uint32_t)(uint64_t)floor(((turn - floor(turn)) * 4294967296.0) + 0.5);
+    return offset - (step * (uint32_t)(1 + MBE_PULSE_PEAK));
+}
+
+static void
+mbe_startTone(mbe_parms* mp, unsigned first, unsigned second) {
+    const uint32_t phase1 = tone_start_phase(first);
+    memcpy(&mp->swn, &phase1, sizeof(phase1));
+    mp->tonePhase = (second != 0u && second != first) ? tone_start_phase(second) : 0u;
+}
+
+/* The two oscillator steps of an AMBE+2 tone ID (the upper component first, as
+ * Table 9's lookup gives the nominal pair); 0 if it has none. */
+static int
+mbe_tone_steps_ambe2450(int id, uint32_t* step1, uint32_t* step2) {
+    unsigned upper, lower;
+    const int found = mbe_tone_played_steps(id, &upper, &lower);
+    *step1 = tone_phase_step(upper);
+    *step2 = tone_phase_step(lower);
+    return found;
+}
+
+/* The two oscillator steps of a D-STAR tone index, in its lookup's order. */
+static int
+mbe_tone_steps_dstar(int index, uint32_t* step1, uint32_t* step2) {
+    unsigned first, second;
+    const int found = mbe_tone_dstar_played_steps(index, &first, &second);
+    *step1 = tone_phase_step(first);
+    *step2 = tone_phase_step(second);
+    return found;
 }
 #endif
 
@@ -1007,35 +1274,52 @@ mbe_synthesizeTonef(float* aout_buf, const char* ambe_d, mbe_parms* cur_mp) {
     ID3 = ((u2 & 0x7f) << 1) + ((u3 >> 13) & 0x1);
     ID4 = ((u3 & 0x1fe0) >> 5);
 
-    float freq1, freq2;
+    uint32_t step1, step2;
     (void)ID0;
     (void)ID2;
     (void)ID3; /* parsed for potential validation */
     (void)ID4;
 
-    if (!mbe_tone_lookup_freqs(ID1, &freq1, &freq2)) {
+    /* The frequencies DVSI's decoders play for the ID (mbe_tone_played_steps()),
+     * continuing the phases cur_mp carries: this call has no frame history. */
+    if (!mbe_tone_steps_ambe2450(ID1, &step1, &step2)) {
         mbe_synthesizeSilencef(aout_buf);
         return;
     }
 
-    mbe_renderTonef(aout_buf, cur_mp, freq1, freq2, mbe_toneAmplitude(mbe_tone_ambe2450_level_db(AD)));
+    mbe_renderTonef(aout_buf, cur_mp, step1, step2, mbe_toneAmplitude(mbe_tone_ambe2450_level_db(AD)),
+                    MBE_OUTPUT_LIMITED);
 #endif
 }
 
 void
-mbe_renderToneAmbe2450f(float* aout_buf, mbe_parms* mp, int id, int ad) {
+mbe_renderToneAmbe2450f(float* aout_buf, mbe_parms* mp, int id, int ad, enum mbe_output_limit output) {
 #ifdef DISABLE_AMBE_TONES
     (void)mp;
     (void)id;
     (void)ad;
+    (void)output;
     mbe_synthesizeSilencef(aout_buf);
 #else
-    float freq1, freq2;
-    if (!mbe_tone_lookup_freqs(id, &freq1, &freq2)) {
+    uint32_t step1, step2;
+    if (!mbe_tone_steps_ambe2450(id, &step1, &step2)) {
         mbe_synthesizeSilencef(aout_buf);
         return;
     }
-    mbe_renderTonef(aout_buf, mp, freq1, freq2, mbe_toneAmplitude(mbe_tone_ambe2450_level_db(ad)));
+    mbe_renderTonef(aout_buf, mp, step1, step2, mbe_toneAmplitude(mbe_tone_ambe2450_level_db(ad)), output);
+#endif
+}
+
+void
+mbe_startToneAmbe2450(mbe_parms* mp, int id) {
+#ifdef DISABLE_AMBE_TONES
+    (void)mp;
+    (void)id;
+#else
+    unsigned upper, lower;
+    if (mp != NULL && mbe_tone_played_steps(id, &upper, &lower)) {
+        mbe_startTone(mp, upper, lower);
+    }
 #endif
 }
 
@@ -1059,46 +1343,63 @@ mbe_synthesizeTonefdstar(float* aout_buf, const char* ambe_d, mbe_parms* cur_mp,
         mbe_synthesizeSilencef(aout_buf);
         return;
     }
-    mbe_renderToneDstarf(aout_buf, cur_mp, ID1, mbe_tone_dstar_volume(ambe_d));
+    mbe_renderToneDstarf(aout_buf, cur_mp, ID1, mbe_tone_dstar_volume(ambe_d), MBE_OUTPUT_LIMITED);
 #endif
 }
 
 void
-mbe_renderToneDstarf(float* aout_buf, mbe_parms* mp, int index, int volume) {
+mbe_renderToneDstarf(float* aout_buf, mbe_parms* mp, int index, int volume, enum mbe_output_limit output) {
 #ifdef DISABLE_AMBE_TONES
     (void)mp;
     (void)index;
     (void)volume;
+    (void)output;
     mbe_synthesizeSilencef(aout_buf);
 #else
-    float freq1 = 0, freq2 = 0;
+    uint32_t step1, step2;
 
-    if (!mp || !mbe_tone_lookup_dstar_freqs(index, &freq1, &freq2)) {
+    if (!mp || !mbe_tone_steps_dstar(index, &step1, &step2)) {
         mbe_synthesizeSilencef(aout_buf);
         return;
     }
-    mbe_renderTonef(aout_buf, mp, freq1, freq2, mbe_toneAmplitude(mbe_tone_dstar_level_db(volume)));
+    mbe_renderTonef(aout_buf, mp, step1, step2, mbe_toneAmplitude(mbe_tone_dstar_level_db(volume)), output);
 #endif
 }
 
 void
-mbe_renderToneDstarFromf(float* aout_buf, mbe_parms* mp, int index, int from_volume, int volume, int ramp) {
+mbe_renderToneDstarFromf(float* aout_buf, mbe_parms* mp, int index, int from_volume, int volume, int ramp,
+                         enum mbe_output_limit output) {
 #ifdef DISABLE_AMBE_TONES
     (void)mp;
     (void)index;
     (void)from_volume;
     (void)volume;
     (void)ramp;
+    (void)output;
     mbe_synthesizeSilencef(aout_buf);
 #else
-    float freq1 = 0, freq2 = 0;
+    uint32_t step1, step2;
 
-    if (!mp || !mbe_tone_lookup_dstar_freqs(index, &freq1, &freq2)) {
+    if (!mp || !mbe_tone_steps_dstar(index, &step1, &step2)) {
         mbe_synthesizeSilencef(aout_buf);
         return;
     }
-    mbe_renderToneRampf(aout_buf, mp, freq1, freq2, mbe_toneAmplitude(mbe_tone_dstar_level_db(from_volume)),
-                        mbe_toneAmplitude(mbe_tone_dstar_level_db(volume)), (ramp > 0 && ramp <= 160) ? ramp : 0);
+    mbe_renderToneRampf(aout_buf, mp, step1, step2, mbe_toneAmplitude(mbe_tone_dstar_level_db(from_volume)),
+                        mbe_toneAmplitude(mbe_tone_dstar_level_db(volume)), (ramp > 0 && ramp <= 160) ? ramp : 0,
+                        output);
+#endif
+}
+
+void
+mbe_startToneDstar(mbe_parms* mp, int index) {
+#ifdef DISABLE_AMBE_TONES
+    (void)mp;
+    (void)index;
+#else
+    unsigned first, second;
+    if (mp != NULL && mbe_tone_dstar_played_steps(index, &first, &second)) {
+        mbe_startTone(mp, first, second);
+    }
 #endif
 }
 
@@ -1127,7 +1428,10 @@ mbe_synthesizeSilence(short* aout_buf) {
 }
 
 /* Regenerated voiced phase (US 5,701,390 Eqs. 7-9): odd 1/m edge-detection
- * kernel over the enhanced, smoothed log2 magnitudes rendered by synthesis. */
+ * kernel over log2 magnitudes. The TIA-102.BABA rendering applies it to the
+ * enhanced, smoothed magnitudes it renders (mbe_regenerate_phases()); the
+ * codec paths, as DVSI's decoders do, to the frame's decoded log2 amplitudes
+ * (mbe_regenerate_phases_log2(); docs/dvsi-parity.md, "Phase regeneration"). */
 #define MBE_PHASE_KERNEL_HALF_LEN 19
 #define MBE_PHASE_KERNEL_SCALE    0.44f
 #define MBE_PHASE_EXTRAP_SLOPE    0.72f
@@ -1193,6 +1497,37 @@ mbe_regenerate_phases(const float Ml[57], int L, float phi[57]) {
 #endif
 }
 
+/* The kernel of mbe_regenerate_phases() over log2 amplitudes given directly,
+ * with its floor (MBE_PHASE_LOG2_FLOOR is log2(MBE_PHASE_MIN_MAGNITUDE)), its
+ * tail and its mirror. A loop of its own, so that the TIA-102.BABA rendering's
+ * code stays as it is; it adds each phase's taps in the same order. */
+void
+mbe_regenerate_phases_log2(const float log2_amplitude[57], int L, float phi[57]) {
+    const int D = MBE_PHASE_KERNEL_HALF_LEN;
+    static const float inv_odd[10] = {
+        1.0f, 1.0f / 3, 1.0f / 5, 1.0f / 7, 1.0f / 9, 1.0f / 11, 1.0f / 13, 1.0f / 15, 1.0f / 17, 1.0f / 19,
+    };
+    float B[56 + 2 * MBE_PHASE_KERNEL_HALF_LEN + 1];
+    B[D] = 0.0f;
+    for (int l = 1; l <= L; ++l) {
+        B[D + l] = fmaxf(log2_amplitude[l], MBE_PHASE_LOG2_FLOOR);
+    }
+    for (int l = L + 1; l <= 56 + D; ++l) {
+        B[D + l] = B[D + L] - MBE_PHASE_EXTRAP_SLOPE * (float)(l - L);
+    }
+    for (int l = 1; l <= D; ++l) {
+        B[D - l] = B[D + l];
+    }
+    for (int l = 1; l <= 56; ++l) {
+        float acc = 0.0f;
+        for (int k = 0; k < 10; ++k) {
+            int m = 2 * k + 1;
+            acc += (B[D + l + m] - B[D + l - m]) * inv_odd[k];
+        }
+        phi[l] = MBE_PHASE_KERNEL_SCALE * acc;
+    }
+}
+
 static int
 mbe_reconcile_speech_model_lengths(mbe_parms* cur_mp, mbe_parms* prev_mp) {
     if (cur_mp->L > prev_mp->L) {
@@ -1224,11 +1559,70 @@ mbe_frame_mark(const mbe_parms* mp) {
     uint32_t bits;
     memcpy(&bits, &mp->PHIl[0], sizeof(bits));
     switch (bits) {
-        case UINT32_C(0x3F800000): return MBE_FRAME_MARK_PITCH_CARRIES; /* 1.0f */
-        case UINT32_C(0x40000000): return MBE_FRAME_MARK_PITCH_ABSENT;  /* 2.0f */
-        case UINT32_C(0x42A00000): return MBE_FRAME_MARK_LATE_ONSET;    /* 80.0f */
+        case UINT32_C(0x3F800000): return MBE_FRAME_MARK_PITCH_CARRIES;   /* 1.0f */
+        case UINT32_C(0x40000000): return MBE_FRAME_MARK_PITCH_ABSENT;    /* 2.0f */
+        case UINT32_C(0x40400000): return MBE_FRAME_MARK_PREVIOUS_HELD;   /* 3.0f */
+        case UINT32_C(0x40800000): return MBE_FRAME_MARK_TONE;            /* 4.0f */
+        case UINT32_C(0x40A00000): return MBE_FRAME_MARK_ONSET_COLUMNS;   /* 5.0f */
+        case UINT32_C(0x40C00000): return MBE_FRAME_MARK_MID_COLUMN_0;    /* 6.0f */
+        case UINT32_C(0x40E00000): return MBE_FRAME_MARK_MID_COLUMNS_0_1; /* 7.0f */
+        case UINT32_C(0x42A00000): return MBE_FRAME_MARK_LATE_ONSET;      /* 80.0f */
         default: return MBE_FRAME_MARK_NONE;
     }
+}
+
+float
+mbe_pulsed_row_value(const struct mbe_pulsed_row* word) {
+    const int value = MBE_PULSED_ROW_WORD_BASE + ((word->held != 0) ? MBE_PULSED_ROW_WORD_HELD : 0)
+                      + (MBE_PULSED_ROW_WORD_ROW * (word->row - MBE_PULSED_ROW_FIRST)) + word->b0;
+    return (float)value;
+}
+
+int
+mbe_pulsed_row_read(const float* stored, struct mbe_pulsed_row* word) {
+    const struct mbe_pulsed_row last = {MBE_PULSED_ROW_OWN_LAST, MBE_PULSED_ROW_CODES - 1, 1};
+    const float lowest = (float)MBE_PULSED_ROW_WORD_BASE;
+    const float highest = mbe_pulsed_row_value(&last);
+    uint32_t bits, low_bits, high_bits, rebuilt_bits;
+    memcpy(&bits, stored, sizeof(bits));
+    memcpy(&low_bits, &lowest, sizeof(low_bits));
+    memcpy(&high_bits, &highest, sizeof(high_bits));
+    /* Positive floats order as their bit patterns do: a negative value, not a
+     * number or an infinity lies outside, so the conversion sees 1024..4087. */
+    if (bits < low_bits || bits > high_bits) {
+        return 0;
+    }
+    const int value = (int)*stored;
+    const float rebuilt = (float)value;
+    memcpy(&rebuilt_bits, &rebuilt, sizeof(rebuilt_bits));
+    if (rebuilt_bits != bits) {
+        return 0;
+    }
+    const int fields = value - MBE_PULSED_ROW_WORD_BASE;
+    const int rest = fields % MBE_PULSED_ROW_WORD_HELD;
+    const int row = MBE_PULSED_ROW_FIRST + (rest / MBE_PULSED_ROW_WORD_ROW);
+    const int b0 = rest % MBE_PULSED_ROW_WORD_ROW;
+    const int held = fields / MBE_PULSED_ROW_WORD_HELD;
+    /* A held word is a repeat's, of a row whose own subframe pulses (18 to
+     * 25): no writer gives rows 26 to 31 a held form (ambe2450_load_repeat()
+     * clears their word), so such a value is no word. */
+    if (row > MBE_PULSED_ROW_LAST || b0 >= MBE_PULSED_ROW_CODES || (held && row > MBE_PULSED_ROW_OWN_LAST)) {
+        return 0;
+    }
+    word->row = row;
+    word->b0 = b0;
+    word->held = held;
+    return 1;
+}
+
+void
+mbe_set_pulsed_row_word(mbe_parms* mp, const struct mbe_pulsed_row* word) {
+    mp->PHIl[0] = mbe_pulsed_row_value(word);
+}
+
+int
+mbe_pulsed_row_word(const mbe_parms* mp, struct mbe_pulsed_row* word) {
+    return mbe_pulsed_row_read(&mp->PHIl[0], word);
 }
 
 void
@@ -1395,9 +1789,9 @@ enum mbe_speech_smoothing {
  * the next audible frame continues from where they stand. */
 static void
 mbe_render_muted_frame(float* aout_buf, mbe_parms* cur_mp, const mbe_parms* prev_mp, enum mbe_mute_noise mute_noise,
-                       enum mbe_voiced_synthesis voiced) {
-    if (voiced == MBE_VOICED_SYNTHESIS_DVSI) {
-        mbe_advance_subframes(cur_mp, prev_mp);
+                       enum mbe_voiced_synthesis voiced, enum mbe_synthesis_start start) {
+    if (voiced != MBE_VOICED_SYNTHESIS_SPEC) {
+        mbe_advance_subframes(cur_mp, prev_mp, start == MBE_SYNTHESIS_FROM_SILENCE, voiced);
     }
     if (mute_noise == MBE_MUTE_NOISE_SPEC) {
         mbe_synthesizeUniformNoisef(aout_buf, MBE_SPEC_MUTE_NOISE_AMPLITUDE * MBE_SPEECH_OUTPUT_GAIN);
@@ -1445,10 +1839,40 @@ mbe_render_spec_frame(float* aout_buf, mbe_parms* cur_mp, mbe_parms* prev_mp, in
     }
 }
 
+/* The way a frame's rendering starts (mbe_synthesis_start) and what replaces
+ * it if the core mutes it. */
+struct mbe_speech_options {
+    enum mbe_mute_noise mute_noise;
+    enum mbe_voiced_synthesis voiced;
+    enum mbe_amplitude_limit limit;
+    enum mbe_synthesis_start start;
+    enum mbe_output_limit output;
+    /* A gain on the magnitudes the frame renders, after adaptive smoothing
+     * (P25's quiet frames, mbe_synthesizeSpeechScaledf()); NULL for none. */
+    const double* magnitude_gain;
+};
+
+/* Every magnitude of the model the core renders or advances, times gain: each
+ * product one binary64 multiplication, stored (a volatile double, so that no
+ * x87 build converts the extended product to float directly, rounding it once
+ * where the others round it twice), then rounded to float. On x87 the
+ * multiplication is formed in extended precision and rounded to binary64 on
+ * its store: the SSE result but where that first rounding lands exactly
+ * halfway between two doubles (double rounding), which a product of a float
+ * and a double whose exact bits span more than 64 places can do; the IEEE
+ * builds agree, an x87 build can differ by one float step where the product
+ * lies at a float's rounding edge. */
+static void
+mbe_scale_rendered_magnitudes(mbe_parms* cur_mp, double gain) {
+    for (int l = 1; l <= cur_mp->L; l++) {
+        volatile double product = (double)cur_mp->Ml[l] * gain;
+        cur_mp->Ml[l] = mbe_round_to_float((float)product);
+    }
+}
+
 static void
 mbe_synthesizeSpeechCore(float* aout_buf, mbe_parms* cur_mp, mbe_parms* prev_mp, enum mbe_speech_smoothing smoothing,
-                         float pre_enh_rm0, enum mbe_mute_noise mute_noise, enum mbe_voiced_synthesis voiced,
-                         enum mbe_amplitude_limit limit) {
+                         float pre_enh_rm0, const struct mbe_speech_options* options) {
 
     /* One frame length for the phase arithmetic, the window Ws and the
      * voiced kernels, which process exactly MBE_VOICED_FRAME samples. */
@@ -1466,52 +1890,101 @@ mbe_synthesizeSpeechCore(float* aout_buf, mbe_parms* cur_mp, mbe_parms* prev_mp,
     /* TIA-102.BABA equations 111-116: advance smoothing state before the
      * mute decision so a muted frame retains its parameter progression. */
     if (smoothing == MBE_SMOOTHING_PRE_ENH_RM0) {
-        mbe_applyAdaptiveSmoothingWithRm0Limit(cur_mp, prev_mp, pre_enh_rm0, limit);
+        mbe_applyAdaptiveSmoothingWithRm0Limit(cur_mp, prev_mp, pre_enh_rm0, options->limit);
     } else if (smoothing == MBE_SMOOTHING_FROM_MODEL) {
         mbe_applyAdaptiveSmoothing(cur_mp, prev_mp);
+    }
+    /* After smoothing and before the mute decision: the magnitudes smoothing
+     * left, scaled, are the model rendered or advanced unheard alike. */
+    if (options->magnitude_gain != NULL) {
+        mbe_scale_rendered_magnitudes(cur_mp, *options->magnitude_gain);
     }
 
     /* The shared core checks repeat count and the IMBE error-rate threshold.
      * AMBE codec paths apply their own additional muting rules. */
     if (mbe_should_mute_speech(cur_mp)) {
-        mbe_render_muted_frame(aout_buf, cur_mp, prev_mp, mute_noise, voiced);
+        mbe_render_muted_frame(aout_buf, cur_mp, prev_mp, options->mute_noise, options->voiced, options->start);
         return;
     }
 
     memset(aout_buf, 0, N * sizeof(float));
-    if (voiced == MBE_VOICED_SYNTHESIS_DVSI) {
-        /* The codec paths render the frame in DVSI's subframes. */
-        mbe_synthesize_subframes(aout_buf, cur_mp, prev_mp, mbe_get_fft_plan(), MBE_RENDER_VOICED_GAIN_DVSI);
+    if (options->voiced != MBE_VOICED_SYNTHESIS_SPEC) {
+        /* The codec paths render the frame in DVSI's subframes, each its codec's way. */
+        mbe_synthesize_subframes(aout_buf, cur_mp, prev_mp, mbe_get_fft_plan(), MBE_RENDER_VOICED_GAIN_DVSI,
+                                 options->start == MBE_SYNTHESIS_FROM_SILENCE, options->voiced);
     } else {
         mbe_render_spec_frame(aout_buf, cur_mp, prev_mp, N);
     }
 
-    /* Convert s(n) to output scale, then limit overloads to 95% headroom. */
+    /* Convert s(n) to output scale, then limit overloads, at 95% headroom or
+     * at int16 full scale as the caller asks, unless the caller mixes another
+     * signal in and limits the sum. */
     for (int i = 0; i < N; i++) {
         aout_buf[i] *= MBE_SPEECH_OUTPUT_GAIN;
     }
-    mbe_clipFloatBuffer(aout_buf, N);
+    mbe_clipFloatBuffer(aout_buf, N, options->output);
+}
+
+void
+mbe_synthesizeSpeechScaledf(float* aout_buf, mbe_parms* cur_mp, mbe_parms* prev_mp, float rm0, double magnitude_gain,
+                            enum mbe_mute_noise mute_noise, enum mbe_voiced_synthesis voiced,
+                            enum mbe_amplitude_limit limit, enum mbe_output_limit output) {
+    const struct mbe_speech_options options = {mute_noise, voiced,         limit, MBE_SYNTHESIS_CONTINUES,
+                                               output,     &magnitude_gain};
+    mbe_synthesizeSpeechCore(aout_buf, cur_mp, prev_mp, MBE_SMOOTHING_PRE_ENH_RM0, rm0, &options);
+}
+
+void
+mbe_synthesizeSpeechWithPreEnhRm0Startf(float* aout_buf, mbe_parms* cur_mp, mbe_parms* prev_mp, float rm0,
+                                        enum mbe_mute_noise mute_noise, enum mbe_voiced_synthesis voiced,
+                                        enum mbe_amplitude_limit limit, enum mbe_synthesis_start start,
+                                        enum mbe_output_limit output) {
+    const struct mbe_speech_options options = {mute_noise, voiced, limit, start, output, NULL};
+    mbe_synthesizeSpeechCore(aout_buf, cur_mp, prev_mp, MBE_SMOOTHING_PRE_ENH_RM0, rm0, &options);
 }
 
 void
 mbe_synthesizeSpeechWithPreEnhRm0f(float* aout_buf, mbe_parms* cur_mp, mbe_parms* prev_mp, float rm0,
                                    enum mbe_mute_noise mute_noise, enum mbe_voiced_synthesis voiced,
                                    enum mbe_amplitude_limit limit) {
-    mbe_synthesizeSpeechCore(aout_buf, cur_mp, prev_mp, MBE_SMOOTHING_PRE_ENH_RM0, rm0, mute_noise, voiced, limit);
+    mbe_synthesizeSpeechWithPreEnhRm0Startf(aout_buf, cur_mp, prev_mp, rm0, mute_noise, voiced, limit,
+                                            MBE_SYNTHESIS_CONTINUES, MBE_OUTPUT_LIMITED);
+}
+
+void
+mbe_synthesizeRepeatedSpeechStartf(float* aout_buf, mbe_parms* cur_mp, mbe_parms* prev_mp,
+                                   enum mbe_voiced_synthesis voiced, enum mbe_synthesis_start start,
+                                   enum mbe_output_limit output) {
+    /* Repeat paths, which never mute inside synthesis. */
+    const struct mbe_speech_options options = {
+        MBE_MUTE_NOISE_SPEC, voiced, MBE_AMPLITUDE_LIMIT_SPEC, start, output, NULL};
+    mbe_synthesizeSpeechCore(aout_buf, cur_mp, prev_mp, MBE_SMOOTHING_NONE, 0.0f, &options);
 }
 
 void
 mbe_synthesizeRepeatedSpeechf(float* aout_buf, mbe_parms* cur_mp, mbe_parms* prev_mp,
                               enum mbe_voiced_synthesis voiced) {
-    /* Repeat paths, which never mute inside synthesis. */
-    mbe_synthesizeSpeechCore(aout_buf, cur_mp, prev_mp, MBE_SMOOTHING_NONE, 0.0f, MBE_MUTE_NOISE_SPEC, voiced,
-                             MBE_AMPLITUDE_LIMIT_SPEC);
+    mbe_synthesizeRepeatedSpeechStartf(aout_buf, cur_mp, prev_mp, voiced, MBE_SYNTHESIS_CONTINUES, MBE_OUTPUT_LIMITED);
 }
 
 void
 mbe_synthesizeSpeechf(float* aout_buf, mbe_parms* cur_mp, mbe_parms* prev_mp) {
-    mbe_synthesizeSpeechCore(aout_buf, cur_mp, prev_mp, MBE_SMOOTHING_FROM_MODEL, 0.0f, MBE_MUTE_NOISE_COMFORT,
-                             MBE_VOICED_SYNTHESIS_SPEC, MBE_AMPLITUDE_LIMIT_SPEC);
+    /* This path renders the caller's models without the enhancement: on a
+     * call the core accepts (a rejected one leaves both models as they were,
+     * given an output buffer that is no part of either model: the silence a
+     * rejected call writes goes to the buffer),
+     * such magnitudes of the previous model are set to +0 here, and those of
+     * the current model by mbe_applyAdaptiveSmoothing(), which the core runs
+     * on it before anything else reads its magnitudes (one model passed as
+     * both is so cleared once). */
+    if (aout_buf != NULL && cur_mp != NULL && prev_mp != NULL && prev_mp != cur_mp
+        && mbe_harmonic_count_is_valid(cur_mp->L) && mbe_harmonic_count_is_valid(prev_mp->L)) {
+        mbe_clear_untrusted_magnitudes(prev_mp);
+    }
+    const struct mbe_speech_options options = {MBE_MUTE_NOISE_COMFORT,   MBE_VOICED_SYNTHESIS_SPEC,
+                                               MBE_AMPLITUDE_LIMIT_SPEC, MBE_SYNTHESIS_CONTINUES,
+                                               MBE_OUTPUT_LIMITED,       NULL};
+    mbe_synthesizeSpeechCore(aout_buf, cur_mp, prev_mp, MBE_SMOOTHING_FROM_MODEL, 0.0f, &options);
 }
 
 /**

@@ -6,7 +6,7 @@ WIRES-X のルームの多くは YSF リフレクターとつながっている�
 （WIRES-X のノードそのものには、HRI-200 と八重洲の公式ソフトが要るので接続しません）。
 
 ```
- マイク → 前処理（dstar_pc と同じ、固定）→ AMBE+2 2450 符号化（無改造の mbelib-neo 2.6.8）──────────┐
+ マイク → 前処理（dstar_pc と同じ、固定）→ AMBE+2 2450 符号化（無改造の mbelib-neo 2.6.13）──────────┐
                                                                                          ├ YSFD（UDP 42000）⇄ YSF リフレクター
  スピーカー ← 適応再生 ← AMBE+2 2450 復号 ←──────────────────────────────────────────────┘
 ```
@@ -24,7 +24,7 @@ WIRES-X のルームの多くは YSF リフレクターとつながっている�
 | `make_icon.py`・`ysf_pc.ico` | アイコン（Python だけで描く独自の図柄：青地にハンディ機、表示窓に 4 値 FSK の波形。メーカーの名前やロゴは使わない） |
 | `hosts\YSFHosts.txt` | Pi-Star の YSF リフレクター一覧（2026-11-08 の版、1,668 件）。ビルドで `build_ysf_pc\hosts\` に写る |
 
-符号化・復号は ESP32 版・pc_server・dstar_pc と同じコード（`main/ambe_codec.c`・無改造の mbelib-neo 2.6.8）を、
+符号化・復号は ESP32 版・pc_server・dstar_pc と同じコード（`main/ambe_codec.c`・無改造の mbelib-neo 2.6.13）を、
 **AMBE+2 3600x2450 のモード**で使います（`ambe_codec_set_2450(true)`）。VERSION 2 からは mbelib-neo の 2450 用の
 符号化器（`mbe_encodeAmbe2450ParmsShort`）をそのまま使います（VERSION 1 は D-STAR の符号化器の流用でした）。
 

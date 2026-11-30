@@ -29,7 +29,7 @@
  * 1 dB per band. The encoder predicts with the same value so that its frames
  * reconstruct the intended envelope in DVSI decoders.
  */
-#define MBE_AMBE2400_PREDICTION_RHO       0.8f
+#define MBE_AMBE2400_PREDICTION_RHO 0.8f
 
 /*
  * D-STAR's gain is absolute: gamma = SCALE * AmbePlusDg[b2] + OFFSET, with no
@@ -42,8 +42,8 @@
  * and the offset is where the rate-33 gain indices agree best.
  * The encoder quantizes the gain against the same levels.
  */
-#define MBE_AMBE2400_GAIN_SCALE           2.0f
-#define MBE_AMBE2400_GAIN_OFFSET          (-0.09f)
+#define MBE_AMBE2400_GAIN_SCALE     2.0f
+#define MBE_AMBE2400_GAIN_OFFSET    (-0.09f)
 
 /*
  * D-STAR mutes a hard-decision stream while its error level is above
@@ -59,15 +59,10 @@
  * carries across repeats with the rest of the error state (mbe_repeat.h). A
  * muted frame is synthesized as usual (model, phase, overlap and noise state
  * all advance) and played as mute noise at DVSI's level
- * (MBE_AMBE2400_MUTE_NOISE_AMPLITUDE).
+ * (MBE_AMBE_MUTE_NOISE_AMPLITUDE, ambe_common.h).
  */
-#define MBE_AMBE2400_MUTE_DECAY           0.99f
-#define MBE_AMBE2400_MUTE_LEVEL           342.0f
-
-/* Amplitude (int16 scale) of the uniform noise D-STAR mutes to. The int16
- * conversion truncates, so it is 0 on two thirds of the samples and +-1 on the
- * rest, as DVSI's muted D-STAR output is (dam_e10_hd: 67% 0, 16.5% each +-1). */
-#define MBE_AMBE2400_MUTE_NOISE_AMPLITUDE 1.5f
+#define MBE_AMBE2400_MUTE_DECAY     0.99f
+#define MBE_AMBE2400_MUTE_LEVEL     342.0f
 
 /*
  * D-STAR pitch law: f0 = 2^(OFFSET - SLOPE * (b0 + 0.5)) cycles per sample.
@@ -78,14 +73,26 @@
  * and the pitch of the original input speech agree with them. The encoder
  * quantizes with the same law.
  */
-#define MBE_AMBE2400_LOG2_F0_OFFSET       (-4.24738f)
-#define MBE_AMBE2400_LOG2_F0_SLOPE        0.0217705f
+#define MBE_AMBE2400_LOG2_F0_OFFSET (-4.24738f)
+#define MBE_AMBE2400_LOG2_F0_SLOPE  0.0217705f
 
 /* Fundamental (cycles per sample) of pitch code b0. */
 static inline float
 mbe_ambe2400_f0(int b0) {
     return exp2f(MBE_AMBE2400_LOG2_F0_OFFSET - (MBE_AMBE2400_LOG2_F0_SLOPE * ((float)b0 + 0.5f)));
 }
+
+/*
+ * The pitch voice code b0 (0..123) stores (ambe3600x2400.c): *f0 the code's
+ * nominal fundamental, the pitch law above, which the harmonic count, the
+ * decoded voicing and the encoder's analysis read, and *w0 the fundamental
+ * DVSI's decoder plays for it, from a table of whole steps of 2^-19 cycle per
+ * sample where the code was measured and the law's f0 2 pi where it was not
+ * (docs/dvsi-parity.md, "D-STAR pitch"). One body, not inlined: the decoder,
+ * the pulsed state's code lookup (mbe_ambe2400_pulsed_code()) and the encoder,
+ * which stores the decoder's model of the bits it emits, call it alike.
+ */
+void mbe_ambe2400_code_pitch(int b0, float* f0, float* w0);
 
 /*
  * Harmonic count for fundamental f0: every harmonic at or below 0.9254 of
@@ -193,6 +200,53 @@ void mbe_ambe2400_reconstruct_prba(int b3, int b4, float Ri[9]);
 void mbe_ambe2400_reconstruct_ri(const float Gm[9], float Ri[9]);
 void mbe_ambe2400_reconstruct_cik(const float Ri[9], const int codes[4], const int Ji[5], float Cik[5][18]);
 void mbe_ambe2400_inverse_dct_tl(float Cik[5][18], const int Ji[5], float Tl[57]);
+
+/* Mark a voice frame's model, its voicing Vl[1..L] already set, with what
+ * its pitch code b0 tells the synthesizer when no band is voiced
+ * (MBE_FRAME_MARK_PITCH_ABSENT, MBE_FRAME_MARK_PITCH_CARRIES or none),
+ * replacing any mark it held. mbe_decodeAmbe2400Parms() and the encoder's
+ * decoder-equivalent model both take their mark from it. */
+void mbe_ambe2400_mark_unvoiced_pitch(mbe_parms* cur_mp, int b0);
+
+/*
+ * Whether a D-STAR frame holds the frame before: the library's rule for how a
+ * b0 124 frame (the null frame among them) joins the frame before it, played
+ * on through the frame's first half with the frame's own model coming in over
+ * the second. An AMBE-3003's reported waveform after speech, and an
+ * AMBE-3000R's frame levels after speech and 16-sample levels from reset,
+ * support it there; its other cases are the library's
+ * (docs/dvsi-parity.md, "D-STAR b0 124"). The frame is then synthesized with
+ * the last synthesized model standing at mid-frame too
+ * (MBE_FRAME_MARK_PREVIOUS_HELD, for that synthesis alone: the decoder's mark
+ * of the frame stays MBE_FRAME_MARK_PITCH_ABSENT in every state it leaves).
+ * It holds when all of these do, and any other b0 124 frame renders as it did
+ * before the rule:
+ *  - the frame plays its own decoded model, and that model is b0 124's:
+ *    `frame_class` 0 (voice) and, in cur_mp as the decode has just left it,
+ *    the silence pitch by its bit pattern with its 14 harmonics, which no
+ *    other pitch code decodes to. A lost frame has the class
+ *    MBE_AMBE2400_FRAME_LOST by the time the path asks, one with an
+ *    uncorrectable C0 word included, by hard or soft decisions
+ *    (ambe2400_take_lost_frame()). The frame's bits are not read here: the
+ *    decode has written the state since they were validated, and a caller's
+ *    bit buffer that overlaps that state no longer holds them;
+ *  - the frame before left no tone: `leaving_tone` is the caller's reading of
+ *    the word it stored, counted only with an index D-STAR plays (at any
+ *    volume, 0 included, and with tones built out, NOTONES);
+ *  - the frame before was heard: not muted by the error level (the bit of the
+ *    word in prev_mp's Vl[0]) and not at the repeat limit (prev_mp's repeat
+ *    count), where a silent copy or the model the voice resumes from stands
+ *    in for it;
+ *  - the frame itself is heard: not muted by the error level (the same bit of
+ *    the word the path has stored in cur_mp's Vl[0] before it synthesizes);
+ *  - the three states are three objects: with one object in two roles there
+ *    is no last synthesized frame apart from the others.
+ * Every test reads an integer or a stored value as it stands, a float by its
+ * bit pattern; none is compared against a threshold. The states are caller
+ * state: a word or a count a caller forged decides as the decoder's own would.
+ */
+int mbe_ambe2400_null_frame_holds(int frame_class, int leaving_tone, const mbe_parms* cur_mp, const mbe_parms* prev_mp,
+                                  const mbe_parms* prev_mp_enhanced);
 
 /* Preserve the decoder's full update loop, including its previous-spectrum
  * fix-ups and Ml scaling. The encoder passes a private copy of prev_mp. */

@@ -2,7 +2,7 @@
 
 ESP32 (classic DevKit) firmware that answers the DV3000 / AMBE-3000R protocol over **UDP and TCP port 2460**
 (BlueDV "AMBE server"), with a serial setup console for the Wi-Fi settings. D-STAR only.
-**VERSION 2**: the codec is an **unmodified mbelib-neo 2.6.8**, called as
+**VERSION 2**: the codec is an **unmodified mbelib-neo** (2.6.8; **DX2**: 2.6.13, upstream main 71dfaeb), called as
 [jcmerg/tcd-mbelib-neo-plugin](https://github.com/jcmerg/tcd-mbelib-neo-plugin) calls it. In front of the
 encoder is VERSION 1's audio processing with fixed values (`main/audio_pre.c`: 150 Hz high-pass, noise gate,
 noise reduction with automatic equaliser, tone, speech AGC with limiter); no tuning commands. VERSION 1 is branch `esp32`, tag `v1-final`.
@@ -29,8 +29,10 @@ defaults in the file.
 Setup → AMBE: **AMBE server**, IP = the ESP32's address, port **2460**.
 
 ## mbelib-neo
-`components/mbelib_neo/vendor/mbelib-neo` is the release source archive of mbelib-neo 2.6.8, unchanged
-(`mbelib-neo-2.6.8-source.tar.gz`, SHA-256 `08a86407c641122b50bbdf0d240e25238acd2bbd20dd37a8b9a69f34477d73f5`).
+`components/mbelib_neo/vendor/mbelib-neo` is mbelib-neo unchanged: on DX2 the upstream source of main at commit
+`71dfaeb` (2026-11-29, version 2.6.13, not yet a tagged release) with its pinned PFFFT bundle in `third_party/`
+(see `components/mbelib_neo/CMakeLists.txt`); on V2 the 2.6.8 release (`mbelib-neo-2.6.8-source.tar.gz`, SHA-256
+`08a86407c641122b50bbdf0d240e25238acd2bbd20dd37a8b9a69f34477d73f5`).
 What the ESP32 needs differently is set in `components/mbelib_neo/CMakeLists.txt` with compiler options only:
 no thread-local storage (ESP-IDF copies it into every task's stack) and a scalar FFT. The PC programs build it with
 its own CMake project (`pc_server/mbelib_neo.cmake`). A newer release: unpack it over that folder.

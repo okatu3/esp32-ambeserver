@@ -1,6 +1,8 @@
-# ESP-IDF component around mbelib-neo (GPL-2.0-or-later): vendor/mbelib-neo is the unmodified release source
-# archive (mbelib-neo-2.6.8-source.tar.gz, SHA-256 08a86407c641122b50bbdf0d240e25238acd2bbd20dd37a8b9a69f34477d73f5),
-# the version jcmerg/tcd-mbelib-neo-plugin 1.2.1 builds with. Nothing in it is changed; what the ESP32 needs
+# ESP-IDF component around mbelib-neo (GPL-2.0-or-later): vendor/mbelib-neo is the unmodified upstream source of
+# arancormonk/mbelib-neo main at commit 71dfaeb (2026-11-29, version 2.6.13, not yet tagged: git archive 71dfaeb)
+# with the PFFFT bundle its tools/ci-dependency-pins.env pins (third_party/pffft-neo-ac99e75....tar.gz,
+# SHA-256 fafa45d3d8b5431ee78f90a1fd0919a27ec89a6f1997828de625d57ac68d31f9, made as GitHub's archive of
+# arancormonk/pffft-neo ac99e75). Until 2026-11-30 it was the 2.6.8 release. Nothing in it is changed; what the ESP32 needs
 # differently is set here with compiler options. A newer release: unpack it over vendor/mbelib-neo.
 set(MBELIB_ROOT "${CMAKE_CURRENT_LIST_DIR}/vendor/mbelib-neo")
 set(MBELIB_GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")

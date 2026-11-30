@@ -73,8 +73,8 @@ main(int argc, char** argv) {
     // Error-free voice-only AMBE sequences (see tests/golden_sequences.h)
     struct golden_hashes ambe2450;
     struct golden_hashes ambe2400;
-    if (golden_hash_ambe_voice_sequence(mbe_processAmbe2450Dataf, GOLDEN_AMBE2450_SEED, &ambe2450) != 0
-        || golden_hash_ambe_voice_sequence(mbe_processAmbe2400Dataf, GOLDEN_AMBE2400_SEED, &ambe2400) != 0) {
+    if (golden_hash_ambe_voice_sequence(&golden_ambe2450_codec, GOLDEN_AMBE2450_SEED, &ambe2450) != 0
+        || golden_hash_ambe_voice_sequence(&golden_ambe2400_codec, GOLDEN_AMBE2400_SEED, &ambe2400) != 0) {
         fprintf(stderr, "AMBE golden sequence decode failed\n");
         return 1;
     }
@@ -82,5 +82,31 @@ main(int argc, char** argv) {
     printf("GOLDEN_AMBE2450_S16_FNV1A=0x%08X\n", (unsigned)ambe2450.s16);
     printf("GOLDEN_AMBE2400_F32_FNV1A=0x%08X\n", (unsigned)ambe2400.f32);
     printf("GOLDEN_AMBE2400_S16_FNV1A=0x%08X\n", (unsigned)ambe2400.s16);
+
+    // P25 voice sequences, loud and quiet, and the quiet one tagged as ProVoice
+    struct golden_hashes imbe_loud;
+    struct golden_hashes imbe_quiet;
+    struct golden_hashes provoice_quiet;
+    if (golden_hash_imbe_voice_sequence(GOLDEN_IMBE_LOUD_SEED, 0, 0, &imbe_loud) != 0
+        || golden_hash_imbe_voice_sequence(GOLDEN_IMBE_QUIET_SEED, 1, 0, &imbe_quiet) != 0
+        || golden_hash_imbe_voice_sequence(GOLDEN_IMBE_QUIET_SEED, 1, 1, &provoice_quiet) != 0) {
+        fprintf(stderr, "IMBE golden sequence decode failed\n");
+        return 1;
+    }
+    printf("GOLDEN_IMBE_LOUD_F32_FNV1A=0x%08X\n", (unsigned)imbe_loud.f32);
+    printf("GOLDEN_IMBE_LOUD_S16_FNV1A=0x%08X\n", (unsigned)imbe_loud.s16);
+    printf("GOLDEN_IMBE_QUIET_F32_FNV1A=0x%08X\n", (unsigned)imbe_quiet.f32);
+    printf("GOLDEN_IMBE_QUIET_S16_FNV1A=0x%08X\n", (unsigned)imbe_quiet.s16);
+    printf("GOLDEN_PROVOICE_QUIET_F32_FNV1A=0x%08X\n", (unsigned)provoice_quiet.f32);
+    printf("GOLDEN_PROVOICE_QUIET_S16_FNV1A=0x%08X\n", (unsigned)provoice_quiet.s16);
+
+    // P25 voice with a call-progress tone at a neighbouring code of its group, under the quiet-frame gain
+    struct golden_hashes imbe_tone;
+    if (golden_hash_imbe_tone_sequence(GOLDEN_IMBE_TONE_SEED, &imbe_tone) != 0) {
+        fprintf(stderr, "IMBE tone golden sequence decode failed\n");
+        return 1;
+    }
+    printf("GOLDEN_IMBE_TONE_F32_FNV1A=0x%08X\n", (unsigned)imbe_tone.f32);
+    printf("GOLDEN_IMBE_TONE_S16_FNV1A=0x%08X\n", (unsigned)imbe_tone.s16);
     return 0;
 }

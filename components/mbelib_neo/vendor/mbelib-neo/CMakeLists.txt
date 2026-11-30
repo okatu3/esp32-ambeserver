@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 cmake_minimum_required(VERSION 3.20)
 
-project(mbelib-neo VERSION 2.6.8 LANGUAGES C)
+project(mbelib-neo VERSION 2.6.13 LANGUAGES C)
 if(POLICY CMP0083)
     cmake_policy(SET CMP0083 NEW)
 endif()
@@ -296,6 +296,7 @@ set(MBELIB_FIRST_PARTY_SOURCES
     src/ambe/ambe3600x2450_enc.c
     src/ambe/ambe_common.c
     src/ambe/ambe_encoder.c
+    src/ambe/ambe_enc_search.c
     src/ecc/ecc_soft.c
     src/ecc/ecc_soft_search.c
     src/ecc/ecc_soft_search_avx2.c
@@ -466,29 +467,27 @@ endif()
 if(MBELIB_ENABLE_SIMD)
     target_compile_definitions(mbe-shared PRIVATE MBELIB_ENABLE_SIMD=1)
     target_compile_definitions(mbe-static PRIVATE MBELIB_ENABLE_SIMD=1)
-    # Mirror the fork's backend selection, including
-    # PFFFT-only backends (AltiVec and SSE1).
+    # Ask the dependency's headers which backend this compiler targets. The
+    # check is diagnostic (32-bit ARM CI checks the fallback); selection stays
+    # in pffft-neo, including its CPU/size dispatch and four-lane fallback.
     set(_mbelib_pffft_simd_probe_source
         [=[
-        #if (defined(__ppc__) || defined(__ppc64__) || defined(__powerpc__) || defined(__powerpc64__)) && (defined(__VEC__) || defined(__ALTIVEC__))
-        /* AltiVec */
-        #elif defined(__ARM_NEON) || defined(__ARM_NEON__) || defined(__aarch64__) || defined(__arm64__) || defined(_M_ARM64) || defined(_M_ARM64EC) || defined(__wasm_simd128__)
-        /* NEON or native WebAssembly SIMD */
-        #elif defined(__x86_64__) || defined(__SSE__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 1)
-        /* SSE */
-        #else
-        #error No supported PFFFT SIMD backend
+        #define PFFFT_ENABLE_NEON 1
+        #include "simd/pf_float.h"
+        #if SIMD_SZ == 1
+        #error Scalar FFT backend
         #endif
         int mbelib_target_pffft_simd;
       ]=]
     )
+    set(_mbelib_saved_required_includes "${CMAKE_REQUIRED_INCLUDES}")
+    list(APPEND CMAKE_REQUIRED_INCLUDES "${MBELIB_PFFFT_SOURCE_DIR}/src")
     _mbelib_check_c_source_compiles_static("${_mbelib_pffft_simd_probe_source}" _mbelib_pffft_simd_available)
-    # The fork gates NEON/WASM behind opt-in macros. Its headers additionally
-    # check compiler target features; no host-based ISA flags are introduced.
+    set(CMAKE_REQUIRED_INCLUDES "${_mbelib_saved_required_includes}")
     foreach(_target mbe-shared mbe-static)
         target_compile_definitions(
             ${_target}
-            PRIVATE PFFFT_ENABLE_NEON=1 PFFFT_ENABLE_WASM=1
+            PRIVATE PFFFT_ENABLE_NEON=1 PFFFT_SCALVEC_ENABLED=1
         )
     endforeach()
     if(MBELIB_TARGET_X86_32)
@@ -563,8 +562,6 @@ if(MBELIB_ENABLE_SIMD)
     # The x86-32 handling above guarantees SSE2, even if the default target
     # probed without the library's additional SSE2 flag did not provide SSE.
     if(NOT _mbelib_pffft_simd_available AND NOT MBELIB_TARGET_X86_32)
-        target_compile_definitions(mbe-shared PRIVATE PFFFT_SIMD_DISABLE=1)
-        target_compile_definitions(mbe-static PRIVATE PFFFT_SIMD_DISABLE=1)
         set(_mbelib_pffft_fallback_hint "")
         if(
             CMAKE_SIZEOF_VOID_P EQUAL 4
@@ -623,6 +620,38 @@ endif()
 set(_mbelib_native_config "0")
 if(_mbelib_native_flags)
     set(_mbelib_native_config "${_mbelib_release_like_config}")
+endif()
+# Whether the native flags give the libraries a target that fuses
+# multiply-adds. GCC and Clang then contract a * b + c in the release-like
+# configurations (Debug's -ffp-contract=off does not reach them), while the
+# tests, compiled for the default target, do not: a test that forms the
+# library's float arithmetic itself cannot expect its bits there
+# (MBELIB_TEST_LIBRARY_NATIVE_FMA, below).
+set(MBELIB_NATIVE_FUSES_MULTIPLY_ADD OFF)
+if(
+    _mbelib_native_flags
+    AND CMAKE_C_COMPILER_ID MATCHES "Clang|GNU"
+    AND NOT CMAKE_C_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC"
+)
+    list(JOIN _mbelib_native_flags " " _mbelib_native_fma_flags)
+    set(_mbelib_native_fma_saved_flags "${CMAKE_REQUIRED_FLAGS}")
+    set(CMAKE_REQUIRED_FLAGS "${_mbelib_native_fma_flags}")
+    unset(MBELIB_NATIVE_HAS_FMA CACHE)
+    check_c_source_compiles(
+        [=[
+#if !defined(__FP_FAST_FMA) && !defined(__FP_FAST_FMAF) && !defined(__FMA__) && !defined(__ARM_FEATURE_FMA)
+#error no fused multiply-add
+#endif
+int main(void) { return 0; }
+]=]
+        MBELIB_NATIVE_HAS_FMA
+    )
+    set(CMAKE_REQUIRED_FLAGS "${_mbelib_native_fma_saved_flags}")
+    if(MBELIB_NATIVE_HAS_FMA)
+        set(MBELIB_NATIVE_FUSES_MULTIPLY_ADD ON)
+    endif()
+    unset(_mbelib_native_fma_flags)
+    unset(_mbelib_native_fma_saved_flags)
 endif()
 function(_mbelib_apply_native target)
     set(_mbelib_native_target_flags ${_mbelib_native_flags})
@@ -740,23 +769,51 @@ else()
         AND MSVC
         AND NOT CMAKE_C_COMPILER_ID STREQUAL "Clang"
     )
-        # PFFFT's 8-lane AVX2 FFT backend: GCC and Clang build it inside
-        # pffft.c; MSVC needs it as a translation unit of its own, compiled
-        # with /arch:AVX2 (PFFFT's README, "MSVC and the 8-lane code").
-        # pffft.c only calls it after its CPU check; /GL- keeps link-time
-        # code generation from inlining AVX2 code into code that runs first.
-        set(_mbelib_pffft_wide_tu
+        # pffft-neo uses a separate AVX2 unit on MSVC, built as an object
+        # library of its own with link-time code generation off, so that no
+        # LTCG link carries its instructions into baseline code that runs
+        # before CPU selection. (As a source of the libraries it needed /GL-
+        # over their /GL, which MSVC reports as D9025.) Like the AVX2 kernel
+        # copies it takes /arch:AVX2 alone, never the native tuning (MSVC
+        # takes one /arch: per compile), and the libraries' definitions and
+        # include directories, so it sees PFFFT's configuration as pffft.c
+        # does.
+        add_library(
+            mbe-pffft-wide
+            OBJECT
             "${MBELIB_PFFFT_SOURCE_DIR}/src/pffft_wide_tu.c"
         )
-        set_source_files_properties(
-            "${_mbelib_pffft_wide_tu}"
-            PROPERTIES COMPILE_OPTIONS "/arch:AVX2;/GL-"
+        target_compile_definitions(
+            mbe-pffft-wide
+            PRIVATE
+                $<TARGET_PROPERTY:mbe-static,COMPILE_DEFINITIONS>
+                PFFFT_WIDE_TU=1
         )
+        target_include_directories(
+            mbe-pffft-wide
+            PRIVATE $<TARGET_PROPERTY:mbe-static,INCLUDE_DIRECTORIES>
+        )
+        target_compile_options(mbe-pffft-wide PRIVATE /arch:AVX2)
+        if(MBELIB_ENABLE_FAST_MATH AND _mbelib_target_fast_math_options)
+            target_compile_options(
+                mbe-pffft-wide
+                PRIVATE ${_mbelib_target_fast_math_options}
+            )
+        endif()
+        set_target_properties(
+            mbe-pffft-wide
+            PROPERTIES
+                INTERPROCEDURAL_OPTIMIZATION OFF
+                INTERPROCEDURAL_OPTIMIZATION_DEBUG OFF
+                INTERPROCEDURAL_OPTIMIZATION_RELEASE OFF
+                INTERPROCEDURAL_OPTIMIZATION_RELWITHDEBINFO OFF
+                INTERPROCEDURAL_OPTIMIZATION_MINSIZEREL OFF
+        )
+        _mbelib_apply_hardening(mbe-pffft-wide)
         foreach(_target mbe-shared mbe-static)
-            target_sources(${_target} PRIVATE "${_mbelib_pffft_wide_tu}")
+            target_sources(${_target} PRIVATE $<TARGET_OBJECTS:mbe-pffft-wide>)
             target_compile_definitions(${_target} PRIVATE PFFFT_WIDE_TU=1)
         endforeach()
-        unset(_mbelib_pffft_wide_tu)
     endif()
     if(NOT MBELIB_TARGET_X86_64)
         set(_mbelib_avx2_reason "not an x86-64 target")
@@ -1034,6 +1091,18 @@ elseif(MBELIB_ENABLE_LTO)
         )
         unset(_mbelib_ipo_targets)
         set(_mbelib_ipo_enabled ON)
+        if(CMAKE_C_COMPILER_ID STREQUAL "MSVC")
+            # mbe-static's objects are compiled with /GL in these
+            # configurations, so every link of it is a link-time code
+            # generation: the tests, tools and examples ask for /LTCG
+            # rather than have the linker find the /GL objects and restart.
+            # Build tree only: an installed consumer chooses its own link.
+            target_link_options(
+                mbe-static
+                INTERFACE
+                    "$<BUILD_INTERFACE:$<$<CONFIG:Release,RelWithDebInfo>:/LTCG>>"
+            )
+        endif()
     else()
         message(STATUS "IPO/LTO not supported: ${_ipo_msg}")
     endif()
@@ -1081,10 +1150,17 @@ install(
 )
 
 install(
-    FILES "${MBELIB_PFFFT_SOURCE_DIR}/LICENSE.txt"
-    DESTINATION ${CMAKE_INSTALL_DOCDIR}/pffft
+    FILES
+        "${MBELIB_PFFFT_SOURCE_DIR}/README.md"
+        "${MBELIB_PFFFT_SOURCE_DIR}/LICENSE"
+    DESTINATION ${CMAKE_INSTALL_DOCDIR}/pffft-neo
 )
-install(FILES "${PFFFT_NOTICES}" DESTINATION ${CMAKE_INSTALL_DOCDIR}/pffft)
+install(
+    FILES
+        "${MBELIB_PFFFT_SOURCE_DIR}/third_party/pffft/LICENSE.txt"
+        "${MBELIB_PFFFT_SOURCE_DIR}/third_party/pffft/LicenseRef-PFFFT.txt"
+    DESTINATION ${CMAKE_INSTALL_DOCDIR}/pffft-neo/third_party/pffft
+)
 
 install(
     DIRECTORY "${PROJECT_SOURCE_DIR}/legal/"
@@ -1312,9 +1388,18 @@ if(MBELIB_BUILD_TESTS)
             PRIVATE $<$<CONFIG:Debug>:MBELIB_TEST_FENV_OVERFLOW=1>
         )
     endif()
-    # The AMBE+2 and IMBE encoder tests drive private quantizer steps and the
-    # Hamming encoder, which the shared library does not export.
-    foreach(_enc_test test_ambe2450_encoder test_imbe7200_encoder)
+    # The AMBE+2 and IMBE encoder tests, the AMBE vector search test, the AMBE
+    # block-length test and the D-STAR gain table test drive private quantizer
+    # steps and tables and the Hamming encoder, which the shared library does
+    # not export.
+    foreach(
+        _enc_test
+        test_ambe2450_encoder
+        test_imbe7200_encoder
+        test_ambe_vector_search
+        test_ambe_block_lengths
+        test_dstar_gain_table
+    )
         add_executable(${_enc_test} tests/${_enc_test}.c)
         target_link_libraries(${_enc_test} PRIVATE mbe-static)
         if(NOTONES)
@@ -1337,6 +1422,28 @@ if(MBELIB_BUILD_TESTS)
         endif()
         add_test(NAME ${_enc_test} COMMAND ${_enc_test})
     endforeach()
+    # test_ambe_block_lengths compares the AMBE decoders with an exact result it
+    # forms itself, bit for bit where the library and the test both evaluate
+    # float arithmetic as written (an IEEE library, contraction off: Debug).
+    if(MBELIB_ENABLE_FAST_MATH)
+        target_compile_definitions(
+            test_ambe_block_lengths
+            PRIVATE MBELIB_TEST_LIBRARY_FAST_MATH=1
+        )
+        target_compile_definitions(
+            test_dstar_gain_table
+            PRIVATE MBELIB_TEST_LIBRARY_FAST_MATH=1
+        )
+    endif()
+    if(
+        CMAKE_C_COMPILER_ID MATCHES "Clang|GNU"
+        AND NOT CMAKE_C_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC"
+    )
+        target_compile_definitions(
+            test_ambe_block_lengths
+            PRIVATE $<$<CONFIG:Debug>:MBELIB_TEST_FP_CONTRACT_OFF=1>
+        )
+    endif()
     # Exercise every partial plan allocation and retry with GNU link wrapping,
     # for each encoder (they share the analysis front end).
     # LTO can resolve allocator calls before the linker can wrap them.
@@ -1423,6 +1530,28 @@ if(MBELIB_BUILD_TESTS)
     endif()
     add_test(NAME test_noise_determinism COMMAND test_noise_determinism)
 
+    # Parameter bits kept inside the caller's state: public entry points only.
+    add_executable(test_bit_buffer_overlap tests/test_bit_buffer_overlap.c)
+    target_link_libraries(
+        test_bit_buffer_overlap
+        PRIVATE ${MBELIB_EXEC_LINK_TGT}
+    )
+    target_include_directories(
+        test_bit_buffer_overlap
+        PRIVATE "${PROJECT_SOURCE_DIR}/include"
+    )
+    if(_SAN_CFLAGS)
+        target_compile_options(test_bit_buffer_overlap PRIVATE ${_SAN_CFLAGS})
+    endif()
+    if(_SAN_LDFLAGS)
+        target_link_options(
+            test_bit_buffer_overlap
+            BEFORE
+            PRIVATE ${_SAN_LDFLAGS}
+        )
+    endif()
+    add_test(NAME test_bit_buffer_overlap COMMAND test_bit_buffer_overlap)
+
     add_executable(test_params tests/test_params.c)
     # The WOLA invariant exercises private DSP symbols without exporting them.
     target_link_libraries(test_params PRIVATE mbe-static)
@@ -1432,6 +1561,13 @@ if(MBELIB_BUILD_TESTS)
             "${PROJECT_SOURCE_DIR}/include"
             "${PROJECT_SOURCE_DIR}/src/internal"
     )
+    # The P25 pitch law is compared bit for bit in an IEEE build only.
+    if(MBELIB_ENABLE_FAST_MATH)
+        target_compile_definitions(
+            test_params
+            PRIVATE MBELIB_TEST_LIBRARY_FAST_MATH=1
+        )
+    endif()
     if(_SAN_CFLAGS)
         target_compile_options(test_params PRIVATE ${_SAN_CFLAGS})
     endif()
@@ -1453,6 +1589,14 @@ if(MBELIB_BUILD_TESTS)
             test_subframe_synthesis
             test_adaptive_equations
             test_ambe2400_frame_types
+            test_ambe2450_frame_types
+            test_ambe2450_gain_cap
+            test_untrusted_magnitudes
+            test_pcm_rounding
+            test_output_clip
+            test_p25_tones
+            test_p25_quiet_frames
+            test_p25_rendering_copies
     )
         add_executable(${_mbelib_private_test} tests/${_mbelib_private_test}.c)
         target_link_libraries(${_mbelib_private_test} PRIVATE mbe-static)
@@ -1462,6 +1606,27 @@ if(MBELIB_BUILD_TESTS)
                 "${PROJECT_SOURCE_DIR}/include"
                 "${PROJECT_SOURCE_DIR}/src/internal"
         )
+        # A library built with fast-math may round an expression otherwise
+        # than a test's reference does; tests that compare the two exactly in
+        # an IEEE build allow for it then.
+        if(MBELIB_ENABLE_FAST_MATH)
+            target_compile_definitions(
+                ${_mbelib_private_test}
+                PRIVATE MBELIB_TEST_LIBRARY_FAST_MATH=1
+            )
+        endif()
+        # Debug builds compile the library and the tests with
+        # -ffp-contract=off (above), so a test can reproduce the library's
+        # float arithmetic bit for bit on a target that fuses multiply-adds.
+        if(
+            CMAKE_C_COMPILER_ID MATCHES "Clang|GNU"
+            AND NOT CMAKE_C_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC"
+        )
+            target_compile_definitions(
+                ${_mbelib_private_test}
+                PRIVATE $<$<CONFIG:Debug>:MBELIB_TEST_FP_CONTRACT_OFF=1>
+            )
+        endif()
         if(_SAN_CFLAGS)
             target_compile_options(
                 ${_mbelib_private_test}
@@ -1493,6 +1658,14 @@ if(MBELIB_BUILD_TESTS)
             "${PROJECT_SOURCE_DIR}/src/internal"
             "${PROJECT_SOURCE_DIR}/tools/quality"
     )
+    # It compares library output with references it renders through the
+    # library, exactly in an IEEE build only (see the private tests above).
+    if(MBELIB_ENABLE_FAST_MATH)
+        target_compile_definitions(
+            test_frame_paths
+            PRIVATE MBELIB_TEST_LIBRARY_FAST_MATH=1
+        )
+    endif()
     if(_SAN_CFLAGS)
         target_compile_options(test_frame_paths PRIVATE ${_SAN_CFLAGS})
     endif()
@@ -1563,27 +1736,6 @@ if(MBELIB_BUILD_TESTS)
     endif()
     add_test(NAME test_floattoshort_parity COMMAND test_floattoshort_parity)
 
-    add_executable(test_ambe2450_frame_types tests/test_ambe2450_frame_types.c)
-    target_link_libraries(
-        test_ambe2450_frame_types
-        PRIVATE ${MBELIB_EXEC_LINK_TGT}
-    )
-    target_include_directories(
-        test_ambe2450_frame_types
-        PRIVATE "${PROJECT_SOURCE_DIR}/include"
-    )
-    if(_SAN_CFLAGS)
-        target_compile_options(test_ambe2450_frame_types PRIVATE ${_SAN_CFLAGS})
-    endif()
-    if(_SAN_LDFLAGS)
-        target_link_options(
-            test_ambe2450_frame_types
-            BEFORE
-            PRIVATE ${_SAN_LDFLAGS}
-        )
-    endif()
-    add_test(NAME test_ambe2450_frame_types COMMAND test_ambe2450_frame_types)
-
     add_executable(test_tones tests/test_tones.c)
     target_link_libraries(test_tones PRIVATE ${MBELIB_EXEC_LINK_TGT})
     target_include_directories(
@@ -1592,6 +1744,18 @@ if(MBELIB_BUILD_TESTS)
     )
     if(NOTONES)
         target_compile_definitions(test_tones PRIVATE MBELIB_TEST_NOTONES=1)
+    endif()
+    if(NOTONES)
+        foreach(
+            _mbelib_notones_test
+            IN
+            ITEMS test_output_clip test_ambe2400_frame_types
+        )
+            target_compile_definitions(
+                ${_mbelib_notones_test}
+                PRIVATE MBELIB_TEST_NOTONES=1
+            )
+        endforeach()
     endif()
     if(_SAN_CFLAGS)
         target_compile_options(test_tones PRIVATE ${_SAN_CFLAGS})
@@ -1809,8 +1973,8 @@ if(MBELIB_BUILD_TESTS)
                     PROPERTIES SKIP_RETURN_CODE 77
                 )
                 # The A/B runner locks its run directory with fcntl, so it is POSIX-only, and
-                # uses assignment expressions, so it needs Python 3.8.
-                if(NOT WIN32 AND Python3_VERSION VERSION_GREATER_EQUAL 3.8)
+                # checks paths with Path.is_relative_to(), so it needs Python 3.9.
+                if(NOT WIN32 AND Python3_VERSION VERSION_GREATER_EQUAL 3.9)
                     add_test(
                         NAME test_quality_ab_finalize
                         COMMAND
@@ -1831,12 +1995,16 @@ if(MBELIB_BUILD_TESTS)
                 ${Python3_EXECUTABLE}
                 ${PROJECT_SOURCE_DIR}/tests/test_ci_scheduling.py
         )
-        add_test(
-            NAME test_legal_release
-            COMMAND
-                ${Python3_EXECUTABLE}
-                ${PROJECT_SOURCE_DIR}/tests/test_legal_release.py
-        )
+        # The release SBOM hashes with usedforsecurity=False and the reference
+        # provenance checks paths with Path.is_relative_to(): both need Python 3.9.
+        if(Python3_VERSION VERSION_GREATER_EQUAL 3.9)
+            add_test(
+                NAME test_legal_release
+                COMMAND
+                    ${Python3_EXECUTABLE}
+                    ${PROJECT_SOURCE_DIR}/tests/test_legal_release.py
+            )
+        endif()
         add_test(
             NAME test_release_assets
             COMMAND
@@ -2092,9 +2260,13 @@ if(MBELIB_BUILD_TESTS)
         test_ambe2400_encoder
         test_ambe2450_encoder
         test_imbe7200_encoder
+        test_ambe_vector_search
+        test_ambe_block_lengths
+        test_dstar_gain_table
         test_speech_analysis
         test_simd_numerics
         test_noise_determinism
+        test_bit_buffer_overlap
         test_params
         test_fixed_point
         test_tetra_decoder
@@ -2103,8 +2275,15 @@ if(MBELIB_BUILD_TESTS)
         test_quality_dvsi
         test_input_validation
         test_floattoshort_parity
+        test_pcm_rounding
+        test_output_clip
         test_ambe2450_frame_types
+        test_ambe2450_gain_cap
+        test_untrusted_magnitudes
         test_ambe2400_frame_types
+        test_p25_tones
+        test_p25_quiet_frames
+        test_p25_rendering_copies
         test_tones
         test_golden_pcm
         test_simd_arch_detection_x64
@@ -2125,6 +2304,15 @@ if(MBELIB_BUILD_TESTS)
             )
         elseif(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU|IntelLLVM")
             target_compile_options(${_mbelib_test_target} PRIVATE -UNDEBUG)
+        endif()
+        # The natively tuned libraries may contract multiply-adds that a test
+        # compiled for the default target evaluates as written.
+        if(MBELIB_NATIVE_FUSES_MULTIPLY_ADD)
+            target_compile_definitions(
+                ${_mbelib_test_target}
+                PRIVATE
+                    "$<${_mbelib_native_config}:MBELIB_TEST_LIBRARY_NATIVE_FMA=1>"
+            )
         endif()
     endforeach()
     unset(_MBELIB_TEST_TARGETS)

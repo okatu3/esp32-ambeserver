@@ -1,5 +1,5 @@
 This package contains original integration code plus build files, and the unmodified release source of
-mbelib-neo 2.6.8 in components/mbelib_neo/vendor/mbelib-neo (its own LICENSE and LICENSES/ are in that folder).
+mbelib-neo 2.6.13 (upstream main 71dfaeb, 2026-11-29) in components/mbelib_neo/vendor/mbelib-neo (its own LICENSE and LICENSES/ are in that folder).
 
 mbelib-neo:
   https://github.com/arancormonk/mbelib-neo
