@@ -94,6 +94,7 @@ void engine_default_cfg(engine_cfg_t *c)
     c->tot_s = 180;
     c->radio_play_rx = true;
     c->radio_to_net = true;
+    c->call_beep = true;
 }
 
 static void set_link(link_state_t l)
@@ -201,6 +202,7 @@ static struct {
     wav_t wav;
     audio_stats_t at_start;
     char call[14], ur[9], rpt1[9];
+    bool to_me;                           /* UR = our callsign */
     bool to_radio;                        /* this call is being played by the real radio too */
     unsigned radio_seq;
 } R;
@@ -239,10 +241,63 @@ static void rx_finish(const char *why)
     snprintf(s_st.heard[0].ur, sizeof(s_st.heard[0].ur), "%s", R.ur);
     snprintf(s_st.heard[0].rpt1, sizeof(s_st.heard[0].rpt1), "%s", R.rpt1);
     s_st.heard[0].seconds = R.frames * 0.02f;
+    s_st.heard[0].to_me = R.to_me;
     if (s_st.heard_n < LASTHEARD_N) {
         s_st.heard_n++;
     }
     LeaveCriticalSection(&s_cs);
+}
+
+/* The callsign part of an 8-character field: up to the first space or '/', upper case ("JG4VMJ G" -> "JG4VMJ"). */
+static void call_base(char out[9], const char *f)
+{
+    int n = 0;
+    while (n < 8 && f[n] && f[n] != ' ' && f[n] != '/') {
+        out[n] = (f[n] >= 'a' && f[n] <= 'z') ? (char)(f[n] - 32) : f[n];
+        n++;
+    }
+    out[n] = 0;
+}
+
+/* A call addressed to us: UR is our callsign (individual call, JARL callsign routing). Not our own station's
+ * transmissions coming back (MY is us too, e.g. RS-MS3W's "JG4VMJ G" status reply after we send). */
+static bool called_us(const char *ur, const char *my)
+{
+    char u[9], m[9], me[9];
+    call_base(u, ur);
+    call_base(m, my);
+    call_base(me, s_cfg.refl.mycall);
+    return me[0] && strcmp(u, me) == 0 && strcmp(m, me) != 0;
+}
+
+/* Like a radio's "called" beep: two short 2 kHz beeps (100 ms, 60 ms apart) at about -12 dBFS, then 40 ms of
+ * silence before the voice. Whole 20 ms frames, queued ahead of the call's voice; not written to the WAV. */
+#define BEEP_HZ    2000.0
+#define BEEP_AMP   8200.0                /* -12 dBFS */
+#define BEEP_RAMP  40                    /* samples (5 ms) of fade in/out: no clicks */
+static void push_call_beep(void)
+{
+    static const unsigned char pattern[] = { 1, 1, 1, 1, 1, 0, 0, 0, 2, 2, 2, 2, 2, 0, 0 };   /* 20 ms frames */
+    int16_t pcm[AUDIO_FRAME];
+    unsigned n = 0;                       /* sample index within the current beep */
+    for (size_t f = 0; f < sizeof(pattern); ++f) {
+        if (!pattern[f]) {
+            memset(pcm, 0, sizeof(pcm));
+            n = 0;
+        } else {
+            const unsigned len = 5 * AUDIO_FRAME;
+            for (int i = 0; i < AUDIO_FRAME; ++i, ++n) {
+                double g = 1.0;
+                if (n < BEEP_RAMP) {
+                    g = (double)n / BEEP_RAMP;
+                } else if (len - 1 - n < BEEP_RAMP) {
+                    g = (double)(len - 1 - n) / BEEP_RAMP;
+                }
+                pcm[i] = (int16_t)lrint(BEEP_AMP * g * sin(2.0 * 3.14159265358979 * BEEP_HZ * n / 8000.0));
+            }
+        }
+        audio_push(s_spk, pcm);
+    }
 }
 
 static void rx_start(const dstar_header_t *h, uint16_t sid, double t)
@@ -254,6 +309,7 @@ static void rx_start(const dstar_header_t *h, uint16_t sid, double t)
     dstar_get_field(R.ur, h->ur, 8);
     dstar_get_field(R.rpt1, h->rpt1, 8);
     snprintf(R.call, sizeof(R.call), "%s%s%s", my, sfx[0] ? "/" : "", sfx);
+    R.to_me = called_us(R.ur, my);
     R.active = true;
     R.sid = sid;
     R.frames = 0;
@@ -266,6 +322,9 @@ static void rx_start(const dstar_header_t *h, uint16_t sid, double t)
     dstar_rx_init(&R.sd);
     vocoder_rx_start();
     if (s_spk) {
+        if (R.to_me && s_cfg.call_beep) {
+            push_call_beep();
+        }
         R.at_start = *audio_stats(s_spk);
     }
     if (s_cfg.wav_dir[0]) {
@@ -289,10 +348,12 @@ static void rx_start(const dstar_header_t *h, uint16_t sid, double t)
     snprintf(s_st.rx_call, sizeof(s_st.rx_call), "%s", R.call);
     snprintf(s_st.rx_ur, sizeof(s_st.rx_ur), "%s", R.ur);
     snprintf(s_st.rx_rpt1, sizeof(s_st.rx_rpt1), "%s", R.rpt1);
+    s_st.rx_to_me = R.to_me;
     s_st.rx_msg[0] = 0;
     s_st.rx_calls_total++;
     LeaveCriticalSection(&s_cs);
-    logf_("RX  %s  UR=%s  RPT1=%s%s", R.call, R.ur, R.rpt1, status[h->flag[0] & 7]);
+    logf_("RX  %s  UR=%s  RPT1=%s%s%s", R.call, R.ur, R.rpt1, status[h->flag[0] & 7],
+          R.to_me ? "  ** called us **" : "");
 }
 
 static void rx_voice(const uint8_t frame[DSTAR_FRAME_LEN], double t)
