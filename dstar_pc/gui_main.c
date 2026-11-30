@@ -1125,6 +1125,8 @@ static void update_status(void)
         }
     } else if (st.tx) {
         swprintf(s, 300, L"● 送信中  %.1f 秒", st.tx_seconds);
+    } else if (st.rx && st.rx_to_me) {
+        swprintf(s, 300, L"★ 自局宛て呼び出し  %hs から", st.rx_call);
     } else if (st.rx) {
         swprintf(s, 300, L"受信中  %hs", st.rx_call);
     } else if (st.link == LINK_UP) {
@@ -1141,6 +1143,16 @@ static void update_status(void)
         swprintf(s, 300, L"接続しています …");
     }
     set_text_if(ctl(ID_STATUS), s);
+    {
+        static uint32_t s_called_seen;            /* rx_calls_total of the last call to us that was signalled */
+        if (st.rx && st.rx_to_me && st.rx_calls_total != s_called_seen) {
+            s_called_seen = st.rx_calls_total;
+            if (GetForegroundWindow() != s_wnd) { /* in the background: flash the taskbar button until looked at */
+                FLASHWINFO fw = { sizeof(fw), s_wnd, FLASHW_ALL | FLASHW_TIMERNOFG, 0, 0 };
+                FlashWindowEx(&fw);
+            }
+        }
+    }
     set_text_if(ctl(ID_CONNECT), s_connected ? L"切断" : L"接続");
 
     HWND ptt = ctl(ID_PTT);
@@ -1199,7 +1211,8 @@ static void update_status(void)
         SendMessageW(lb, LB_RESETCONTENT, 0, 0);
         for (int i = 0; i < st.heard_n; ++i) {
             const heard_t *h = &st.heard[i];
-            swprintf(s, 300, L"%hs %hs %.1f秒   UR %hs  RPT1 %hs", h->time, h->call, h->seconds, h->ur, h->rpt1);
+            swprintf(s, 300, L"%hs %ls%hs %.1f秒   UR %hs  RPT1 %hs", h->time, h->to_me ? L"★" : L"", h->call,
+                     h->seconds, h->ur, h->rpt1);
             SendMessageW(lb, LB_ADDSTRING, 0, (LPARAM)s);
         }
         SendMessageW(lb, LB_SETHORIZONTALEXTENT, st.heard_n ? S(470) : 0, 0);   /* UR and RPT1 are to the right */
@@ -1278,6 +1291,7 @@ static void do_connect(void)
     c.rx_gain_db = (float)atof(v);
     get_a(ID_JITTER, v, sizeof(v));
     c.jitter_ms = (unsigned)atoi(v) ? (unsigned)atoi(v) : 300;
+    c.call_beep = GetPrivateProfileIntW(L"station", L"call_beep", 1, s_ini) != 0;   /* ini only: 0 = no beep */
     if (tg_get(ctl(ID_SAVEWAV))) {
         /* recordings\ next to the program */
         wchar_t dir[MAX_PATH];

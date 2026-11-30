@@ -12,6 +12,7 @@
  *                        as the window does with the last second of the microphone); still sent
  *     --wav DIR          save received calls          -n            no speaker
  *     --mic N / --spk N  devices (see -l)              --jitter MS   --tx-gain dB   --rx-gain dB
+ *     --no-call-beep     no beep before a call addressed to us (UR = MYCALL)
  *     -l                 list microphones and speakers
  *   dstar_cli --local MYCALL --radio COM15 [options]         (no network: our transmissions go to the radio only)
  *     --radio COMx       a real radio (ID-31 ...) in terminal mode, dstar_pc acting as its PC (RS-MS3W closed)
@@ -80,7 +81,7 @@ int main(int argc, char **argv)
     } else {
         fprintf(stderr, "usage: dstar_cli HOST REFLECTOR MODULE MYCALL [--proto dcs] [--port N] [--mymod D] [--ur U]\n"
                         "       [--suffix S] [--msg M] [--time S] [--tx-wav F] [--tx-at S] [--tx-noise S] [--wav DIR] [-n]\n"
-                        "       [--mic N] [--spk N] [--jitter MS] [--tx-gain dB] [--rx-gain dB]\n"
+                        "       [--mic N] [--spk N] [--jitter MS] [--tx-gain dB] [--rx-gain dB] [--no-call-beep]\n"
                         "   or: dstar_cli --rsms3w COM21 MYCALL [--ur /JP4YEFA] [same options]\n"
                         "   or: dstar_cli --local MYCALL --radio COM15 [same options]\n"
                         "   radio: [--radio COMx] [--radio-monitor] [--radio-no-play] [--radio-no-net]  encoder: [--encoder 192.168.0.100]\n"
@@ -104,6 +105,7 @@ int main(int argc, char **argv)
         else if (!strcmp(a, "--tx-noise")) { c.tx_wav_noise_ms = (int)(atof(v) * 1000); ++i; }
         else if (!strcmp(a, "--wav")) { snprintf(c.wav_dir, sizeof(c.wav_dir), "%s", v); ++i; }
         else if (!strcmp(a, "-n")) { c.no_speaker = true; }
+        else if (!strcmp(a, "--no-call-beep")) { c.call_beep = false; }
         else if (!strcmp(a, "--mic")) { c.mic_device = atoi(v); ++i; }
         else if (!strcmp(a, "--spk")) { c.spk_device = atoi(v); ++i; }
         else if (!strcmp(a, "--jitter")) { c.jitter_ms = (unsigned)atoi(v); ++i; }

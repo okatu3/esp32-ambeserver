@@ -35,6 +35,7 @@ typedef struct {
     bool radio_monitor_tx;         /* our own (software-encoded) transmissions are also sent to the radio */
     bool radio_to_net;             /* the radio's own transmissions (its PTT) go out on the reflector */
     char vocoder[80];              /* where encoding runs: "" = built in, "192.168.0.100[:2460]" = ESP32 over UDP */
+    bool call_beep;                /* a call addressed to us (UR = our callsign) starts with a short high beep */
 } engine_cfg_t;
 
 typedef enum { LINK_OFF, LINK_CONNECTING, LINK_UP, LINK_REFUSED } link_state_t;
@@ -43,6 +44,7 @@ typedef enum { RADIO_NONE, RADIO_WAITING, RADIO_UP, RADIO_TX } radio_state_t;
 typedef struct {
     char time[9], call[14], ur[9], rpt1[9];
     float seconds;
+    bool to_me;                    /* UR was our callsign: we were called */
 } heard_t;
 
 typedef struct {
@@ -50,6 +52,7 @@ typedef struct {
     bool tx, rx;
     float tx_seconds;
     char rx_call[14], rx_ur[9], rx_rpt1[9], rx_msg[21];
+    bool rx_to_me;                 /* the call being heard is addressed to us (UR = our callsign) */
     float mic_dbfs, rx_dbfs;       /* level of the last 20 ms, -99 = silence */
     heard_t heard[LASTHEARD_N];    /* newest first */
     int heard_n;
