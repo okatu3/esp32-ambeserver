@@ -776,7 +776,10 @@ static void load_settings(void)
     ini_get(L"rx_gain_db", L"0", ID_RXGAIN);
     ini_get(L"jitter_ms", L"300", ID_JITTER);
     ini_get(L"encoder_addr", L"192.168.0.100", ID_CODERADDR);
-    SendMessageW(ctl(ID_CODER), CB_SETCURSEL, GetPrivateProfileIntW(L"station", L"encoder", 0, s_ini) != 0, 0);
+    {
+        UINT enc = GetPrivateProfileIntW(L"station", L"encoder", 0, s_ini);   /* 0 built in, 1 ESP32, 2 built in mbe-rs */
+        SendMessageW(ctl(ID_CODER), CB_SETCURSEL, enc > 2 ? 1 : enc, 0);
+    }
     SendMessageW(ctl(ID_DECODER), CB_SETCURSEL, GetPrivateProfileIntW(L"station", L"decoder", 0, s_ini) == 1, 0);
     SendMessageW(ctl(ID_PROTO), CB_SETCURSEL, GetPrivateProfileIntW(L"station", L"protocol", 0, s_ini), 0);
     SendMessageW(ctl(ID_MODE), CB_SETCURSEL, GetPrivateProfileIntW(L"station", L"mode", 0, s_ini), 0);
@@ -805,7 +808,7 @@ static void save_settings(void)
     ini_put(L"rx_gain_db", ID_RXGAIN);
     ini_put(L"jitter_ms", ID_JITTER);
     ini_put(L"encoder_addr", ID_CODERADDR);
-    ini_put_int(L"encoder", SendMessageW(ctl(ID_CODER), CB_GETCURSEL, 0, 0) == 1);
+    ini_put_int(L"encoder", (int)SendMessageW(ctl(ID_CODER), CB_GETCURSEL, 0, 0));   /* 0, 1 or 2 (load_settings) */
     ini_put_int(L"decoder", SendMessageW(ctl(ID_DECODER), CB_GETCURSEL, 0, 0) == 1);
     ini_put_int(L"protocol", (int)SendMessageW(ctl(ID_PROTO), CB_GETCURSEL, 0, 0));
     ini_put_int(L"mode", (int)SendMessageW(ctl(ID_MODE), CB_GETCURSEL, 0, 0));
@@ -968,7 +971,8 @@ static void make_summary(summary_t *s)
     } else {
         swprintf(s->row[1], 80, L"%ls", port[0] ? port : L"使わない");
     }
-    swprintf(s->row[2], 80, L"%ls%ls", SendMessageW(ctl(ID_CODER), CB_GETCURSEL, 0, 0) == 1 ? addr : L"内蔵（この PC）",
+    LRESULT ci = SendMessageW(ctl(ID_CODER), CB_GETCURSEL, 0, 0);
+    swprintf(s->row[2], 80, L"%ls%ls", ci == 1 ? addr : (ci == 2 ? L"内蔵 mbe-rs" : L"内蔵（この PC）"),
              SendMessageW(ctl(ID_DECODER), CB_GETCURSEL, 0, 0) == 1 ? L"  ·  復号 mbe-rs" : L"");
 
     if (msg[0]) {
@@ -1261,6 +1265,7 @@ static void do_connect(void)
             return;
         }
     }
+    c.encoder = SendMessageW(ctl(ID_CODER), CB_GETCURSEL, 0, 0) == 2 ? VOCODER_ENC_MBERS : VOCODER_ENC_MBELIB;
     c.decoder = SendMessageW(ctl(ID_DECODER), CB_GETCURSEL, 0, 0) == 1 ? VOCODER_DEC_MBERS : VOCODER_DEC_MBELIB;
     c.radio_play_rx = tg_get(ctl(ID_RPLAY));
     c.radio_monitor_tx = tg_get(ctl(ID_RMON));
@@ -2150,6 +2155,8 @@ static void create_settings(void)
     HWND cd = combo(ID_CODER, 122, y, 220, CBS_DROPDOWNLIST);
     SendMessageW(cd, CB_ADDSTRING, 0, (LPARAM)L"内蔵（この PC）");
     SendMessageW(cd, CB_ADDSTRING, 0, (LPARAM)L"ESP32 など（DV3000）");
+    SendMessageW(cd, CB_ADDSTRING, 0, (LPARAM)(vocoder_encoder_available(VOCODER_ENC_MBERS)
+                                                ? L"内蔵 mbe-rs（試験中）" : L"内蔵 mbe-rs（このビルドには無し）"));
     y += 40;
     label(L"アドレス", 28, y, 90);
     field(ID_CODERADDR, 122, y, 170, 60, false, false);
@@ -2161,7 +2168,7 @@ static void create_settings(void)
     SendMessageW(dc, CB_ADDSTRING, 0, (LPARAM)L"mbelib-neo（従来）");
     SendMessageW(dc, CB_ADDSTRING, 0, (LPARAM)(vocoder_decoder_available(VOCODER_DEC_MBERS)
                                                 ? L"mbe-rs" : L"mbe-rs（このビルドには無し）"));
-    note(vocoder_decoder_available(VOCODER_DEC_MBERS) ? L"受信の音だけ。送信は変わりません"
+    note(vocoder_decoder_available(VOCODER_DEC_MBERS) ? L"受信の音だけ。送信は「符号化」で選びます"
                                                       : L"Rust を入れてビルドすると使えます",
          352, y + 1, 126, 32, -1);
 
