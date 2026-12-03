@@ -30,8 +30,12 @@
 /** Default amplitude threshold (Algorithm #115). */
 #define MBE_DEFAULT_AMPLITUDE_THRESHOLD 20480
 
-/** Error rate threshold for smoothing entry (Algorithm #112). */
-#define MBE_ERROR_THRESHOLD_ENTRY       0.0125f
+/** Error rate threshold for smoothing entry (Algorithm #112): 0.0125 as the
+ * float it is (0x3c4ccccd), written out. A rate stored at that float is not
+ * above it; the spelling 0.0125f is 0.0125 itself where float constants are
+ * evaluated wider (ISO C's excess precision on x87), and the same rate was
+ * then above it there. */
+#define MBE_ERROR_THRESHOLD_ENTRY       0.012500000186264514923095703125f
 
 /** Low error rate threshold (Algorithm #112). */
 #define MBE_ERROR_THRESHOLD_LOW         0.005f
@@ -87,6 +91,19 @@ enum mbe_amplitude_limit {
 /** @brief mbe_applyAdaptiveSmoothingWithRm0() with the eq 116 scaling chosen by @p limit. */
 void mbe_applyAdaptiveSmoothingWithRm0Limit(mbe_parms* cur_mp, const mbe_parms* prev_mp, float rm0,
                                             enum mbe_amplitude_limit limit);
+
+/**
+ * @brief mbe_applyAdaptiveSmoothingWithRm0Limit() without the voicing of eqs
+ *        111-113: the smoothed energy, the amplitude threshold and the scaling
+ *        as there, the model's Vl[0..56] left as they were.
+ *
+ * D-STAR's and rate 33's renderings (docs/dvsi-parity.md, "Rate 33 and
+ * D-STAR: adaptive smoothing voices no band"): under channel errors
+ * TIA-102.BABA voices every band whose magnitude passes the threshold; DVSI's
+ * D-STAR and rate-33 decoders do not.
+ */
+void mbe_applyAdaptiveSmoothingKeepingVoicing(mbe_parms* cur_mp, const mbe_parms* prev_mp, float rm0,
+                                              enum mbe_amplitude_limit limit);
 
 /**
  * @brief Apply spectral amplitude enhancement and return pre-enhancement RM0.
@@ -215,6 +232,14 @@ enum mbe_synthesis_start {
      * MBE_FRAME_MARK_PREVIOUS_HELD (a rate-33 silence frame) does not hold a
      * previous model that was not heard: it rises from silence to its own. */
     MBE_SYNTHESIS_FROM_SILENCE,
+    /** As MBE_SYNTHESIS_CONTINUES, from a rate-33 silence frame that was heard,
+     * in the rate-33 rendering (any other takes it as
+     * MBE_SYNTHESIS_CONTINUES): the silence model enters the mid-frame mean
+     * as if decoded at a fixed gain (mbe_ambe2450_silence_mean_shift();
+     * docs/dvsi-parity.md, "Rate 33: the frame after a silence frame"). The
+     * rate-33 processor passes it to the audible synthesis of a decoded voice
+     * frame alone. */
+    MBE_SYNTHESIS_AFTER_SILENCE_FRAME,
 };
 
 /** Whether the synthesis core (or a tone renderer) limits the frame it
@@ -601,8 +626,47 @@ void mbe_renderToneDstarf(float* aout_buf, mbe_parms* mp, int index, int volume,
 void mbe_renderToneDstarFromf(float* aout_buf, mbe_parms* mp, int index, int from_volume, int volume, int ramp,
                               enum mbe_output_limit output);
 
-/** @brief mbe_startToneAmbe2450() for a D-STAR tone index. */
+/** @brief mbe_startToneAmbe2450() for a D-STAR tone index. The D-STAR path
+ * starts a tone right after a heard voiced frame with mbe_startToneDstarAt()
+ * instead, where that frame's train leaves it. */
 void mbe_startToneDstar(mbe_parms* mp, int index);
+
+/**
+ * @brief mbe_startToneDstar(), the start moved on by @p offset (2^-32 cycle) of
+ * the tone's fundamental: each component's phase by its harmonic number of
+ * that fundamental (mbe_tone_dstar_harmonics()) times @p offset, modulo a
+ * cycle. The D-STAR path starts a tone so where it continues a voiced frame's
+ * pulse train (ambe3600x2400.c, ambe2400_tone_train()); an offset of 0 is
+ * mbe_startToneDstar(). An index with no tone leaves the phases as they are,
+ * and so does a build without tones (NOTONES).
+ */
+void mbe_startToneDstarAt(mbe_parms* mp, int index, uint32_t offset);
+
+#ifndef DISABLE_AMBE_TONES
+/**
+ * @brief The phase X of a D-STAR tone's fundamental (2^-32 cycle, from the
+ * index's fresh start) that @p mp's oscillators hold: swn's bits are the
+ * start's first word plus h1 X and tonePhase its second plus h2 X, modulo
+ * 2^32 (mbe_tone_dstar_harmonics(); a single tone's second oscillator at its
+ * start). Given only where the oscillators determine X: a harmonic number
+ * odd (an even one gives X modulo 2^31 at most), a dual tone's two
+ * components agreeing on it. Returns 1 and writes *x if they do, 0 otherwise
+ * (and for an index with no tone).
+ */
+int mbe_toneDstarFundamentalPhase(const mbe_parms* mp, int index, uint32_t* x);
+
+struct mbe_train_start;
+
+/**
+ * @brief The synthesis D-STAR's voice path calls
+ * (mbe_synthesizeSpeechWithPreEnhRm0Startf(): comfort mute noise, DVSI's
+ * rendering, the spec's amplitude limit, continuing, int16 full scale), its
+ * pulse train started at @p start (mbe_synthesize_subframes_from()): the
+ * first voice frame after a tone (ambe3600x2400.c, ambe2400_exit_train()).
+ */
+void mbe_synthesizeSpeechAfterTonef(float* aout_buf, mbe_parms* cur_mp, mbe_parms* prev_mp, float rm0,
+                                    const struct mbe_train_start* start);
+#endif
 
 /**
  * Mute-noise amplitude of TIA-102.BABA 7.8 (IMBE) and TIA-102.BABA-1 5.7

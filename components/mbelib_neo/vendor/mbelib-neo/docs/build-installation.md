@@ -21,6 +21,33 @@ platform flags based on CMake options, but should not discard user-supplied
 compiler or linker settings. A target ISA in `CMAKE_C_FLAGS` disables the host
 tuning (see [host tuning](#host-tuning-mbelib_enable_native)).
 
+Since 2.6.14, two settings of the project's own targets come after
+`CMAKE_C_FLAGS` on their command lines, so they take precedence over the same
+options there: the C dialect, C99 with the compiler's extensions (`-std=gnu99`
+with GCC and Clang, whatever `CMAKE_C_EXTENSIONS` says), and, with GCC,
+`-fexcess-precision=fast`. The library is tested in that mode only. Where float
+arithmetic is evaluated wider than float (32-bit x87), ISO C's
+`-fexcess-precision=standard` reads a float constant such as `0.0125f` as the
+decimal itself, and computations that must agree bit for bit then differ.
+Neither setting reaches an installed consumer or the targets of a parent
+project that adds this one with `add_subdirectory()`.
+
+The precedence covers `CMAKE_C_FLAGS`, `CMAKE_C_FLAGS_<CONFIG>` and a parent
+project's `CMAKE_C_STANDARD` and `CMAKE_C_EXTENSIONS`. It does not cover:
+
+- sources compiled outside this CMake build, or a toolchain that removes
+  target options: they get neither setting;
+- a parent project's own `add_compile_options()`: where a `-std=c99` there
+  lands depends on the CMake version, so the dialect is not guaranteed. CMake
+  3.20 to 3.25 write it before the dialect of these targets, which then wins;
+  CMake 3.26 and later write it after, where it hides `M_PI` again and the
+  build fails. An `-fexcess-precision=` there, in any spelling, can override
+  the GCC setting (CMake drops an option that repeats one the target already
+  has). The 32-bit x87 builds catch it: `test_adaptive_equations`
+  (`test_float_constant_evaluation()`) fails there without the setting;
+- the `INTERFACE_COMPILE_OPTIONS` of a library these targets are made to link,
+  which follow their own options.
+
 The example binaries are built locally and are not installed. They accept no path arguments and support pipes: `dstar_encode < input.wav > output.dstar`
 and `dstar_decode < output.dstar > output.wav`. Diagnostics go to stderr. The decoder buffers
 PCM in memory before writing the WAV header and data to stdout.
@@ -125,6 +152,24 @@ The existing 32-bit x86 behavior is different: enabling the option requests
 SSE2 code generation and requires an SSE2-capable CPU. Leave the option OFF for
 baseline i386 portability. Measure scalar and SIMD performance on your own core
 with a representative workload before choosing a configuration.
+
+### AArch64 with the distributions' GCC
+
+From 2.6.15 the library and its tests build with the GCC that Debian 12 and
+Raspberry Pi OS ship for AArch64 (12.2) and with Ubuntu 22.04's (11.4); CI
+builds and tests both on an Arm runner. In 2.6.14, and in the library since
+2.4.0, a Release build (`-O3`) stops with an internal compiler error under GCC
+12.1 and 12.2 (GCC PR 108608, fixed in 12.3), and the tests of 2.6.13 and
+2.6.14 do not build with GCC 11.4 for AArch64.
+
+SVE builds with GCC 12.2 or 12.3 are not supported: those compilers generate
+wrong code for parts of the AMBE encoders when SVE is enabled (#250). GCC
+12.4.0, 13.3.0 and 14.2.0 were checked and do not; GCC 13.1 and 13.2 predate
+the upstream fix of one of the two. A build without SVE is not affected, but
+note that a Release-like build tunes for the host by default: on a host with
+SVE (Neoverse N2, V1 or V2, for example) `MBELIB_ENABLE_NATIVE` enables it.
+Raspberry Pi boards have no SVE. With GCC 12.2 or 12.3 on an SVE host,
+configure with `-DMBELIB_ENABLE_NATIVE=OFF` and no SVE option of your own.
 
 ## Debug Information
 

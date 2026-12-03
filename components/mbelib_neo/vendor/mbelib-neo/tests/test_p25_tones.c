@@ -30,6 +30,7 @@
 #include "mbe_p25_tone_model.h"
 #include "mbe_subframe.h"
 #include "mbelib-neo/mbelib.h"
+#include "running_extrema.h"
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -207,8 +208,8 @@ test_tone_test(void) {
         const double share = others_over_tone(&frame, 4, 7);
         const int passes = share < 0.375;
         assert((frame.Vl[0] == tone_word(53, 4, 7)) == passes);
-        highest_pass = passes ? fmax(highest_pass, share) : highest_pass;
-        lowest_fail = passes ? lowest_fail : fmin(lowest_fail, share);
+        highest_pass = passes ? running_max(highest_pass, share) : highest_pass;
+        lowest_fail = passes ? lowest_fail : running_min(lowest_fail, share);
     }
     assert(highest_pass > 0.3 && lowest_fail < 0.45);
 
@@ -239,8 +240,8 @@ test_tone_test(void) {
         const double share = others_over_tone(&frame, 3, 3);
         const int passes = share < 0.0235;
         assert((frame.Vl[0] == tone_word(12, 3, 3)) == passes);
-        highest_pass = passes ? fmax(highest_pass, share) : highest_pass;
-        lowest_fail = passes ? lowest_fail : fmin(lowest_fail, share);
+        highest_pass = passes ? running_max(highest_pass, share) : highest_pass;
+        lowest_fail = passes ? lowest_fail : running_min(lowest_fail, share);
     }
     assert(highest_pass > 0.021 && lowest_fail < 0.026);
     puts("p25 tones: the table's pairs, the voicing word, the 0.375 and 0.0235 shares and the call-progress pairs");
@@ -323,14 +324,15 @@ test_tone_model(void) {
 
     /* The mid-frame model of a marked frame is its own. */
     struct mbe_subframe_model mid, own;
-    mbe_subframe_mid_model(&last, model, 0, MBE_VOICED_SYNTHESIS_DVSI_IMBE, &mid);
+    mbe_subframe_mid_model(&last, model, 0, MBE_SYNTHESIS_CONTINUES, MBE_VOICED_SYNTHESIS_DVSI_IMBE, &mid);
     mbe_subframe_own_model(model, &own);
     assert(same_subframe_model(&mid, &own));
     /* Advancing the marked frame unrendered leaves the train rendering it leaves. */
     mbe_parms rendered = *model, advanced = *model;
     float scratch[160] = {0.0f};
-    mbe_synthesize_subframes(scratch, &rendered, &last, NULL, 1.0f, 0, MBE_VOICED_SYNTHESIS_DVSI_IMBE);
-    mbe_advance_subframes(&advanced, &last, 0, MBE_VOICED_SYNTHESIS_DVSI_IMBE);
+    mbe_synthesize_subframes(scratch, &rendered, &last, NULL, 1.0f, MBE_SYNTHESIS_CONTINUES,
+                             MBE_VOICED_SYNTHESIS_DVSI_IMBE);
+    mbe_advance_subframes(&advanced, &last, MBE_SYNTHESIS_CONTINUES, MBE_VOICED_SYNTHESIS_DVSI_IMBE);
     for (int i = 0; i < 96; ++i) {
         assert(same_float(rendered.noiseOverlap[i], advanced.noiseOverlap[i]));
     }
@@ -494,9 +496,9 @@ test_tone_run_renders(void) {
     double peak = 0.0, worst = 0.0;
     for (int n = 0; n < 160; ++n) {
         const double tone = components_at(&steady, cycles, n + 80);
-        peak = fmax(peak, fabs(tone));
+        peak = running_max(peak, fabs(tone));
         if (n < 80) {
-            worst = fmax(worst, fabs((double)out[3][n] - ((1.0 - (double)n / 80.0) * tone)));
+            worst = running_max(worst, fabs((double)out[3][n] - ((1.0 - (double)n / 80.0) * tone)));
         }
     }
     assert(worst < 0.03 * peak);
@@ -994,14 +996,18 @@ test_tone_table_pinned(void) {
             for (int y = 0; y < rows; ++y) {
                 /* Zero-initialised: MSVC (C4701) cannot see that the &&
                  * short-circuit leaves the y fields unread when x fails. */
-                int xb0 = 0, xl1 = 0, xl2 = 0, yb0 = 0, yl1 = 0, yl2 = 0;
-                const int found = mbe_imbe4400_tone_row(x, &xb0, NULL, &xl1, &xl2)
-                                  && mbe_imbe4400_tone_row(y, &yb0, NULL, &yl1, &yl2);
+                int xb0 = 0, xl1 = 0, xl2 = 0, yb0 = 0, yl1 = 0, yl2 = 0, xb1 = 0, yb1 = 0;
+                const int found = mbe_imbe4400_tone_row(x, &xb0, &xb1, &xl1, &xl2)
+                                  && mbe_imbe4400_tone_row(y, &yb0, &yb1, &yl1, &yl2);
                 assert(found);
                 const int xk = mbe_imbe4400_tone_row_progress(x), yk = mbe_imbe4400_tone_row_progress(y);
                 const int xt = xb0 == code || (xk == 1 && (xb0 + 40) / 4 == (code + 40) / 4);
                 const int yt = yb0 == code || (yk == 1 && (yb0 + 40) / 4 == (code + 40) / 4);
                 assert(!(xt && yt && xl1 == yl1 && xl2 == yl2) || xk == yk);
+                /* Rows that fit one model together (one code, one word) are
+                 * single tones, so at most one of them passes the tone test
+                 * (imbe_tone_word()). */
+                assert(x == y || !(xt && yt && xb1 == yb1) || (xl1 == xl2 && yl1 == yl2));
             }
         }
     }
@@ -1063,7 +1069,7 @@ test_tone_levels_decided_once(void) {
 static int
 mid_is_own(const mbe_parms* prev, const mbe_parms* cur, enum mbe_voiced_synthesis rendering) {
     struct mbe_subframe_model mid, own;
-    mbe_subframe_mid_model(prev, cur, 0, rendering, &mid);
+    mbe_subframe_mid_model(prev, cur, 0, MBE_SYNTHESIS_CONTINUES, rendering, &mid);
     mbe_subframe_rendered_own_model(cur, rendering, &own);
     return same_subframe_model(&mid, &own);
 }
@@ -1072,8 +1078,8 @@ mid_is_own(const mbe_parms* prev, const mbe_parms* cur, enum mbe_voiced_synthesi
 static int
 same_mid_model(const mbe_parms* a, const mbe_parms* b, const mbe_parms* cur, enum mbe_voiced_synthesis rendering) {
     struct mbe_subframe_model x, y;
-    mbe_subframe_mid_model(a, cur, 0, rendering, &x);
-    mbe_subframe_mid_model(b, cur, 0, rendering, &y);
+    mbe_subframe_mid_model(a, cur, 0, MBE_SYNTHESIS_CONTINUES, rendering, &x);
+    mbe_subframe_mid_model(b, cur, 0, MBE_SYNTHESIS_CONTINUES, rendering, &y);
     return same_subframe_model(&x, &y);
 }
 
@@ -1096,8 +1102,9 @@ assert_advance_as_render(const mbe_parms* prev, const mbe_parms* played) {
     before.noiseSeed = prev->noiseSeed;
     mbe_parms rendered = before, advanced = before;
     float scratch[160] = {0.0f};
-    mbe_synthesize_subframes(scratch, &rendered, prev, NULL, 1.0f, 0, MBE_VOICED_SYNTHESIS_DVSI_IMBE);
-    mbe_advance_subframes(&advanced, prev, 0, MBE_VOICED_SYNTHESIS_DVSI_IMBE);
+    mbe_synthesize_subframes(scratch, &rendered, prev, NULL, 1.0f, MBE_SYNTHESIS_CONTINUES,
+                             MBE_VOICED_SYNTHESIS_DVSI_IMBE);
+    mbe_advance_subframes(&advanced, prev, MBE_SYNTHESIS_CONTINUES, MBE_VOICED_SYNTHESIS_DVSI_IMBE);
     for (int i = 0; i < 96; ++i) {
         assert(same_float(rendered.noiseOverlap[i], advanced.noiseOverlap[i]));
         assert(same_float(rendered.noiseOverlap[i], played->noiseOverlap[i]));
@@ -1324,8 +1331,8 @@ test_call_progress_rows(void) {
             const double share = others_over_tone(&frame, l1, l2);
             const int passes = share < 0.33;
             assert((frame.Vl[0] == tone_word(b0, l1, l2)) == passes);
-            highest_pass = passes ? fmax(highest_pass, share) : highest_pass;
-            lowest_fail = passes ? lowest_fail : fmin(lowest_fail, share);
+            highest_pass = passes ? running_max(highest_pass, share) : highest_pass;
+            lowest_fail = passes ? lowest_fail : running_min(lowest_fail, share);
         }
         assert(highest_pass > 0.31 && lowest_fail < 0.35);
 
@@ -1834,8 +1841,9 @@ test_current_marks_after_tone_model(void) {
         mbe_set_frame_mark(&plain, MBE_FRAME_MARK_NONE);
         require(mid_is_own(&tone, &marked, MBE_VOICED_SYNTHESIS_DVSI_IMBE));
         float a[160] = {0.0f}, b[160] = {0.0f};
-        mbe_synthesize_subframes(a, &marked, &tone, NULL, 1.0f, 0, MBE_VOICED_SYNTHESIS_DVSI_IMBE);
-        mbe_synthesize_subframes(b, &plain, &tone, NULL, 1.0f, 0, MBE_VOICED_SYNTHESIS_DVSI_IMBE);
+        mbe_synthesize_subframes(a, &marked, &tone, NULL, 1.0f, MBE_SYNTHESIS_CONTINUES,
+                                 MBE_VOICED_SYNTHESIS_DVSI_IMBE);
+        mbe_synthesize_subframes(b, &plain, &tone, NULL, 1.0f, MBE_SYNTHESIS_CONTINUES, MBE_VOICED_SYNTHESIS_DVSI_IMBE);
         assert(same_samples(a, b, 160));
         for (int k = 0; k < 96; ++k) {
             assert(same_float(marked.noiseOverlap[k], plain.noiseOverlap[k]));
@@ -1855,8 +1863,10 @@ test_current_marks_after_tone_model(void) {
             assert(same_float(marked.noiseOverlap[0], 0.0f) && same_float(marked.noiseOverlap[33], 0.0f));
             mbe_parms next_a = following, next_b = following;
             float c[160] = {0.0f}, d[160] = {0.0f};
-            mbe_synthesize_subframes(c, &next_a, &marked, NULL, 1.0f, 0, MBE_VOICED_SYNTHESIS_DVSI_IMBE);
-            mbe_synthesize_subframes(d, &next_b, &plain, NULL, 1.0f, 0, MBE_VOICED_SYNTHESIS_DVSI_IMBE);
+            mbe_synthesize_subframes(c, &next_a, &marked, NULL, 1.0f, MBE_SYNTHESIS_CONTINUES,
+                                     MBE_VOICED_SYNTHESIS_DVSI_IMBE);
+            mbe_synthesize_subframes(d, &next_b, &plain, NULL, 1.0f, MBE_SYNTHESIS_CONTINUES,
+                                     MBE_VOICED_SYNTHESIS_DVSI_IMBE);
             const int alike = same_samples(c, d, 160);
             assert(alike == (marks[m] != MBE_FRAME_MARK_PITCH_CARRIES));
         }
@@ -1864,7 +1874,7 @@ test_current_marks_after_tone_model(void) {
             mbe_parms m2 = frame;
             mbe_set_frame_mark(&m2, marks[m]);
             struct mbe_subframe_model mid, want;
-            mbe_subframe_mid_model(&tone, &m2, 0, others[r], &mid);
+            mbe_subframe_mid_model(&tone, &m2, 0, MBE_SYNTHESIS_CONTINUES, others[r], &mid);
             if (marks[m] == MBE_FRAME_MARK_PREVIOUS_HELD) {
                 mbe_subframe_rendered_own_model(&tone, others[r], &want);
             } else if (marks[m] == MBE_FRAME_MARK_TONE) {
@@ -1873,7 +1883,7 @@ test_current_marks_after_tone_model(void) {
                 mbe_parms untone = tone;
                 mbe_set_frame_mark(&untone, MBE_FRAME_MARK_NONE);
                 untone.Vl[0] = 0;
-                mbe_subframe_mid_model(&untone, &m2, 0, others[r], &want);
+                mbe_subframe_mid_model(&untone, &m2, 0, MBE_SYNTHESIS_CONTINUES, others[r], &want);
             }
             assert(same_subframe_model(&mid, &want));
             /* and the samples: the marked frame after the tone model as after
@@ -1883,8 +1893,8 @@ test_current_marks_after_tone_model(void) {
             mbe_set_frame_mark(&untone, MBE_FRAME_MARK_NONE);
             untone.Vl[0] = 0;
             float e[160] = {0.0f}, f[160] = {0.0f};
-            mbe_synthesize_subframes(e, &after_tone, &tone, NULL, 1.0f, 0, others[r]);
-            mbe_synthesize_subframes(f, &after_untone, &untone, NULL, 1.0f, 0, others[r]);
+            mbe_synthesize_subframes(e, &after_tone, &tone, NULL, 1.0f, MBE_SYNTHESIS_CONTINUES, others[r]);
+            mbe_synthesize_subframes(f, &after_untone, &untone, NULL, 1.0f, MBE_SYNTHESIS_CONTINUES, others[r]);
             assert(same_samples(e, f, 160) && same_float(after_tone.noiseSeed, after_untone.noiseSeed));
         }
     }
@@ -1966,11 +1976,267 @@ test_tone_tests_see_untrusted_magnitudes(void) {
     puts("p25 tones: a dial history with negative or -0 off-tone magnitudes plays as speech, its zeroed twin the tone");
 }
 
+/* The bits of the integer m (under 2^25) times 2^-18 as a binary32, built
+ * in integers: m must fit the 24-bit significand. */
+static uint32_t
+scaled_bits(uint32_t m) {
+    if (m == 0u) {
+        return 0u;
+    }
+    int top = 0;
+    while ((m >> (top + 1)) != 0u) {
+        ++top;
+    }
+    require(top <= 24);
+    const uint32_t mantissa = (top <= 23) ? (m << (23 - top)) : (m >> (top - 23));
+    require(top <= 23 || (m & ((UINT32_C(1) << (top - 23)) - 1u)) == 0u);
+    return ((uint32_t)(top - 18 + 127) << 23) | (mantissa & UINT32_C(0x007FFFFF));
+}
+
+/* A history at DTMF row b0 195, word 1111110100, harmonics 12 and 17, with
+ * the magnitudes `ml` (bit patterns, harmonics 1 to 53): whether its repeat
+ * plays the tone, and what the tone test's integer bounds decide on it
+ * (mbe_imbe4400_tone_bounded(): 1 passes, 0 fails, -1 left to the exact
+ * test). */
+static int
+dial_bits_play(const uint32_t ml[57], int* bounded) {
+    float out[160];
+    struct stream s;
+    history_with(&s, 195, 0x3F4u, 12, 17, ml, -4.0f);
+    require(s.prev.L == 53);
+    *bounded = mbe_imbe4400_tone_bounded(&s.prev, 12, 17, 0);
+    return repeat_plays_tone(&s, out);
+}
+
+/* The same history with harmonics 12 and 17 at `tone`, harmonic 1 at `first`
+ * and every other harmonic at `rest`, in units of 2^-18. */
+static int
+dial_history_plays(uint32_t tone, uint32_t rest, uint32_t first, int* bounded) {
+    uint32_t ml[57];
+    for (int l = 0; l < 57; ++l) {
+        ml[l] = scaled_bits(rest);
+    }
+    ml[1] = scaled_bits(first);
+    ml[12] = scaled_bits(tone);
+    ml[17] = ml[12];
+    return dial_bits_play(ml, bounded);
+}
+
+/*
+ * The tone test compares the stored magnitudes exactly, by their bits, in
+ * every build: integer bounds on the squares first, and the exact sums of the
+ * squares where the bounds leave the row open. A share on the limit plays
+ * speech, one unit under it the tone.
+ * - Harmonics 12 and 17 at 16 and 2^-40, harmonics 1 to 3 at 30, 3 and 3, the
+ *   rest 0: the others' power is 918 and the tone's 256 + 2^-80, and
+ *   128 x 918 = 459 x 256, so the small component alone passes the test. The
+ *   bounds leave it open, and the exact sums play the tone; the shares
+ *   computed in double (sums and a division; 0.375^2 is exact in double)
+ *   played speech in every build.
+ * - A dual row's others at 3k and its tone at 8k (k = 2,097,153, the tone
+ *   2^24 + 8 in units of 2^-18) is a share of exactly 0.375, also left open
+ *   by the bounds: speech, where squares floored on a common scale played
+ *   the tone; harmonic 1 one unit lower plays the tone.
+ * - The others at 363k and the tone at 1000k (k = 16,779) are a share of
+ *   exactly 0.363, under the limit: the bounds pass it.
+ * - Others at 3/8 of the tone at both ends of the exponent range, subnormal
+ *   others (bits 0x00600000 against 0x01000000) and the top limb (0x7E400000
+ *   against 0x7F000000): left open, speech; harmonic 1 one binary32 unit in
+ *   the last place lower plays the tone.
+ * - The history whose share lies 6.6e-17 (relative) under 0.375^2 (harmonics
+ *   12 and 17 at 15,078,047 and 11,535,776, harmonics 1 to 9 at 16,777,215
+ *   four times, 12,905,412, 2,155, 53, 9 and 3, the rest 0) plays the tone;
+ *   the shares computed in double played it as speech in the Debug builds and
+ *   consumer Release and as the tone in the release builds with fast-math or
+ *   x87 arithmetic.
+ * - Subnormal others (0x00700000) under a tone of 0x01000000 are a share of
+ *   exactly 0.4375: speech, also where the processor reads subnormal inputs as
+ *   0 (x86 denormals-are-zero), under which the double sums played the tone.
+ * - Two single-tone rows of one code and word (b0 17, word 1000, harmonics 1
+ *   and 2) at equal magnitudes: each one's share is at least 1 / sqrt(L - 1)
+ *   (the other's power alone), so neither passes and the repeat plays speech
+ *   under either word. The row whose magnitude is not the larger fails on
+ *   the integer bounds alone, so at most one row of a model needs the exact
+ *   sums: at equal magnitudes both rows, and with harmonic 1 at 1000 and
+ *   harmonic 2 at 77.94068 (the rest 0), harmonic 2's row, while harmonic
+ *   1's lies near its limit and is left open.
+ */
+static void
+test_exact_tone_share(void) {
+    int bounded = 0;
+    {
+        uint32_t ml[57] = {0u};
+        ml[1] = 0x41F00000u;  /* 30 */
+        ml[2] = 0x40400000u;  /* 3 */
+        ml[3] = 0x40400000u;  /* 3 */
+        ml[12] = 0x41800000u; /* 16 */
+        ml[17] = 0x2B800000u; /* 2^-40 */
+        require(dial_bits_play(ml, &bounded));
+        assert(bounded == -1);
+    }
+    require(!dial_history_plays(8u * 2097153u, 3u * 2097153u, 3u * 2097153u, &bounded));
+    assert(bounded == -1);
+    require(dial_history_plays(8u * 2097153u, 3u * 2097153u, (3u * 2097153u) - 1u, &bounded));
+    assert(bounded == -1);
+    require(dial_history_plays(1000u * 16779u, 363u * 16779u, 363u * 16779u, &bounded));
+    assert(bounded == 1);
+    {
+        /* (tone, other) at both ends of the exponent range, a share of
+         * exactly 3/8: subnormal others (2^-125 against 0.375 x 2^-125) and
+         * the largest squares, in the top limb (2^127 against 0.375 x
+         * 2^127). */
+        static const uint32_t ends[2][2] = {{0x01000000u, 0x00600000u}, {0x7F000000u, 0x7E400000u}};
+        for (int e = 0; e < 2; ++e) {
+            for (uint32_t lower = 0u; lower <= 1u; ++lower) {
+                uint32_t ml[57];
+                for (int l = 0; l < 57; ++l) {
+                    ml[l] = (l == 12 || l == 17) ? ends[e][0] : ends[e][1];
+                }
+                ml[1] -= lower;
+                require(dial_bits_play(ml, &bounded) == (lower == 1u));
+                assert(bounded == -1);
+            }
+        }
+    }
+    {
+        static const uint32_t low[10] = {0u, 16777215u, 16777215u, 16777215u, 16777215u, 12905412u, 2155u, 53u, 9u, 3u};
+        uint32_t ml[57];
+        for (int l = 0; l < 57; ++l) {
+            ml[l] = scaled_bits((l < 10) ? low[l] : 0u);
+        }
+        ml[12] = scaled_bits(15078047u);
+        ml[17] = scaled_bits(11535776u);
+        require(dial_bits_play(ml, &bounded));
+        assert(bounded == -1);
+    }
+    {
+        uint32_t ml[57];
+        struct stream s;
+        for (int l = 0; l < 57; ++l) {
+            ml[l] = (l == 12 || l == 17) ? 0x01000000u : 0x00700000u;
+        }
+        history_with(&s, 195, 0x3F4u, 12, 17, ml, -4.0f);
+        assert(mbe_imbe4400_tone_bounded(&s.prev, 12, 17, 0) == 0);
+        assert_repeat_is_speech(&s);
+    }
+    for (int l = 1; l <= 2; ++l) {
+        uint32_t ml[57];
+        struct stream s;
+        for (int h = 0; h < 57; ++h) {
+            ml[h] = (h == 1 || h == 2) ? 0x447A0000u /* 1000 */ : 0x3A83126Fu /* 0.001 */;
+        }
+        history_with(&s, 17, 0x8u, l, l, ml, -4.0f);
+        assert(mbe_imbe4400_tone_bounded(&s.prev, l, l, 0) == 0);
+        assert_repeat_is_speech(&s);
+    }
+    {
+        uint32_t ml[57] = {0u};
+        struct stream s;
+        ml[1] = 0x447A0000u; /* 1000 */
+        ml[2] = 0x429BE1A1u; /* 77.94068, near 1000 x 0.0235 sqrt(L - 1) */
+        history_with(&s, 17, 0x8u, 2, 2, ml, -4.0f);
+        require(s.prev.L == 12);
+        assert(mbe_imbe4400_tone_bounded(&s.prev, 1, 1, 0) == -1);
+        assert(mbe_imbe4400_tone_bounded(&s.prev, 2, 2, 0) == 0);
+        assert_repeat_is_speech(&s);
+    }
+    puts("p25 tones: the tone test on the stored magnitudes exactly: equality plays speech, one unit under the tone");
+}
+
+/* A history of row b0 / word / l1, l2 whose tone harmonics are at `tone` and
+ * every other harmonic at `rest` (units of 2^-18), harmonic 1 at `rest`
+ * lowered by `lower` binary32 units in the last place: whether its repeat
+ * plays the tone, and what the tone test's integer bounds decide on it. */
+static int
+row_history_plays(int b0, unsigned word, int l1, int l2, int progress, uint32_t tone, uint32_t rest, uint32_t lower,
+                  int* bounded) {
+    uint32_t ml[57];
+    float out[160];
+    struct stream s;
+    for (int l = 0; l < 57; ++l) {
+        ml[l] = (l == l1 || l == l2) ? scaled_bits(tone) : scaled_bits(rest);
+    }
+    ml[1] -= lower;
+    history_with(&s, b0, word, l1, l2, ml, -4.0f);
+    *bounded = mbe_imbe4400_tone_bounded(&s.prev, l1, l2, progress);
+    return repeat_plays_tone(&s, out);
+}
+
+/*
+ * The exact test at the single-tone and the call-progress limits, through the
+ * public repeat path. With the tone at den and every other harmonic at num
+ * (the limit num / den), others / n_o = num^2 and tone / n_t = den^2: the
+ * share is exactly the limit, which the bounds leave open; it plays speech,
+ * and with harmonic 1 one binary32 unit in the last place lower the tone.
+ * - A single tone, b0 12, word 1100, harmonic 3, at 2000 against 47.
+ * - A call-progress tone, b0 143, word 111000000000, harmonics 4 and 5, at
+ *   100 against 33.
+ */
+static void
+test_exact_share_at_each_limit(void) {
+    int bounded = 0;
+    require(!row_history_plays(12, 0xCu, 3, 3, 0, 2000u, 47u, 0u, &bounded));
+    assert(bounded == -1);
+    require(row_history_plays(12, 0xCu, 3, 3, 0, 2000u, 47u, 1u, &bounded));
+    assert(bounded == -1);
+    require(!row_history_plays(143, 0xE00u, 4, 5, 1, 100u, 33u, 0u, &bounded));
+    assert(bounded == -1);
+    require(row_history_plays(143, 0xE00u, 4, 5, 1, 100u, 33u, 1u, &bounded));
+    assert(bounded == -1);
+    puts("p25 tones: a single and a call-progress tone exactly on the limit play speech, one unit under it the tone");
+}
+
+/*
+ * The integer bounds reject a row with an off-tone magnitude that is not
+ * finite (+-infinity, a NaN of either sign), before any exact sum, and the
+ * repeat plays the speech it is; the bounds hook refuses what the decoder
+ * never bounds (L out of range, harmonics out of order or past L, a tone
+ * magnitude that is not a positive normal float).
+ */
+static void
+test_bounds_reject_non_finite(void) {
+    static const uint32_t not_finite[] = {0x7F800000u, 0xFF800000u, 0x7FC00000u, 0xFFC00001u};
+    /* Tone magnitudes at 16, and at 2^127 (biased exponent 254), where the
+     * cutoff top + 3 is clamped to 255: a magnitude that is not finite is cut
+     * off there too. */
+    static const uint32_t tones[] = {0x41800000u, 0x7F000000u};
+    uint32_t ml[57];
+    struct stream s;
+    for (size_t t = 0; t < sizeof(tones) / sizeof(tones[0]); ++t) {
+        for (size_t k = 0; k < sizeof(not_finite) / sizeof(not_finite[0]); ++k) {
+            for (int l = 0; l < 57; ++l) {
+                ml[l] = (l == 12 || l == 17) ? tones[t] : 0u;
+            }
+            ml[30] = not_finite[k];
+            history_with(&s, 195, 0x3F4u, 12, 17, ml, -4.0f);
+            assert(mbe_imbe4400_tone_bounded(&s.prev, 12, 17, 0) == 0);
+            assert_repeat_is_speech(&s);
+        }
+    }
+    for (int l = 0; l < 57; ++l) {
+        ml[l] = (l == 12 || l == 17) ? 0x41800000u : 0u;
+    }
+    history_with(&s, 195, 0x3F4u, 12, 17, ml, -4.0f);
+    assert(mbe_imbe4400_tone_bounded(&s.prev, 12, 17, 0) == 1);
+    assert(mbe_imbe4400_tone_bounded(NULL, 12, 17, 0) == -2);
+    assert(mbe_imbe4400_tone_bounded(&s.prev, 17, 12, 0) == -2);
+    assert(mbe_imbe4400_tone_bounded(&s.prev, 0, 17, 0) == -2);
+    assert(mbe_imbe4400_tone_bounded(&s.prev, 12, s.prev.L + 1, 0) == -2);
+    assert(mbe_imbe4400_tone_bounded(&s.prev, 12, 13, 0) == -2);
+    mbe_parms wide = s.prev;
+    wide.L = 57;
+    assert(mbe_imbe4400_tone_bounded(&wide, 12, 17, 0) == -2);
+    puts("p25 tones: the bounds reject a magnitude that is not finite; the hook refuses what the decoder never bounds");
+}
+
 int
 main(void) {
     test_decoded_progress_word_past_the_range();
     test_untrusted_call_progress_states();
     test_tone_tests_see_untrusted_magnitudes();
+    test_exact_tone_share();
+    test_exact_share_at_each_limit();
+    test_bounds_reject_non_finite();
     test_progress_levels_ladder();
     test_one_amplitude_rows_keep_the_mark();
     test_current_marks_after_tone_model();

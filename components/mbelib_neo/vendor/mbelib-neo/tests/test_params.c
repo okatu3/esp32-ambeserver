@@ -9,9 +9,11 @@
  */
 
 #include <assert.h>
+#include <fenv.h>
 #include <float.h>
 #include <math.h>
 #include <stdint.h>
+#include <stdio.h>
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
 #endif
@@ -21,6 +23,7 @@
 #include "ambe3600x2400_internal.h"
 #include "ambe3600x2450_const.h"
 #include "ambe3600x2450_internal.h"
+#include "ambe_common.h"
 #include "mbe_adaptive.h"
 #include "mbe_low_band.h"
 #include "mbe_math.h"
@@ -29,6 +32,7 @@
 #include "mbe_tone.h"
 #include "mbe_unvoiced_fft.h"
 #include "mbelib-neo/mbelib.h"
+#include "running_extrema.h"
 
 /* A call's status, at least 0: the call is made by the caller, outside assert(). */
 static void
@@ -106,6 +110,16 @@ set_ambe2450_b0(char ambe_d[49], int b0) {
     ambe_d[37] = (char)((b0 >> 2) & 1);
     ambe_d[38] = (char)((b0 >> 1) & 1);
     ambe_d[39] = (char)((b0 >> 0) & 1);
+}
+
+/* AMBE 2450 V/UV row b1 (5 bits): `b1 = d4<<4 | d5<<3 | d6<<2 | d7<<1 | d35`. */
+static void
+set_ambe2450_b1(char ambe_d[49], int b1) {
+    ambe_d[4] = (char)((b1 >> 4) & 1);
+    ambe_d[5] = (char)((b1 >> 3) & 1);
+    ambe_d[6] = (char)((b1 >> 2) & 1);
+    ambe_d[7] = (char)((b1 >> 1) & 1);
+    ambe_d[35] = (char)(b1 & 1);
 }
 
 /**
@@ -1208,6 +1222,19 @@ pitch_matches(float stored, float want) {
 #define LAW_INEXACT 0
 #endif
 
+/* Whether the build evaluates float in x87's 80 bits (FLT_EVAL_METHOD 2, no
+ * fused multiply-add): the library's pitch law (mbe_ambe2400_f0()) rounds its
+ * exponent and its result to float, so its nominal f0 is, by bits, this
+ * test's exp2f() of the exponent formed in the same 80 bits and rounded to a
+ * float, with fast-math too, where GCC inlines exp2f() as x87 code (the
+ * 32-bit Debug and Release builds and an x87 fast-math build, -m32
+ * -mfpmath=387 with fast-math, agree on every code). */
+#if defined(FLT_EVAL_METHOD) && (FLT_EVAL_METHOD == 2) && !defined(MBELIB_TEST_LIBRARY_NATIVE_FMA)
+#define LAW_X87 1
+#else
+#define LAW_X87 0
+#endif
+
 /*
  * The fundamentals the rate-33 and D-STAR voice codes play (docs/dvsi-parity.md,
  * "Rate 33: pitch", "D-STAR pitch"): whole numbers N of 2^-19 cycle per sample,
@@ -1274,19 +1301,56 @@ voicing_hash(uint64_t h, const mbe_parms* mp) {
     return (h ^ (uint64_t)(unsigned)mp->L) * 1099511628211ull;
 }
 
+/* The band grid of rows 18-31: 56 bands, w0 2.81f / 56.0f, the binary32 bit
+ * pattern 0x3D4D880B in every build (IEEE single-precision arithmetic's
+ * quotient; x87's extended arithmetic would round it to 0x3D4D880C). */
+#define R33_GRID_BANDS       56
+#define R33_GRID_W0_BITS     UINT32_C(0x3D4D880B)
+#define R33_GRID_W0_X87_BITS UINT32_C(0x3D4D880C)
+
+static float
+r33_w0_of_bits(uint32_t bits) {
+    float w0;
+    memcpy(&w0, &bits, sizeof(w0));
+    return w0;
+}
+
+static float
+r33_grid_w0(void) {
+    return r33_w0_of_bits(R33_GRID_W0_BITS);
+}
+
 /*
- * Rate 33: every voice code at every V/UV row stores its table pitch (rows
- * 18..31 the band grid, as before), every code's harmonic count is Annex A's
- * (test_ambe2450_pitch_law()), and the decoded voicing of every harmonic of
- * every code and row is the one the code's nominal pitch gives, pinned by a
- * hash of all of them as at the change's base. The series law gives every
- * table entry but 78 and 116.
+ * Rate 33: every voice code at every V/UV row 0..17 stores its table pitch,
+ * every code's harmonic count is Annex A's (test_ambe2450_pitch_law()), and
+ * the decoded voicing of every harmonic of every code and row 0..17 is the one
+ * the code's nominal pitch gives, pinned by a hash of all of them as at the
+ * change's base (the hash of rows 0..17 alone, the same at 3976e58); rows
+ * 18..31 decode on the band grid, 56 bands at w0 2.81f / 56.0f (0x3D4D880B),
+ * every band unvoiced (test_ambe2450_grid_56_bands()). The series law gives
+ * every table entry but 78 and 116.
  */
 static void
 test_ambe2450_played_pitches(void) {
     uint64_t h = 1469598103934665603ull;
     int agree = 0;
     for (int b0 = 0; b0 < 120; ++b0) {
+        /* The nominal f0 the library's own code forms and hands the decoder
+         * (mbe_ambe2450_code_pitch()), against the law formed here: by bits
+         * where this test forms it as the library does (the 64-bit Debug
+         * builds; the x87 builds, LAW_X87, from the exponent rounded to a
+         * float), within 8 ulps elsewhere (LAW_INEXACT); and the played pitch
+         * the table's. In an x87 fast-math build the law handed on unrounded
+         * left 88 of the 120 codes' nominal f0 apart from the law's float. */
+        float nominal, stored;
+        mbe_ambe2450_code_pitch(b0, &nominal, &stored);
+        volatile float r33_law = exp2f(-4.322605f - (0.0220427f * (float)b0));
+        volatile float r33_exponent = -4.322605f - (0.0220427f * (float)b0);
+        volatile float r33_law_x87 = exp2f(r33_exponent);
+        assert(pitch_matches(stored, played_w0(k_r33_played[b0])));
+        assert(!LAW_X87 || same_float_bits(nominal, r33_law_x87));
+        assert(same_float_bits(nominal, r33_law) || (LAW_INEXACT && within_ulps(nominal, (double)r33_law, 8.0)));
+        (void)r33_law_x87;
         const int law = r33_series_steps(b0);
         agree += law == (int)k_r33_played[b0];
         assert(law == (int)k_r33_played[b0] || (b0 == 78 && law == 7957) || (b0 == 116 && law == 4453));
@@ -1304,16 +1368,19 @@ test_ambe2450_played_pitches(void) {
             expect_status(mbe_decodeAmbe2450Parms(ambe_d, &cur, &prev), 0);
             if (row < 18) {
                 assert(pitch_matches(cur.w0, played_w0(k_r33_played[b0])));
+                h = voicing_hash(h, &cur);
             } else {
-                const volatile float grid = 2.81f / (float)cur.L;
-                assert(pitch_matches(cur.w0, grid));
+                /* The band grid of 56 bands, every band unvoiced. */
+                assert(cur.L == 56 && pitch_matches(cur.w0, r33_grid_w0()));
+                for (int l = 0; l <= cur.L; ++l) {
+                    assert(cur.Vl[l] == 0);
+                }
             }
-            h = voicing_hash(h, &cur);
         }
     }
     assert(agree == 118);
     (void)agree;
-    assert(h == UINT64_C(0x17239538B1FDD0AF));
+    assert(h == UINT64_C(0xE50151BAF16B59F7));
 }
 
 /*
@@ -1348,6 +1415,8 @@ test_dstar_played_pitches(void) {
             h = voicing_hash(h, &cur);
         }
         volatile float law = exp2f(-4.24738f - (0.0217705f * ((float)b0 + 0.5f)));
+        volatile float law_exponent = -4.24738f - (0.0217705f * ((float)b0 + 0.5f));
+        volatile float law_x87 = exp2f(law_exponent);
         volatile float law_w0 = law * (float)2 * M_PI;
         /* A table pitch by bits in every build. A class D pitch (no table
          * entry) by bits, in every build, as the library's own nominal f0
@@ -1363,10 +1432,17 @@ test_dstar_played_pitches(void) {
          * 10 and 3 at 121 and 122, with glibc and musl alike). What the
          * tolerance cannot catch there is a change of the law's own value by
          * under 8 ulps; a class D pitch that departs from the nominal f0 fails
-         * in every build. */
+         * in every build. In the x87 builds (LAW_X87) every code's nominal f0
+         * is the law's by bits, formed from a float exponent, which an x87
+         * fast-math library left unrounded at 87 codes before it rounded the
+         * exponent; that build also formed the class D pitch from the law's
+         * unrounded 80-bit result, 1 ulp off the stored f0's 2 pi at b0 6, 9,
+         * 11, 16, 17, 21, 22, 25, 45, 121 and 122, which the exact comparison
+         * below catches. */
         float nominal, stored;
         mbe_ambe2400_code_pitch(b0, &nominal, &stored);
         assert(same_float_bits(stored, pitch));
+        assert(!LAW_X87 || same_float_bits(nominal, law_x87));
         if (k_dstar_played[b0] != 0) {
             assert(pitch_matches(pitch, played_w0(k_dstar_played[b0])));
         } else {
@@ -1376,6 +1452,7 @@ test_dstar_played_pitches(void) {
             (void)from_nominal;
         }
         (void)law_w0;
+        (void)law_x87;
         const int reserved = (b0 >= 64 && b0 < 120) ? b0 - 64 : -1;
         const int code = mbe_ambe2400_pulsed_code(pitch);
         const int code_below = mbe_ambe2400_pulsed_code(nextafterf(pitch, 0.0f));
@@ -1550,7 +1627,7 @@ test_imbe_pitch_law(void) {
         const double f0 = (double)cur.w0 / (2.0 * M_PI);
         const double nominal_f0 = 4.0 / (double)((2 * b0) + 79);
         assert(f0 <= nominal_f0 * (1.0 + 1.0e-7) && f0 > nominal_f0 - (1.0 / 524288.0));
-        deficit = fmax(deficit, 1.0 - (f0 / nominal_f0));
+        deficit = running_max(deficit, 1.0 - (f0 / nominal_f0));
 
         /* The data path: P25 stores the same pitch, ProVoice the nominal one. */
         for (int provoice = 0; provoice < 2; ++provoice) {
@@ -1682,8 +1759,8 @@ test_ambe2400_error_rate_mute(void) {
                 /* Comfort noise where the soft stream plays the frame's speech. */
                 float hard_peak = 0.0f, soft_peak = 0.0f;
                 for (int n = 0; n < 160; ++n) {
-                    hard_peak = fmaxf(hard_peak, fabsf(hard_out[f][n]));
-                    soft_peak = fmaxf(soft_peak, fabsf(out[n]));
+                    hard_peak = running_maxf(hard_peak, fabsf(hard_out[f][n]));
+                    soft_peak = running_maxf(soft_peak, fabsf(out[n]));
                 }
                 assert(hard_peak <= comfort && soft_peak > 10.0f * comfort);
                 muted++;
@@ -1866,15 +1943,27 @@ relative_close(double a, double b, double tol) {
     return fabs(a - b) <= tol * fabs(b);
 }
 
-/* V/UV rows 18-31 play, as on DVSI's decoder, on a band grid whose L bands
- * span 3.58 kHz: w0 = 2.81 / L, L from the pitch code, every band unvoiced,
- * the unvoiced factor 0.2046 / sqrt(w0) taken from that w0. Against the same
- * bits at row 16 (all unvoiced at the coded pitch) the prediction gives the
- * same log2Ml, and Ml differs by the two unvoiced factors alone. Rows 0-17
- * keep the code's played pitch (test_ambe2450_played_pitches()). */
+/* V/UV rows 18-31 play, as on DVSI's decoder, on a band grid of 56 bands
+ * spanning 3.58 kHz, w0 2.81f / 56.0f (0x3D4D880B), whatever the pitch
+ * code, every band unvoiced, the unvoiced factor 0.2046 / sqrt(w0) taken from
+ * that w0. The pitch code does not enter their magnitudes: every row 18..31 at
+ * every code listed decodes the same log2Ml and Ml, bit for bit, from a fresh
+ * state (the decode at b0 0, row 18). Rows 0-17 keep the code's played pitch,
+ * harmonic count and log2 magnitudes, as row 16 decodes them, band for band
+ * (test_ambe2450_played_pitches()).
+ * (Before the 56-band grid, rows 18-31 took the code's harmonic count and
+ * decoded row 16's log2Ml.) */
 static void
 test_ambe2450_unvoiced_row_grid(void) {
     static const int b0s[] = {0, 17, 40, 60, 100, 119};
+    mbe_parms grid_ref, grid_prev;
+    {
+        const int b[9] = {0, 18, 20, 100, 30, 10, 5, 5, 3};
+        const int type = ambe2450_decode_fresh(b, &grid_ref, &grid_prev);
+        assert(type == MBE_AMBE2450_FRAME_VOICE);
+        (void)type;
+    }
+    assert(grid_ref.L == 56 && float_bits_equal(grid_ref.w0, r33_grid_w0()));
     for (size_t i = 0; i < sizeof(b0s) / sizeof(b0s[0]); ++i) {
         const int b0 = b0s[i];
         const double coded_w0 = 2.0 * M_PI * (double)k_r33_played[b0] / 524288.0;
@@ -1890,54 +1979,255 @@ test_ambe2450_unvoiced_row_grid(void) {
             const int type = ambe2450_decode_fresh(b, &cur, &prev);
             assert(type == MBE_AMBE2450_FRAME_VOICE);
             (void)type;
-            assert(cur.L == row16.L);
-            for (int l = 1; l <= cur.L; ++l) {
-                assert(float_bits_equal(cur.log2Ml[l], row16.log2Ml[l]));
-            }
             if (b1 < 18) {
-                /* The played pitch, bit for bit as row 16 decodes it. */
+                /* The played pitch, bit for bit as row 16 decodes it, and row
+                 * 16's log2 magnitudes band for band. */
+                assert(cur.L == row16.L);
                 assert(float_bits_equal(cur.w0, row16.w0));
                 assert(relative_close((double)cur.w0, coded_w0, 2e-6));
+                for (int l = 1; l <= cur.L; ++l) {
+                    assert(float_bits_equal(cur.log2Ml[l], row16.log2Ml[l]));
+                }
                 continue;
             }
-            assert(relative_close((double)cur.w0, 2.81 / (double)cur.L, 1e-6));
-            const double factor = sqrt((double)row16.w0 / (double)cur.w0);
+            assert(cur.L == 56 && float_bits_equal(cur.w0, grid_ref.w0));
             for (int l = 1; l <= cur.L; ++l) {
                 assert(cur.Vl[l] == 0);
-                assert(relative_close((double)cur.Ml[l], (double)row16.Ml[l] * factor, 1e-5));
+                assert(float_bits_equal(cur.log2Ml[l], grid_ref.log2Ml[l]));
+                assert(float_bits_equal(cur.Ml[l], grid_ref.Ml[l]));
+                const double want = (0.2046 / sqrt((double)cur.w0)) * exp2((double)cur.log2Ml[l]);
+                assert(relative_close((double)cur.Ml[l], want, 1e-5));
             }
         }
     }
 }
 
-/* The frame after a row-18-31 frame predicts from the same history as after
- * the same bits at row 16: the grid changes w0, not L or log2Ml. */
+/* The frame after a row-18-31 frame predicts from the 56-band history the
+ * grid frame left, whatever its row and pitch code: after rows 18 to 31 at
+ * b0 40 and at b0 100 (the same other bits) the next frame decodes the same
+ * model, bit for bit, and after the same bits at row 16 (a history of the
+ * code's own 22 or 45 bands) another one. The prediction itself is checked
+ * against the test's own in test_ambe2450_grid_56_bands(). (Before the 56-band
+ * grid the frame after decoded as after row 16.) */
 static void
 test_ambe2450_grid_prediction(void) {
     static const int next[9] = {60, 3, 18, 200, 90, 17, 11, 3, 6};
-    for (int b1 = 18; b1 < 32; ++b1) {
-        mbe_parms after[2]; /* after the grid row, after row 16 */
-        for (int pass = 0; pass < 2; ++pass) {
-            const int first[9] = {40, (pass == 0) ? b1 : 16, 25, 150, 70, 12, 9, 4, 1};
-            mbe_parms prev;
+    mbe_parms reference;
+    int have_reference = 0;
+    /* Set before the first grid frame fills it, so that no compiler sees a
+     * read of an unset model (GCC 9's -Wmaybe-uninitialized, MSVC's C4701). */
+    memset(&reference, 0, sizeof(reference));
+    for (int b0 = 40; b0 <= 100; b0 += 60) {
+        for (int k = 18; k <= 32; ++k) {
+            const int b1 = (k == 32) ? 16 : k; /* row 16 last */
+            const int first[9] = {b0, b1, 25, 150, 70, 12, 9, 4, 1};
+            mbe_parms after, prev;
             char ambe_d[49];
-            const int first_type = ambe2450_decode_fresh(first, &after[pass], &prev);
+            const int first_type = ambe2450_decode_fresh(first, &after, &prev);
             assert(first_type == MBE_AMBE2450_FRAME_VOICE);
             (void)first_type;
-            mbe_moveMbeParms(&after[pass], &prev);
+            mbe_moveMbeParms(&after, &prev);
             mbe_ambe2450_pack(next, ambe_d);
-            const int next_type = mbe_decodeAmbe2450Parms(ambe_d, &after[pass], &prev);
+            const int next_type = mbe_decodeAmbe2450Parms(ambe_d, &after, &prev);
             assert(next_type == MBE_AMBE2450_FRAME_VOICE);
             (void)next_type;
+            if (b1 == 16) {
+                assert(have_reference);
+                int same = 1;
+                for (int l = 1; l <= after.L; ++l) {
+                    same &= float_bits_equal(after.log2Ml[l], reference.log2Ml[l]);
+                }
+                assert(after.L == reference.L && !same);
+                continue;
+            }
+            if (!have_reference) {
+                reference = after;
+                have_reference = 1;
+                continue;
+            }
+            assert(after.L == reference.L);
+            assert(float_bits_equal(after.w0, reference.w0));
+            assert(float_bits_equal(after.gamma, reference.gamma));
+            for (int l = 1; l <= after.L; ++l) {
+                assert(float_bits_equal(after.log2Ml[l], reference.log2Ml[l]));
+                assert(float_bits_equal(after.Ml[l], reference.Ml[l]));
+                assert(after.Vl[l] == reference.Vl[l]);
+            }
         }
-        assert(after[0].L == after[1].L);
-        assert(float_bits_equal(after[0].w0, after[1].w0));
-        assert(float_bits_equal(after[0].gamma, after[1].gamma));
-        for (int l = 1; l <= after[0].L; ++l) {
-            assert(float_bits_equal(after[0].log2Ml[l], after[1].log2Ml[l]));
-            assert(float_bits_equal(after[0].Ml[l], after[1].Ml[l]));
-            assert(after[0].Vl[l] == after[1].Vl[l]);
+    }
+}
+
+/* The prediction the next frame takes from a history of 56 bands (eq 43-45
+ * of TIA-102.BABA-1 4.4: the history read at l 56 / L, linear between its two
+ * neighbours, element 0 taken as element 1 and the top tap held at 56, less
+ * the mean over the L positions), times 0.65, in double. */
+static void
+r33_grid_prediction(const float history[57], int L, double out[57]) {
+    double sum = 0.0;
+    for (int l = 1; l <= L; ++l) {
+        const double k = (double)l * (double)R33_GRID_BANDS / (double)L;
+        int lo = (int)floor(k);
+        const double t = k - (double)lo;
+        const int hi = (lo + 1 > R33_GRID_BANDS) ? R33_GRID_BANDS : lo + 1;
+        const double a = (double)history[(lo < 1) ? 1 : lo];
+        const double b = (double)history[hi];
+        out[l] = ((1.0 - t) * a) + (t * b);
+        sum += out[l];
+    }
+    for (int l = 1; l <= L; ++l) {
+        out[l] = 0.65 * (out[l] - (sum / (double)L));
+    }
+}
+
+/*
+ * Rows 18-31 decode their magnitudes on 56 bands whatever the pitch code
+ * (docs/dvsi-parity.md, "Rate 33: V/UV vectors"): at b0 0, 20, 60 and 119 and
+ * every row 18..31, L is 56 and w0 2.81f / 56.0f, 0x3D4D880B by bits in every
+ * build (and the IEEE quotient where float arithmetic is binary32), every
+ * band unvoiced at that w0's unvoiced factor; the model is the grid model
+ * mbe_ambe2450_pulsed_row_model() accepts for every pitch code 0..119 (and for
+ * none outside, -1 and 120), which refuses 55 bands at the same pitch and a
+ * grid model an earlier release saved with the code's own harmonic count (at
+ * b0 119, whose own count is 56, accepted with the pitch IEEE builds stored,
+ * 0x3D4D880B, and refused with the one x87 builds stored, 0x3D4D880C). The next frame (a voice frame of row 3 at b0 60, or a
+ * grid frame) reads the 56-band history: its log2 magnitudes, decoded once on
+ * that history and once on the same history with every log2 magnitude 0,
+ * differ by the prediction the test computes from the 56 decoded bands.
+ */
+static void
+test_ambe2450_grid_56_bands(void) {
+    static const int b0s[] = {0, 20, 60, 119};
+    const float grid_w0 = r33_grid_w0();
+#if FLT_EVAL_METHOD == 0
+    {
+        const volatile float span = 2.81f, bands = 56.0f;
+        const float quotient = span / bands;
+        assert(float_bits_equal(quotient, grid_w0));
+    }
+#endif
+    for (size_t i = 0; i < sizeof(b0s) / sizeof(b0s[0]); ++i) {
+        for (int row = 18; row < 32; ++row) {
+            const int b[9] = {b0s[i], row, 20, 100, 30, 10, 5, 5, 3};
+            mbe_parms cur, prev;
+            const int type = ambe2450_decode_fresh(b, &cur, &prev);
+            assert(type == MBE_AMBE2450_FRAME_VOICE);
+            (void)type;
+            assert(cur.L == R33_GRID_BANDS && float_bits_equal(cur.w0, grid_w0));
+            for (int l = 1; l <= cur.L; ++l) {
+                assert(cur.Vl[l] == 0);
+                const double want = (0.2046 / sqrt((double)grid_w0)) * exp2((double)cur.log2Ml[l]);
+                assert(relative_close((double)cur.Ml[l], want, 1e-5));
+            }
+            assert(mbe_ambe2450_pulsed_row_model(cur.w0, cur.L, b0s[i]));
+            for (int other = 0; other < 120; ++other) {
+                assert(mbe_ambe2450_pulsed_row_model(cur.w0, cur.L, other));
+            }
+            /* No code outside 0..119 has a grid model. */
+            assert(!mbe_ambe2450_pulsed_row_model(cur.w0, cur.L, -1));
+            assert(!mbe_ambe2450_pulsed_row_model(cur.w0, cur.L, 120));
+            assert(!mbe_ambe2450_pulsed_row_model(cur.w0, R33_GRID_BANDS - 1, b0s[i]));
+            /* A grid model an earlier release saved: the code's own count and
+             * that grid's pitch, 2.81 / L. Under 56 bands it is no grid
+             * model; at 56 (codes 118 and 119) the pitch IEEE builds stored,
+             * 0x3D4D880B, is and the one x87 builds with standard excess
+             * precision stored, 0x3D4D880C, is not. */
+            const int own_L = mbe_ambe2450_harmonic_count(b0s[i]);
+            if (own_L == 56) {
+                assert(mbe_ambe2450_pulsed_row_model(r33_w0_of_bits(R33_GRID_W0_BITS), own_L, b0s[i]));
+                assert(!mbe_ambe2450_pulsed_row_model(r33_w0_of_bits(R33_GRID_W0_X87_BITS), own_L, b0s[i]));
+            } else {
+                const volatile double old_span = 2.81;
+                const float old_w0 = (float)(old_span / (double)own_L);
+                assert(!mbe_ambe2450_pulsed_row_model(old_w0, own_L, b0s[i]));
+            }
+            if (row != 18 && row != 24) {
+                continue;
+            }
+            for (int next_kind = 0; next_kind < 2; ++next_kind) {
+                const int next[9] = {60, next_kind ? 27 : 3, 18, 200, 90, 17, 11, 3, 6};
+                char ambe_d[49];
+                mbe_parms history = cur, zero = cur, a, c, pa, pc;
+                mbe_initMbeParms(&a, &pa, &c);
+                c = a;
+                pa = history;
+                for (int l = 0; l <= 56; ++l) {
+                    zero.log2Ml[l] = 0.0f;
+                }
+                pc = zero;
+                mbe_ambe2450_pack(next, ambe_d);
+                const int a_type = mbe_decodeAmbe2450Parms(ambe_d, &a, &pa);
+                const int c_type = mbe_decodeAmbe2450Parms(ambe_d, &c, &pc);
+                assert(a_type == MBE_AMBE2450_FRAME_VOICE && c_type == MBE_AMBE2450_FRAME_VOICE);
+                (void)a_type;
+                (void)c_type;
+                assert(a.L == c.L && a.L == (next_kind ? R33_GRID_BANDS : mbe_ambe2450_harmonic_count(60)));
+                double want[57];
+                r33_grid_prediction(history.log2Ml, a.L, want);
+                for (int l = 1; l <= a.L; ++l) {
+                    const double got = (double)a.log2Ml[l] - (double)c.log2Ml[l];
+                    assert(fabs(got - want[l]) < 1e-4);
+                }
+            }
         }
+    }
+}
+
+/* Two decoded models alike where the parameter decoder writes the model:
+ * L, w0, gamma, the mark or word in PHIl[0], and Vl, log2Ml and Ml over
+ * 1..L, floats by bits. */
+static int
+decoded_alike(const mbe_parms* a, const mbe_parms* b) {
+    if (a->L != b->L || !float_bits_equal(a->w0, b->w0) || !float_bits_equal(a->gamma, b->gamma)
+        || !float_bits_equal(a->PHIl[0], b->PHIl[0])) {
+        return 0;
+    }
+    for (int l = 1; l <= a->L && l <= 56; ++l) {
+        if (a->Vl[l] != b->Vl[l] || !float_bits_equal(a->log2Ml[l], b->log2Ml[l])
+            || !float_bits_equal(a->Ml[l], b->Ml[l])) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/*
+ * mbe_decodeAmbe2450Parms() with one state object as both models (cur_mp ==
+ * prev_mp) decodes as with two: the prediction reads the history as it came
+ * in, its harmonic count and log2 magnitudes, not the frame being written over
+ * it. From a history decoded from a first frame, a second frame decoded in
+ * place and decoded into a separate copy (both starting from that history)
+ * give the same model by bits (and element 0 of log2Ml and Ml the edge value
+ * the separate history holds), for transitions into the band grid (row 16 to
+ * row 18 at b0 40: 17 bands to 56), out of it (row 18 to row 16), from grid
+ * to grid, between ordinary rows of different harmonic counts (row 3 at b0 40
+ * to row 3 at b0 60 and back) and at one count (b0 119, 56 bands, to row 18).
+ */
+static void
+test_ambe2450_in_place_decode(void) {
+    static const int pairs[][2][2] = {
+        {{40, 16}, {40, 18}}, {{40, 18}, {40, 16}},   {{40, 18}, {100, 24}}, {{40, 3}, {60, 3}},
+        {{60, 3}, {40, 3}},   {{119, 16}, {119, 18}}, {{20, 0}, {90, 27}},   {{90, 27}, {20, 0}},
+    };
+    for (size_t i = 0; i < sizeof(pairs) / sizeof(pairs[0]); ++i) {
+        const int first[9] = {pairs[i][0][0], pairs[i][0][1], 25, 150, 70, 12, 9, 4, 1};
+        const int second[9] = {pairs[i][1][0], pairs[i][1][1], 18, 200, 90, 17, 11, 3, 6};
+        mbe_parms history, prev;
+        const int first_type = ambe2450_decode_fresh(first, &history, &prev);
+        assert(first_type == MBE_AMBE2450_FRAME_VOICE);
+        (void)first_type;
+        char ambe_d[49];
+        mbe_ambe2450_pack(second, ambe_d);
+        mbe_parms separate_cur = history, separate_prev = history, in_place = history;
+        const int separate_type = mbe_decodeAmbe2450Parms(ambe_d, &separate_cur, &separate_prev);
+        const int in_place_type = mbe_decodeAmbe2450Parms(ambe_d, &in_place, &in_place);
+        assert(separate_type == MBE_AMBE2450_FRAME_VOICE && in_place_type == separate_type);
+        (void)separate_type;
+        (void)in_place_type;
+        assert(decoded_alike(&in_place, &separate_cur));
+        /* Element 0 of each array holds the eq 44-45 edge value, as the
+         * separate history does. */
+        assert(float_bits_equal(in_place.log2Ml[0], separate_prev.log2Ml[0])
+               && float_bits_equal(in_place.Ml[0], separate_prev.Ml[0]));
     }
 }
 
@@ -2103,8 +2393,70 @@ test_ambe2450_muted_onset(void) {
     }
 }
 
+/*
+ * The silence pitch is stored by its binary32 bits (MBE_AMBE_SILENCE_W0_BITS,
+ * 2 pi / 32 rounded to nearest) whatever the rounding mode, as every reader
+ * compares it (mbe_ambe_is_silence_w0()): a build with -frounding-math would
+ * convert a double constant in the mode of the moment, so a model written in
+ * one mode would not be recognised in another. The AMBE default model (the
+ * D-STAR decoder's reset), a D-STAR b0 124 frame and a rate-33 silence frame
+ * (b0 124, b1 16), each written under FE_DOWNWARD and under FE_UPWARD where the C
+ * library defines them and fesetround() sets them, and under the mode the
+ * test starts in.
+ */
+static void
+test_silence_pitch_in_any_rounding(void) {
+    int modes[3] = {fegetround(), -1, -1};
+#ifdef FE_DOWNWARD
+    modes[1] = FE_DOWNWARD;
+#endif
+#ifdef FE_UPWARD
+    modes[2] = FE_UPWARD;
+#endif
+    const int saved = modes[0];
+    int ran = 0;
+    for (int m = 0; m < 3; ++m) {
+        if (modes[m] < 0 || fesetround(modes[m]) != 0) {
+            continue;
+        }
+        mbe_parms reset, cur, prev, dummy;
+        char ambe_d[49];
+        mbe_setAmbeDefaultModel_common(&reset);
+        mbe_initMbeParms(&cur, &prev, &dummy);
+        set_bits_zero(ambe_d, 49);
+        for (int i = 0; i < 6; ++i) {
+            ambe_d[i] = (char)((124 >> (6 - i)) & 1);
+        }
+        ambe_d[48] = (char)(124 & 1);
+        const int dstar_rc = mbe_decodeAmbe2400Parms(ambe_d, &cur, &prev);
+        uint32_t reset_bits, dstar_bits, r33_bits;
+        memcpy(&reset_bits, &reset.w0, sizeof(reset_bits));
+        memcpy(&dstar_bits, &cur.w0, sizeof(dstar_bits));
+        const int dstar_L = cur.L;
+        mbe_initMbeParms(&cur, &prev, &dummy);
+        const int r33_b[9] = {124, 16, 0, 0, 0, 0, 0, 0, 0}; /* b1 16: a silence row */
+        mbe_ambe2450_pack(r33_b, ambe_d);
+        const int r33_rc = mbe_decodeAmbe2450Parms(ambe_d, &cur, &prev);
+        memcpy(&r33_bits, &cur.w0, sizeof(r33_bits));
+        const int restored = fesetround(saved);
+        assert(restored == 0);
+        (void)restored;
+        if (reset_bits != MBE_AMBE_SILENCE_W0_BITS || dstar_rc != 0 || dstar_L != MBE_AMBE_SILENCE_L
+            || dstar_bits != MBE_AMBE_SILENCE_W0_BITS || r33_rc != 0 || cur.L != MBE_AMBE2450_SILENCE_L
+            || r33_bits != MBE_AMBE_SILENCE_W0_BITS) {
+            printf("silence pitch, mode %d: reset %08x, D-STAR b0 124 %08x (rc %d, L %d), rate 33 %08x (rc %d, L %d)\n",
+                   m, (unsigned)reset_bits, (unsigned)dstar_bits, dstar_rc, dstar_L, (unsigned)r33_bits, r33_rc, cur.L);
+            assert(0);
+        }
+        ++ran;
+    }
+    assert(ran >= 1);
+    printf("silence pitch stored by its bits in %d rounding modes\n", ran);
+}
+
 int
 main(void) {
+    test_silence_pitch_in_any_rounding();
     test_ambe2450_layout();
     test_ambe2450_prba_reconstruction();
     test_ambe2450_pitch_law();
@@ -2127,6 +2479,8 @@ main(void) {
     test_ambe2450_vuv_rendering();
     test_ambe2450_unvoiced_row_grid();
     test_ambe2450_grid_prediction();
+    test_ambe2450_grid_56_bands();
+    test_ambe2450_in_place_decode();
     test_amplitude_limit();
     test_dvsi_muted_onset();
     test_ambe2450_muted_onset();
@@ -2183,7 +2537,9 @@ main(void) {
 
     // AMBE 2450 silence frames: both b0 124 and 125 use w0 = 2*pi/32 and all
     // bands unvoiced (TIA-102.BABA-1 4.1 eqs 1-3) on 15 bands, as DVSI's
-    // decoder plays them (4.1 eq 2 gives 14).
+    // decoder plays them (4.1 eq 2 gives 14). With V/UV row 16, as DVSI's
+    // encoder sends them: under row 16 (4.2's b1 = 0 included) the two codes
+    // are erasures, as DVSI's decoder plays them.
     {
         char ambe_d[49];
         mbe_parms cur = {0}, prev = {0};
@@ -2194,6 +2550,8 @@ main(void) {
             mbe_initMbeParms(&cur, &prev, &dummy);
             set_bits_zero(ambe_d, 49);
             set_ambe2450_b0(ambe_d, b0);
+            assert(mbe_classifyAmbe2450Frame(ambe_d) == MBE_AMBE2450_FRAME_ERASURE);
+            set_ambe2450_b1(ambe_d, 16);
             assert(mbe_classifyAmbe2450Frame(ambe_d) == MBE_AMBE2450_FRAME_SILENCE);
             expect_status(mbe_decodeAmbe2450Parms(ambe_d, &cur, &prev), MBE_AMBE2450_FRAME_VOICE);
             assert(cur.L == 15);
@@ -2218,6 +2576,9 @@ main(void) {
             mbe_initMbeParms(&cur, &prev, &enh);
             set_bits_zero(ambe_d, 49);
             set_ambe2450_b0(ambe_d, b0);
+            if (b0 == 124 || b0 == 125) {
+                set_ambe2450_b1(ambe_d, 16); /* the silence frames */
+            }
             int rc = mbe_decodeAmbe2450Parms(ambe_d, &cur, &prev);
             if (rc == MBE_AMBE2450_FRAME_VOICE || rc == MBE_AMBE2450_FRAME_SILENCE) {
                 assert(harmonics_below_nyquist(&cur));
@@ -2599,7 +2960,7 @@ main(void) {
         assert((result.flags & MBE_PROCESS_FLAG_MUTE) != 0u);
         float peak = 0.0f;
         for (int i = 0; i < 160; ++i) {
-            peak = fmaxf(peak, fabsf(out[i]));
+            peak = running_maxf(peak, fabsf(out[i]));
         }
         /* Comfort noise is uniform in about [-14, 14]. */
         assert(peak > 5.0f && peak < 15.0f);

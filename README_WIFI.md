@@ -3,7 +3,7 @@
 DV3000 プロトコル(`0x61 | len | type | payload`)を Wi-Fi 経由の **UDP と TCP(同じポート、既定 2460)** で提供します。
 BlueDV の「AMBE サーバ」接続(UDP)でそのまま使えます。
 PC とは COM ポート(UART)で接続し、そこから **SSID / パスワード / IP アドレス(DHCP または固定)/ ポート** を設定します。設定はフラッシュ(NVS)に保存されます。
-コーデックは **無改造の mbelib-neo 2.6.13**(D-STAR AMBE 3600x2400 のみ)です(VERSION 2)。
+コーデックは **無改造の mbelib-neo 2.6.15**(D-STAR AMBE 3600x2400 のみ)です(VERSION 2)。
 
 このフォルダーは**単体でビルドできる完全なプロジェクト**です(元のシリアル版プロジェクトへのコピーは不要です)。
 
@@ -15,7 +15,7 @@ PC とは COM ポート(UART)で接続し、そこから **SSID / パスワー�
 | ファームウェア | `main/` 一式 |
 | ポータブル(PC でも試験可) | `app_config.h` `cfg_parse.c/.h` `cli_core.c/.h` `tcp_server.c/.h` `dv3000_protocol.c/.h` |
 | ESP-IDF 専用 | `app_config_nvs.c` `wifi_net.c/.h` `cli_uart.c/.h` `ambe_codec.c/.h` `main.c` |
-| コーデック | `components/mbelib_neo/`(mbelib-neo 2.6.13 の配布ファイルそのまま、GPL-2.0-or-later、`LICENSE-NOTICE.txt` 参照) |
+| コーデック | `components/mbelib_neo/`(mbelib-neo 2.6.15 の配布ファイルそのまま、GPL-2.0-or-later、`LICENSE-NOTICE.txt` 参照) |
 | 試験 | `tools/host_test/`(設定コンソールの PC 上の単体試験) |
 
 ## ビルドと書き込み(Windows / ESP-IDF 5.1.6)
@@ -118,7 +118,7 @@ Save and reboot now? (y/n) [n]: y
 
 ## 音声処理(送信側)
 
-VERSION 2 のコーデックは無改造の mbelib-neo 2.6.13 です。符号化(音声→AMBE)の前に、VERSION 1 の設定 H の値を固定で使う
+VERSION 2 のコーデックは無改造の mbelib-neo 2.6.15 です。符号化(音声→AMBE)の前に、VERSION 1 の設定 H の値を固定で使う
 前処理(`main/audio_pre.c`)が入っています。
 
 1. **入力ゲイン**:BlueDV が送る GAIN コマンド(例 `4B 05 05` = 入力 +5 dB / 出力 +5 dB)。

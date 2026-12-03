@@ -38,6 +38,8 @@
 #include "mbe_unvoiced_fft.h"
 #include "mbelib-neo/mbelib.h"
 
+#include <stddef.h>
+
 /* Samples from a pitch pulse to the peak of the response it plays, and the
  * length of each raised-cosine end of the response's window. */
 #define MBE_PULSE_PEAK                 16
@@ -66,6 +68,10 @@
  * stream's (not emitted, not read, a count of 0). The TIA-102.BABA rendering
  * keeps its noise overlap in all these elements instead. */
 #define MBE_PULSE_HISTORY              32
+/* The pulse phase the train reached at the frame's end, in cycles of [0, 1)
+ * (mbe_subframe.c stores it; the D-STAR path reads it where a tone continues a
+ * voiced frame's train, ambe3600x2400.c). */
+#define MBE_PULSE_PHASE_SLOT           (1 + MBE_PULSE_HISTORY)
 #define MBE_PULSED_SLOT                (MBE_PULSE_HISTORY + 2)
 #define MBE_PULSED_EMITTED             1.0f
 #define MBE_PULSED_READ_SLOT           (MBE_PULSE_HISTORY + 3)
@@ -85,8 +91,8 @@
  * the last frame's model is the band-grid model of the word's code; any value
  * no frame stores (a held word, a row 26..31, anything that is no word) reads
  * as none. A caller's word of rows 18..25 there with such a last model is, to
- * the library, the state of a stream that had such a frame (two codes of one
- * harmonic count share a grid model). */
+ * the library, the state of a stream that had such a frame (every code shares
+ * the one grid model of 56 bands). */
 #define MBE_PULSED_ROW_SLOT            (MBE_PULSE_HISTORY + 5)
 /* In D-STAR's, P25's and rate 33's renderings alone, the two elements after
  * that hold DVSI's adaptive low cut (mbe_low_band.h; docs/dvsi-parity.md,
@@ -104,6 +110,26 @@
  * TIA-102.BABA rendering keeps its noise overlap in these elements too. */
 #define MBE_LOW_CUT_TRACK_SLOT         (MBE_PULSE_HISTORY + 6)
 #define MBE_LOW_CUT_CORNER_SLOT        (MBE_PULSE_HISTORY + 7)
+/* The six elements after those hold, in the rate-33 path alone, the state of
+ * DVSI's high-pass over time (ambe3600x2450.c, mbe_ambe2450_highpass_read();
+ * docs/dvsi-parity.md, "Rate 33: the high-pass over time"): its three delays,
+ * each as a pair of floats (the value rounded to float, then the remainder
+ * rounded to float). The rate-33 processor reads them from prev_mp_enhanced
+ * once per call, only in a state with the subframe rendering's mark, and
+ * writes them there once per call after the frame's output is filtered,
+ * marking a state that has no mark first (its overlap buffers cleared, which
+ * an unmarked state's are to every reader). No subframe rendering reads them;
+ * each clears them in the frame it stores (store_pulse_train() clears the
+ * whole array), and the D-STAR and IMBE processors clear a tuple the reader
+ * would take after each successful call's last copy into the last
+ * synthesized frame (mbe_ambe2450_highpass_forget()), as a call can leave
+ * that frame unrendered (a D-STAR tone after the repeat limit, a caller's
+ * model with no harmonics copied over it); a tuple the reader rejects is no
+ * delays and is left as it is.
+ * A stream another codec renders starts the filter afresh. The TIA-102.BABA
+ * rendering keeps its noise overlap here too. */
+#define MBE_HIGHPASS_SLOT              (MBE_PULSE_HISTORY + 8)
+#define MBE_HIGHPASS_SLOTS             6
 
 /* Samples from a model's point (0, 80 or 160 in its frame) to the one pulse a
  * model with pulsed bands emits (docs/dvsi-parity.md, "D-STAR and P25: the
@@ -303,7 +329,41 @@ void mbe_subframe_rendered_own_model(const mbe_parms* mp, enum mbe_voiced_synthe
  * @param model      Receives the model.
  */
 void mbe_subframe_mid_model(const mbe_parms* prev_mp, const mbe_parms* cur_mp, int late_onset,
-                            enum mbe_voiced_synthesis rendering, struct mbe_subframe_model* model);
+                            enum mbe_synthesis_start start, enum mbe_voiced_synthesis rendering,
+                            struct mbe_subframe_model* model);
+
+/**
+ * @brief The shift, in log2, at which a heard rate-33 silence model enters the
+ *        next voice frame's mid-frame mean.
+ *
+ * Rate 33's rule for the frame after a heard silence frame (ambe3600x2450.c,
+ * docs/dvsi-parity.md "Rate 33: the frame after a silence frame"): the
+ * silence model's magnitudes and phase source enter the mean as if decoded at
+ * a fixed gain, so its two log2 readings move by that gain less the model's
+ * own. Read on the previous model only under
+ * MBE_SYNTHESIS_AFTER_SILENCE_FRAME in the rate-33 rendering, where the
+ * model is caller state: it counts only as the silence decode leaves it (L
+ * MBE_AMBE2450_SILENCE_L, the silence pitch by bit pattern, a gain and every
+ * band's log2Ml within the decode's bounds and every band's Ml within the
+ * range a shift keeps normal, each by bit pattern); any other model takes no
+ * shift (the ordinary mean). The decoder implements it.
+ * @param mp    The previous model.
+ * @param shift Receives the shift (finite) when the model counts.
+ * @return 1 when @p mp is such a silence model, 0 otherwise (no shift).
+ */
+int mbe_ambe2450_silence_mean_shift(const mbe_parms* mp, double* shift);
+
+/*
+ * The pulse train's start D-STAR's first voice frame after a tone hands to
+ * its synthesis (ambe3600x2400.c, ambe2400_exit_train()), call-local: the
+ * phase in cycles [0, 1) of the train's first interval, after the octave step
+ * D-STAR decided in whole numbers, and the rate (cycles per sample) that
+ * interval starts from; it glides from there to the mid-frame model's.
+ */
+struct mbe_train_start {
+    double phase;
+    double from;
+};
 
 /**
  * @brief Synthesize one frame in subframes.
@@ -367,7 +427,23 @@ void mbe_subframe_mid_model(const mbe_parms* prev_mp, const mbe_parms* cur_mp, i
  * pulsed band, and is as it was: a model with pulsed bands counts as one with
  * no voiced band for it. Whether the mid-frame model emitted is stored with
  * the train (MBE_PULSED_SLOT), and in P25's rendering whether the code was
- * read and the counter, each read exactly by its bits.
+ * read and the counter, each read exactly by its bits. In D-STAR's rendering
+ * alone (not P25's, where nothing was measured; issue #231): a pulse plays on
+ * past its interval, through the pulsed bands of the model at the point it
+ * crosses under that model's falling crossfade, within the response's bound
+ * (the last frame's mid-frame pulse through the last frame's own model, where
+ * the stored slot says it emitted; the last frame's own model's pulse through
+ * the mid-frame model); a frame with no code of its own at the pitch of b0 34
+ * or b0 120 (mbe_pulsed.h, by bit pattern; a follower at any other pitch is
+ * as before), after a frame whose own model has a pulsed
+ * band, with no voiced band at mid-frame or in its own model and not marked
+ * MBE_FRAME_MARK_PREVIOUS_HELD or MBE_FRAME_MARK_TONE, gives its mid-frame
+ * model channel k (0..6) where the last frame's own pattern pulses channels k
+ * and k + 1; and a frame rendered with a repeat
+ * count of 1 to MBE_MAX_FRAME_REPEATS - 1 whose code is not one whose own
+ * pattern alone pulses gives its mid-frame model the code's own pattern, and
+ * every model of it with a pulsed band emits, each pulse through the next
+ * model's pulsed bands alone under its rising crossfade.
  *
  * In the rate-33 rendering (MBE_VOICED_SYNTHESIS_DVSI_AMBE2450) alone, rate
  * 33's form of the pulsed state (docs/dvsi-parity.md, "Rate 33: the pulsed
@@ -406,18 +482,32 @@ void mbe_subframe_mid_model(const mbe_parms* prev_mp, const mbe_parms* cur_mp, i
  * @param prev_mp      Previous frame as synthesized.
  * @param plan         Transform plan, or NULL (no unvoiced part).
  * @param voiced_gain  Render gain of the voiced harmonics.
- * @param from_silence Nonzero for a frame that starts from silence.
+ * @param how          How the frame starts (mbe_synthesis_start).
  * @param rendering    The codec's subframe rendering (mbe_subframe_mid_model()).
+ * @param begin        The train's start D-STAR's first voice frame after a
+ *                     tone hands over (struct mbe_train_start), or NULL for
+ *                     every other frame. Taken only by a frame that continues
+ *                     (not MBE_SYNTHESIS_FROM_SILENCE) with a voiced mid-frame
+ *                     model and a voiced own model; any other frame renders as
+ *                     with NULL. A build without tones (NOTONES) ignores it.
  */
-void mbe_synthesize_subframes(float* aout_buf, mbe_parms* cur_mp, const mbe_parms* prev_mp, mbe_fft_plan* plan,
-                              float voiced_gain, int from_silence, enum mbe_voiced_synthesis rendering);
+void mbe_synthesize_subframes_from(float* aout_buf, mbe_parms* cur_mp, const mbe_parms* prev_mp, mbe_fft_plan* plan,
+                                   float voiced_gain, enum mbe_synthesis_start how, enum mbe_voiced_synthesis rendering,
+                                   const struct mbe_train_start* begin);
+
+/** @brief mbe_synthesize_subframes_from() with no start handed over. */
+static inline void
+mbe_synthesize_subframes(float* aout_buf, mbe_parms* cur_mp, const mbe_parms* prev_mp, mbe_fft_plan* plan,
+                         float voiced_gain, enum mbe_synthesis_start how, enum mbe_voiced_synthesis rendering) {
+    mbe_synthesize_subframes_from(aout_buf, cur_mp, prev_mp, plan, voiced_gain, how, rendering, NULL);
+}
 
 /**
  * @brief Move a stream's synthesis state one frame on without rendering it.
  *
  * For a frame muted inside the synthesis core: the pulse train and the noise
  * generator run on (the pulses still sounding are kept for the next frame),
- * and no unvoiced overlap is left for it. @p from_silence starts the train as
+ * and no unvoiced overlap is left for it. @p start starts the train as
  * mbe_synthesize_subframes() does, so that the pulse train, the noise
  * generator and the pulsed state (the stored emission, MBE_PULSED_SLOT, in
  * P25's rendering the code read and the validity counter, and in rate 33's the
@@ -428,7 +518,17 @@ void mbe_synthesize_subframes(float* aout_buf, mbe_parms* cur_mp, const mbe_parm
  * rendering leaves in full: a rendered frame with unvoiced bands leaves its own
  * subframe's second half in previousUw, an advanced one leaves none.
  */
-void mbe_advance_subframes(mbe_parms* cur_mp, const mbe_parms* prev_mp, int from_silence,
+void mbe_advance_subframes(mbe_parms* cur_mp, const mbe_parms* prev_mp, enum mbe_synthesis_start start,
                            enum mbe_voiced_synthesis rendering);
+
+/**
+ * @brief Clear rate 33's filter delays (MBE_HIGHPASS_SLOT) where the reader
+ * would take them (the subframe mark, a valid tuple); any other state is left
+ * as it is. The D-STAR and IMBE processors call it on prev_mp_enhanced after
+ * a successful call's last copy into it, so that a stream that changes codec
+ * and comes back to rate 33 starts the filter from rest, whether or not the
+ * other codec's frame stored a synthesis. Defined in ambe3600x2450.c.
+ */
+void mbe_ambe2450_highpass_forget(mbe_parms* mp);
 
 #endif /* MBEINT_MBE_SUBFRAME_H */

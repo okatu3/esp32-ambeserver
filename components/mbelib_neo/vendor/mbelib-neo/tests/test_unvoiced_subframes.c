@@ -15,6 +15,7 @@
 #include "mbe_adaptive.h"
 #include "mbe_unvoiced_fft.h"
 #include "mbelib-neo/mbelib.h"
+#include "running_extrema.h"
 
 static void
 test_generator(void) {
@@ -127,9 +128,20 @@ subframe_window(int n) {
     return sqrt(t < 0.0 ? (t + 80.0) / 80.0 : (80.0 - t) / 80.0);
 }
 
+/* DVSI's s^3 / ((s + 1)(s^2 + s + 1)), s = j hz / 75, from its factors. */
+static void
+dvsi_response(double hz, double* gain, double* phase) {
+    const double x = hz / 75.0;
+    *gain = (x * x * x) / (sqrt(1.0 + (x * x)) * sqrt(((1.0 - (x * x)) * (1.0 - (x * x))) + (x * x)));
+    *phase = (1.5 * TEST_PI) - atan2(x, 1.0) - atan2(x, 1.0 - (x * x));
+}
+
 /* The output high-pass at bin k of the 256-point transform: ProVoice's
- * s^2 / (s^2 + sqrt2 s + 1), s = j hz / 100, or (dvsi) DVSI's
- * s^3 / ((s + 1)(s^2 + s + 1)), s = j hz / 75, each from its factors. */
+ * s^2 / (s^2 + sqrt2 s + 1), s = j hz / 100, or (dvsi 1) DVSI's, each from its
+ * factors; or (dvsi 2, MBE_LOW_BAND_DVSI_RATIO, rate 33's) DVSI's over the same
+ * filter through the bilinear transform at 8 kHz prewarped at 75 Hz (DVSI's at
+ * 75 tan(pi hz / 8000) / tan(pi 75 / 8000)), which the rate-33 path runs over
+ * its output: the quotient of the two responses. */
 static void
 output_filter(int k, int dvsi, double* real, double* imag) {
     if (k == 0) {
@@ -139,10 +151,14 @@ output_filter(int k, int dvsi, double* real, double* imag) {
     }
     const double hz = (double)k * 8000.0 / 256.0;
     double gain, phase;
-    if (dvsi) {
-        const double x = hz / 75.0;
-        gain = (x * x * x) / (sqrt(1.0 + (x * x)) * sqrt(((1.0 - (x * x)) * (1.0 - (x * x))) + (x * x)));
-        phase = (1.5 * TEST_PI) - atan2(x, 1.0) - atan2(x, 1.0 - (x * x));
+    if (dvsi == 2) {
+        double warped_gain, warped_phase;
+        dvsi_response(hz, &gain, &phase);
+        dvsi_response(75.0 * tan(TEST_PI * hz / 8000.0) / tan(TEST_PI * 75.0 / 8000.0), &warped_gain, &warped_phase);
+        gain /= warped_gain;
+        phase -= warped_phase;
+    } else if (dvsi) {
+        dvsi_response(hz, &gain, &phase);
     } else {
         const double x = hz / 100.0;
         gain = (x * x) / sqrt((x * x * x * x) + 1.0);
@@ -362,7 +378,7 @@ test_dvsi_subframes_match_equations(mbe_fft_plan* plan) {
     reference_subframe(noise + 80, &own_uncut, own_out);
     double moved = 0.0;
     for (int n = 0; n < 160; ++n) {
-        moved = fmax(moved, fabs((double)output[n] - mid_out[n] - ((n >= 80) ? own_out[n - 80] : 0.0)));
+        moved = running_max(moved, fabs((double)output[n] - mid_out[n] - ((n >= 80) ? own_out[n - 80] : 0.0)));
     }
     assert(moved > 1.0);
     /* A corner exactly at a bin's centre keeps that bin: at 62.5 Hz bin 2 and
@@ -391,7 +407,8 @@ test_dvsi_subframes_match_equations(mbe_fft_plan* plan) {
         double edge_moved = 0.0;
         for (int n = 0; n < 160; ++n) {
             const double expected = mid_out[n] + ((n >= 80) ? own_out[n - 80] : 0.0);
-            edge_moved = fmax(edge_moved, fabs((double)output[n] - expected) / (0.01 + (2.0e-4 * fabs(expected))));
+            edge_moved =
+                running_max(edge_moved, fabs((double)output[n] - expected) / (0.01 + (2.0e-4 * fabs(expected))));
         }
         assert(edge_moved > 4.0);
     }
@@ -409,6 +426,49 @@ test_dvsi_subframes_match_equations(mbe_fft_plan* plan) {
     mbe_synthesizeUnvoicedSubframes(plain, &a, &previous, plan, &mid, &own);
     mbe_synthesizeUnvoicedSubframes(cut, &b, &previous, plan, &mid_cut, &own_cut);
     assert(same_floats(plain, cut, 160));
+}
+
+/*
+ * Rate 33's subframes (MBE_LOW_BAND_DVSI_RATIO): each bin takes DVSI's filter
+ * over the bilinear one (output_filter()'s third form), with no cut and with
+ * one, and the frame differs from DVSI's filter's by far more than the
+ * tolerance (under 200 Hz the ratio is near 1 where DVSI's filter is not).
+ */
+static void
+test_ratio_subframes_match_equations(mbe_fft_plan* plan) {
+    mbe_parms current, previous;
+    struct mbe_unvoiced_subframe mid, own;
+    double noise[240], mid_out[160], own_out[160];
+    float output[160];
+    const uint32_t state = 4242u;
+
+    for (int cut = 0; cut < 2; ++cut) {
+        new_model(&current);
+        new_model(&previous);
+        current.noiseSeed = (float)state;
+        fill_subframe(&mid, 0.0613f, 47, 30.0f, 0);
+        fill_subframe(&own, 0.0820f, 35, 60.0f, 0);
+        mid.dvsi_low_band = own.dvsi_low_band = MBE_LOW_BAND_DVSI_RATIO;
+        mid.cut_hz = cut ? 120.0f : 0.0f;
+        own.cut_hz = cut ? 150.0f : 0.0f;
+        memset(output, 0, sizeof(output));
+        mbe_synthesizeUnvoicedSubframes(output, &current, &previous, plan, &mid, &own);
+        frame_noise(state, noise);
+        reference_subframe(noise, &mid, mid_out);
+        reference_subframe(noise + 80, &own, own_out);
+        for (int n = 0; n < 160; ++n) {
+            assert_close(output[n], mid_out[n] + ((n >= 80) ? own_out[n - 80] : 0.0), 0.01, 2.0e-4);
+        }
+        struct mbe_unvoiced_subframe mid_dvsi = mid, own_dvsi = own;
+        mid_dvsi.dvsi_low_band = own_dvsi.dvsi_low_band = MBE_LOW_BAND_DVSI;
+        reference_subframe(noise, &mid_dvsi, mid_out);
+        reference_subframe(noise + 80, &own_dvsi, own_out);
+        double moved = 0.0;
+        for (int n = 0; n < 160; ++n) {
+            moved = running_max(moved, fabs((double)output[n] - mid_out[n] - ((n >= 80) ? own_out[n - 80] : 0.0)));
+        }
+        assert(moved > 1.0);
+    }
 }
 
 static void
@@ -947,6 +1007,7 @@ main(void) {
     test_frame_noise();
     test_subframes_match_equations(plan);
     test_dvsi_subframes_match_equations(plan);
+    test_ratio_subframes_match_equations(plan);
     test_window_squares_sum_to_one(plan);
     test_cold_start_and_skip(plan);
     test_invalid_arguments(plan);

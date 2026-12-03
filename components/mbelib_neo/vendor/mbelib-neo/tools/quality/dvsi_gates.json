@@ -13118,5 +13118,2669 @@
         "value": 0
       }
     ]
+  },
+  "r33-silence-frames-development": {
+    "description": "Rate 33's frames of pitch code b0 124 and 125, and its silence frames' gain (issue #219). With V/UV row b1 0 to 15 those codes decode as erasures: TIA-102.BABA-1 Table 4 types them as silence frames and 4.2 has the encoder send b1 = 0 with one, but DVSI's decoder plays b0 124 as a silence frame only with b1 16 to 23 (an AMBE-3003's report on the issue: b1 0 to 15 play sample for sample as lost frames), and of the three such frames of DVSI's channel-error vectors (frame 1058 of dam_e10_hd and of dam_e10_sd, b0 124 with b1 10; dam_e10_sd frame 432, b0 125 with b1 8) the hard file's and the soft file's frame 432 lie nearer DVSI's decode played as lost frames, while around the soft file's frame 1058, where its decode already departs from DVSI's, the decode moves further from it. b0 125 is taken to play as 124 does. A silence frame plays the gain sum Dg[b2] + 0.5 gamma(-1) uncapped where the history is at most 13 (the history it reads stays capped; the same report has silence frames after a run that left the history at 13 playing 2.02 dB over the capped decode). D-STAR, P25, ProVoice, TETRA, the TIA-102.BABA rendering, rate 33's voice frames and the encoders are to stay as they are; no encoder sends such frames. Measured before these sets were declared, on a scratch build of the two rules (environment switches, outside the repository; switches off, every decode equal to the baseline's): of rate 33's 108 bit files only dam_e10_hd (b0 124 with b1 10, frame 1058) and dam_e10_sd (frame 432, b0 125 with b1 8, and frame 1058) changed, and no decode of a speech, tone or DTX file; the channel set's limits were set knowing those runs, in which the channel scoreboard's log-spectral distance from DVSI's decode fell on both kinds of decision and mute agreement did not move (paired rows not kept; this scoring reproduces them). The baseline is origin/main (71dfaeb). How the sets are scored: the development, validation, tones and channel sets in one combined run of those four partitions (both runs aligning freely first, then at their joint lags), the final set on a run of its own, once, on the head the review passed. The counters count the whole run, whichever partition a set judges. Development: every decode and every encoder row of the three modes the baseline's. Added after the review: every expected speech encoding (each speech vector of either run) hashed in both reports (encoder.rows_unhashed_vectors 0), since the row-change counter skips a vector whose baseline has no hash; tone encodings record no row hash and are not expected.",
+    "partition": "development",
+    "checks": [
+      {
+        "mode": [
+          "dstar",
+          "p25",
+          "r33"
+        ],
+        "metric": "speech.pcm_changed_vectors",
+        "rule": "max",
+        "value": 0
+      },
+      {
+        "mode": [
+          "dstar",
+          "p25",
+          "r33"
+        ],
+        "metric": "encoder.rows_changed_vectors",
+        "rule": "max",
+        "value": 0
+      },
+      {
+        "mode": [
+          "dstar",
+          "p25",
+          "r33"
+        ],
+        "metric": "encoder.rows_unhashed_vectors",
+        "rule": "max",
+        "value": 0
+      }
+    ]
+  },
+  "r33-silence-frames-validation": {
+    "description": "Rate 33's frames of pitch code b0 124 and 125, and its silence frames' gain (issue #219). With V/UV row b1 0 to 15 those codes decode as erasures: TIA-102.BABA-1 Table 4 types them as silence frames and 4.2 has the encoder send b1 = 0 with one, but DVSI's decoder plays b0 124 as a silence frame only with b1 16 to 23 (an AMBE-3003's report on the issue: b1 0 to 15 play sample for sample as lost frames), and of the three such frames of DVSI's channel-error vectors (frame 1058 of dam_e10_hd and of dam_e10_sd, b0 124 with b1 10; dam_e10_sd frame 432, b0 125 with b1 8) the hard file's and the soft file's frame 432 lie nearer DVSI's decode played as lost frames, while around the soft file's frame 1058, where its decode already departs from DVSI's, the decode moves further from it. b0 125 is taken to play as 124 does. A silence frame plays the gain sum Dg[b2] + 0.5 gamma(-1) uncapped where the history is at most 13 (the history it reads stays capped; the same report has silence frames after a run that left the history at 13 playing 2.02 dB over the capped decode). D-STAR, P25, ProVoice, TETRA, the TIA-102.BABA rendering, rate 33's voice frames and the encoders are to stay as they are; no encoder sends such frames. Measured before these sets were declared, on a scratch build of the two rules (environment switches, outside the repository; switches off, every decode equal to the baseline's): of rate 33's 108 bit files only dam_e10_hd (b0 124 with b1 10, frame 1058) and dam_e10_sd (frame 432, b0 125 with b1 8, and frame 1058) changed, and no decode of a speech, tone or DTX file; the channel set's limits were set knowing those runs, in which the channel scoreboard's log-spectral distance from DVSI's decode fell on both kinds of decision and mute agreement did not move (paired rows not kept; this scoring reproduces them). The baseline is origin/main (71dfaeb). How the sets are scored: the development, validation, tones and channel sets in one combined run of those four partitions (both runs aligning freely first, then at their joint lags), the final set on a run of its own, once, on the head the review passed. The counters count the whole run, whichever partition a set judges. Validation: every decode and every encoder row of the three modes the baseline's. Added after the review: every expected speech encoding (each speech vector of either run) hashed in both reports (encoder.rows_unhashed_vectors 0), since the row-change counter skips a vector whose baseline has no hash; tone encodings record no row hash and are not expected.",
+    "partition": "validation",
+    "checks": [
+      {
+        "mode": [
+          "dstar",
+          "p25",
+          "r33"
+        ],
+        "metric": "speech.pcm_changed_vectors",
+        "rule": "max",
+        "value": 0
+      },
+      {
+        "mode": [
+          "dstar",
+          "p25",
+          "r33"
+        ],
+        "metric": "encoder.rows_changed_vectors",
+        "rule": "max",
+        "value": 0
+      },
+      {
+        "mode": [
+          "dstar",
+          "p25",
+          "r33"
+        ],
+        "metric": "encoder.rows_unhashed_vectors",
+        "rule": "max",
+        "value": 0
+      }
+    ]
+  },
+  "r33-silence-frames-tones": {
+    "description": "Rate 33's frames of pitch code b0 124 and 125, and its silence frames' gain (issue #219). With V/UV row b1 0 to 15 those codes decode as erasures: TIA-102.BABA-1 Table 4 types them as silence frames and 4.2 has the encoder send b1 = 0 with one, but DVSI's decoder plays b0 124 as a silence frame only with b1 16 to 23 (an AMBE-3003's report on the issue: b1 0 to 15 play sample for sample as lost frames), and of the three such frames of DVSI's channel-error vectors (frame 1058 of dam_e10_hd and of dam_e10_sd, b0 124 with b1 10; dam_e10_sd frame 432, b0 125 with b1 8) the hard file's and the soft file's frame 432 lie nearer DVSI's decode played as lost frames, while around the soft file's frame 1058, where its decode already departs from DVSI's, the decode moves further from it. b0 125 is taken to play as 124 does. A silence frame plays the gain sum Dg[b2] + 0.5 gamma(-1) uncapped where the history is at most 13 (the history it reads stays capped; the same report has silence frames after a run that left the history at 13 playing 2.02 dB over the capped decode). D-STAR, P25, ProVoice, TETRA, the TIA-102.BABA rendering, rate 33's voice frames and the encoders are to stay as they are; no encoder sends such frames. Measured before these sets were declared, on a scratch build of the two rules (environment switches, outside the repository; switches off, every decode equal to the baseline's): of rate 33's 108 bit files only dam_e10_hd (b0 124 with b1 10, frame 1058) and dam_e10_sd (frame 432, b0 125 with b1 8, and frame 1058) changed, and no decode of a speech, tone or DTX file; the channel set's limits were set knowing those runs, in which the channel scoreboard's log-spectral distance from DVSI's decode fell on both kinds of decision and mute agreement did not move (paired rows not kept; this scoring reproduces them). The baseline is origin/main (71dfaeb). How the sets are scored: the development, validation, tones and channel sets in one combined run of those four partitions (both runs aligning freely first, then at their joint lags), the final set on a run of its own, once, on the head the review passed. The counters count the whole run, whichever partition a set judges. Tones: every tone decode of the three modes the baseline's (no tone vector holds b0 124 or 125 outside a tone frame).",
+    "partition": "tones",
+    "checks": [
+      {
+        "mode": [
+          "dstar",
+          "p25",
+          "r33"
+        ],
+        "metric": "tone.pcm_changed_vectors",
+        "rule": "max",
+        "value": 0
+      }
+    ]
+  },
+  "r33-silence-frames-channel": {
+    "description": "Rate 33's frames of pitch code b0 124 and 125, and its silence frames' gain (issue #219). With V/UV row b1 0 to 15 those codes decode as erasures: TIA-102.BABA-1 Table 4 types them as silence frames and 4.2 has the encoder send b1 = 0 with one, but DVSI's decoder plays b0 124 as a silence frame only with b1 16 to 23 (an AMBE-3003's report on the issue: b1 0 to 15 play sample for sample as lost frames), and of the three such frames of DVSI's channel-error vectors (frame 1058 of dam_e10_hd and of dam_e10_sd, b0 124 with b1 10; dam_e10_sd frame 432, b0 125 with b1 8) the hard file's and the soft file's frame 432 lie nearer DVSI's decode played as lost frames, while around the soft file's frame 1058, where its decode already departs from DVSI's, the decode moves further from it. b0 125 is taken to play as 124 does. A silence frame plays the gain sum Dg[b2] + 0.5 gamma(-1) uncapped where the history is at most 13 (the history it reads stays capped; the same report has silence frames after a run that left the history at 13 playing 2.02 dB over the capped decode). D-STAR, P25, ProVoice, TETRA, the TIA-102.BABA rendering, rate 33's voice frames and the encoders are to stay as they are; no encoder sends such frames. Measured before these sets were declared, on a scratch build of the two rules (environment switches, outside the repository; switches off, every decode equal to the baseline's): of rate 33's 108 bit files only dam_e10_hd (b0 124 with b1 10, frame 1058) and dam_e10_sd (frame 432, b0 125 with b1 8, and frame 1058) changed, and no decode of a speech, tone or DTX file; the channel set's limits were set knowing those runs, in which the channel scoreboard's log-spectral distance from DVSI's decode fell on both kinds of decision and mute agreement did not move (paired rows not kept; this scoring reproduces them). The baseline is origin/main (71dfaeb). How the sets are scored: the development, validation, tones and channel sets in one combined run of those four partitions (both runs aligning freely first, then at their joint lags), the final set on a run of its own, once, on the head the review passed. The counters count the whole run, whichever partition a set judges. Channel errors (hard and soft decisions): D-STAR's and P25's decodes the baseline's; rate 33's changed on dam_e10_hd and dam_e10_sd and on no other vector, by name (the changed_names rule; this set first counted at most two changed vectors, which two others could have met), its mute agreement with DVSI's on no vector lower, and its log-spectral distance from DVSI's decode on the loud frames both runs measure no higher on average, with both kinds of decision. After the second review the changed_names rule also fails when a vector of the group has no hash in either run, so a missing hash cannot stand in for a measured change. After the third review each paired check (mute agreement and the log-spectral distance, by decision kind) names the four vectors of its kind it must measure in both runs (require_vectors), so that a measurement missing from both runs for one of them fails the check instead of shrinking its denominator.",
+    "partition": "channel",
+    "checks": [
+      {
+        "mode": [
+          "dstar",
+          "p25"
+        ],
+        "metric": "channel.pcm_changed_vectors",
+        "rule": "max",
+        "value": 0
+      },
+      {
+        "mode": "r33",
+        "metric": "channel.pcm_changed_vectors",
+        "rule": "changed_names",
+        "value": [
+          "dam_e10_hd",
+          "dam_e10_sd"
+        ]
+      },
+      {
+        "mode": "r33",
+        "metric": "channel.hd.mute_agreement",
+        "rule": "all_no_decrease",
+        "require_vectors": [
+          "dam_e1_hd",
+          "dam_e2_hd",
+          "dam_e5_hd",
+          "dam_e10_hd"
+        ]
+      },
+      {
+        "mode": "r33",
+        "metric": "channel.sd.mute_agreement",
+        "rule": "all_no_decrease",
+        "require_vectors": [
+          "dam_e1_sd",
+          "dam_e2_sd",
+          "dam_e5_sd",
+          "dam_e10_sd"
+        ]
+      },
+      {
+        "mode": "r33",
+        "metric": "channel.hd.lsd_common_db",
+        "rule": "no_increase",
+        "value": 0.0,
+        "min_coverage": 0.1,
+        "require_vectors": [
+          "dam_e1_hd",
+          "dam_e2_hd",
+          "dam_e5_hd",
+          "dam_e10_hd"
+        ]
+      },
+      {
+        "mode": "r33",
+        "metric": "channel.sd.lsd_common_db",
+        "rule": "no_increase",
+        "value": 0.0,
+        "min_coverage": 0.1,
+        "require_vectors": [
+          "dam_e1_sd",
+          "dam_e2_sd",
+          "dam_e5_sd",
+          "dam_e10_sd"
+        ]
+      }
+    ]
+  },
+  "r33-silence-frames-final": {
+    "description": "Rate 33's frames of pitch code b0 124 and 125, and its silence frames' gain (issue #219). With V/UV row b1 0 to 15 those codes decode as erasures: TIA-102.BABA-1 Table 4 types them as silence frames and 4.2 has the encoder send b1 = 0 with one, but DVSI's decoder plays b0 124 as a silence frame only with b1 16 to 23 (an AMBE-3003's report on the issue: b1 0 to 15 play sample for sample as lost frames), and of the three such frames of DVSI's channel-error vectors (frame 1058 of dam_e10_hd and of dam_e10_sd, b0 124 with b1 10; dam_e10_sd frame 432, b0 125 with b1 8) the hard file's and the soft file's frame 432 lie nearer DVSI's decode played as lost frames, while around the soft file's frame 1058, where its decode already departs from DVSI's, the decode moves further from it. b0 125 is taken to play as 124 does. A silence frame plays the gain sum Dg[b2] + 0.5 gamma(-1) uncapped where the history is at most 13 (the history it reads stays capped; the same report has silence frames after a run that left the history at 13 playing 2.02 dB over the capped decode). D-STAR, P25, ProVoice, TETRA, the TIA-102.BABA rendering, rate 33's voice frames and the encoders are to stay as they are; no encoder sends such frames. Measured before these sets were declared, on a scratch build of the two rules (environment switches, outside the repository; switches off, every decode equal to the baseline's): of rate 33's 108 bit files only dam_e10_hd (b0 124 with b1 10, frame 1058) and dam_e10_sd (frame 432, b0 125 with b1 8, and frame 1058) changed, and no decode of a speech, tone or DTX file; the channel set's limits were set knowing those runs, in which the channel scoreboard's log-spectral distance from DVSI's decode fell on both kinds of decision and mute agreement did not move (paired rows not kept; this scoring reproduces them). The baseline is origin/main (71dfaeb). How the sets are scored: the development, validation, tones and channel sets in one combined run of those four partitions (both runs aligning freely first, then at their joint lags), the final set on a run of its own, once, on the head the review passed. The counters count the whole run, whichever partition a set judges. Final (irstia and mark), scored once on a run of its own: a prediction of no change, which asks no gain and can show none: every decode and every encoder row of the three modes the baseline's. Added after the review: every expected speech encoding (each speech vector of either run) hashed in both reports (encoder.rows_unhashed_vectors 0), since the row-change counter skips a vector whose baseline has no hash; tone encodings record no row hash and are not expected.",
+    "partition": "final",
+    "checks": [
+      {
+        "mode": [
+          "dstar",
+          "p25",
+          "r33"
+        ],
+        "metric": "speech.pcm_changed_vectors",
+        "rule": "max",
+        "value": 0
+      },
+      {
+        "mode": [
+          "dstar",
+          "p25",
+          "r33"
+        ],
+        "metric": "encoder.rows_changed_vectors",
+        "rule": "max",
+        "value": 0
+      },
+      {
+        "mode": [
+          "dstar",
+          "p25",
+          "r33"
+        ],
+        "metric": "encoder.rows_unhashed_vectors",
+        "rule": "max",
+        "value": 0
+      }
+    ]
+  },
+  "dstar-null-after-tone-mute-development": {
+    "description": "A D-STAR frame of pitch code b0 124 (the null frame among them) right after a tone starts from a silent last frame (the last synthesized frame with its amplitudes and unvoiced overlap cleared, the tone's tail fading out over its first 80 samples as before), and one right after the repeat limit's mute does not start from the prediction history, as an AMBE-3003 plays both (docs/dvsi-parity.md, \"D-STAR b0 124\", \"After a tone and after the repeat limit's mute\"; issue #218). Every other frame renders as before from identical incoming states: every frame of another pitch code after a tone or a mute, a b0 124 frame after anything else, and any frame with one state object in two roles (in a continuous stream a frame after one of the two can still render otherwise, through the state the rule left: docs/dvsi-parity.md gives a stream with channel errors where the voiced frame after the null frame moves; that is a claim about calls, not about DVSI's vectors, for which these sets give the result). DVSI's vectors hold one b0 124 frame, dam_e5_hd frame 1102, whose C0 word is uncorrectable, so it plays as a lost frame; and the change is in D-STAR's path alone. So no decode of DVSI's bits and no encoder row may change. What these sets compare, by hash: every decode their runs make (the speech, tone and channel vectors' 16-bit PCM) and the encoder rows the scoreboard records, which are the speech vectors' encodings alone (25 per mode in the development and validation partitions; it records no row hash for the encoding of a tone vector's input); the encodings of every other input are compared by hash apart from these sets. The evidence for the two rules is hardware data outside these sets; these sets only show that DVSI's vectors do not move. Measured before they were declared: scratch builds of the two rules (environment switches, outside the repository) decoded all 108 D-STAR bit files of DVSI's archive with each switch off and on, the held-out recordings irstia and mark among them, and no decode differed; the held-out partition is therefore not unread for D-STAR's decodes in this change set, and its set can show no more than the others do. The baseline is origin/main (71dfaeb). How the sets are scored: the development, validation, tones and channel sets in one combined run of those four partitions (both runs aligning freely first, then at their joint lags), the final set on a run of its own, once, on the head the review passed. The counters count the whole run, whichever partition a set judges; here nothing may change anywhere, so a counter of 0 over the run is what each set asks. The encoder-row counter has a value only in a run that holds speech vectors, so it is declared in the development, validation and final sets and not in the tones or channel sets. Development: every decode and every recorded encoder row of the three modes the baseline's (the counters over the run).",
+    "partition": "development",
+    "checks": [
+      {
+        "mode": [
+          "dstar",
+          "p25",
+          "r33"
+        ],
+        "metric": "speech.pcm_changed_vectors",
+        "rule": "max",
+        "value": 0
+      },
+      {
+        "mode": [
+          "dstar",
+          "p25",
+          "r33"
+        ],
+        "metric": "encoder.rows_changed_vectors",
+        "rule": "max",
+        "value": 0
+      }
+    ]
+  },
+  "dstar-null-after-tone-mute-validation": {
+    "description": "A D-STAR frame of pitch code b0 124 (the null frame among them) right after a tone starts from a silent last frame (the last synthesized frame with its amplitudes and unvoiced overlap cleared, the tone's tail fading out over its first 80 samples as before), and one right after the repeat limit's mute does not start from the prediction history, as an AMBE-3003 plays both (docs/dvsi-parity.md, \"D-STAR b0 124\", \"After a tone and after the repeat limit's mute\"; issue #218). Every other frame renders as before from identical incoming states: every frame of another pitch code after a tone or a mute, a b0 124 frame after anything else, and any frame with one state object in two roles (in a continuous stream a frame after one of the two can still render otherwise, through the state the rule left: docs/dvsi-parity.md gives a stream with channel errors where the voiced frame after the null frame moves; that is a claim about calls, not about DVSI's vectors, for which these sets give the result). DVSI's vectors hold one b0 124 frame, dam_e5_hd frame 1102, whose C0 word is uncorrectable, so it plays as a lost frame; and the change is in D-STAR's path alone. So no decode of DVSI's bits and no encoder row may change. What these sets compare, by hash: every decode their runs make (the speech, tone and channel vectors' 16-bit PCM) and the encoder rows the scoreboard records, which are the speech vectors' encodings alone (25 per mode in the development and validation partitions; it records no row hash for the encoding of a tone vector's input); the encodings of every other input are compared by hash apart from these sets. The evidence for the two rules is hardware data outside these sets; these sets only show that DVSI's vectors do not move. Measured before they were declared: scratch builds of the two rules (environment switches, outside the repository) decoded all 108 D-STAR bit files of DVSI's archive with each switch off and on, the held-out recordings irstia and mark among them, and no decode differed; the held-out partition is therefore not unread for D-STAR's decodes in this change set, and its set can show no more than the others do. The baseline is origin/main (71dfaeb). How the sets are scored: the development, validation, tones and channel sets in one combined run of those four partitions (both runs aligning freely first, then at their joint lags), the final set on a run of its own, once, on the head the review passed. The counters count the whole run, whichever partition a set judges; here nothing may change anywhere, so a counter of 0 over the run is what each set asks. The encoder-row counter has a value only in a run that holds speech vectors, so it is declared in the development, validation and final sets and not in the tones or channel sets. Validation: every decode and every recorded encoder row of the three modes the baseline's (the counters over the run).",
+    "partition": "validation",
+    "checks": [
+      {
+        "mode": [
+          "dstar",
+          "p25",
+          "r33"
+        ],
+        "metric": "speech.pcm_changed_vectors",
+        "rule": "max",
+        "value": 0
+      },
+      {
+        "mode": [
+          "dstar",
+          "p25",
+          "r33"
+        ],
+        "metric": "encoder.rows_changed_vectors",
+        "rule": "max",
+        "value": 0
+      }
+    ]
+  },
+  "dstar-null-after-tone-mute-tones": {
+    "description": "A D-STAR frame of pitch code b0 124 (the null frame among them) right after a tone starts from a silent last frame (the last synthesized frame with its amplitudes and unvoiced overlap cleared, the tone's tail fading out over its first 80 samples as before), and one right after the repeat limit's mute does not start from the prediction history, as an AMBE-3003 plays both (docs/dvsi-parity.md, \"D-STAR b0 124\", \"After a tone and after the repeat limit's mute\"; issue #218). Every other frame renders as before from identical incoming states: every frame of another pitch code after a tone or a mute, a b0 124 frame after anything else, and any frame with one state object in two roles (in a continuous stream a frame after one of the two can still render otherwise, through the state the rule left: docs/dvsi-parity.md gives a stream with channel errors where the voiced frame after the null frame moves; that is a claim about calls, not about DVSI's vectors, for which these sets give the result). DVSI's vectors hold one b0 124 frame, dam_e5_hd frame 1102, whose C0 word is uncorrectable, so it plays as a lost frame; and the change is in D-STAR's path alone. So no decode of DVSI's bits and no encoder row may change. What these sets compare, by hash: every decode their runs make (the speech, tone and channel vectors' 16-bit PCM) and the encoder rows the scoreboard records, which are the speech vectors' encodings alone (25 per mode in the development and validation partitions; it records no row hash for the encoding of a tone vector's input); the encodings of every other input are compared by hash apart from these sets. The evidence for the two rules is hardware data outside these sets; these sets only show that DVSI's vectors do not move. Measured before they were declared: scratch builds of the two rules (environment switches, outside the repository) decoded all 108 D-STAR bit files of DVSI's archive with each switch off and on, the held-out recordings irstia and mark among them, and no decode differed; the held-out partition is therefore not unread for D-STAR's decodes in this change set, and its set can show no more than the others do. The baseline is origin/main (71dfaeb). How the sets are scored: the development, validation, tones and channel sets in one combined run of those four partitions (both runs aligning freely first, then at their joint lags), the final set on a run of its own, once, on the head the review passed. The counters count the whole run, whichever partition a set judges; here nothing may change anywhere, so a counter of 0 over the run is what each set asks. The encoder-row counter has a value only in a run that holds speech vectors, so it is declared in the development, validation and final sets and not in the tones or channel sets. Tones: every tone decode of the three modes the baseline's (no tone vector holds a b0 124 frame that plays).",
+    "partition": "tones",
+    "checks": [
+      {
+        "mode": [
+          "dstar",
+          "p25",
+          "r33"
+        ],
+        "metric": "tone.pcm_changed_vectors",
+        "rule": "max",
+        "value": 0
+      }
+    ]
+  },
+  "dstar-null-after-tone-mute-channel": {
+    "description": "A D-STAR frame of pitch code b0 124 (the null frame among them) right after a tone starts from a silent last frame (the last synthesized frame with its amplitudes and unvoiced overlap cleared, the tone's tail fading out over its first 80 samples as before), and one right after the repeat limit's mute does not start from the prediction history, as an AMBE-3003 plays both (docs/dvsi-parity.md, \"D-STAR b0 124\", \"After a tone and after the repeat limit's mute\"; issue #218). Every other frame renders as before from identical incoming states: every frame of another pitch code after a tone or a mute, a b0 124 frame after anything else, and any frame with one state object in two roles (in a continuous stream a frame after one of the two can still render otherwise, through the state the rule left: docs/dvsi-parity.md gives a stream with channel errors where the voiced frame after the null frame moves; that is a claim about calls, not about DVSI's vectors, for which these sets give the result). DVSI's vectors hold one b0 124 frame, dam_e5_hd frame 1102, whose C0 word is uncorrectable, so it plays as a lost frame; and the change is in D-STAR's path alone. So no decode of DVSI's bits and no encoder row may change. What these sets compare, by hash: every decode their runs make (the speech, tone and channel vectors' 16-bit PCM) and the encoder rows the scoreboard records, which are the speech vectors' encodings alone (25 per mode in the development and validation partitions; it records no row hash for the encoding of a tone vector's input); the encodings of every other input are compared by hash apart from these sets. The evidence for the two rules is hardware data outside these sets; these sets only show that DVSI's vectors do not move. Measured before they were declared: scratch builds of the two rules (environment switches, outside the repository) decoded all 108 D-STAR bit files of DVSI's archive with each switch off and on, the held-out recordings irstia and mark among them, and no decode differed; the held-out partition is therefore not unread for D-STAR's decodes in this change set, and its set can show no more than the others do. The baseline is origin/main (71dfaeb). How the sets are scored: the development, validation, tones and channel sets in one combined run of those four partitions (both runs aligning freely first, then at their joint lags), the final set on a run of its own, once, on the head the review passed. The counters count the whole run, whichever partition a set judges; here nothing may change anywhere, so a counter of 0 over the run is what each set asks. The encoder-row counter has a value only in a run that holds speech vectors, so it is declared in the development, validation and final sets and not in the tones or channel sets. Channel errors (hard and soft decisions): every decode of the three modes the baseline's, dam_e5_hd with its one b0 124 frame among them.",
+    "partition": "channel",
+    "checks": [
+      {
+        "mode": [
+          "dstar",
+          "p25",
+          "r33"
+        ],
+        "metric": "channel.pcm_changed_vectors",
+        "rule": "max",
+        "value": 0
+      }
+    ]
+  },
+  "dstar-null-after-tone-mute-final": {
+    "description": "A D-STAR frame of pitch code b0 124 (the null frame among them) right after a tone starts from a silent last frame (the last synthesized frame with its amplitudes and unvoiced overlap cleared, the tone's tail fading out over its first 80 samples as before), and one right after the repeat limit's mute does not start from the prediction history, as an AMBE-3003 plays both (docs/dvsi-parity.md, \"D-STAR b0 124\", \"After a tone and after the repeat limit's mute\"; issue #218). Every other frame renders as before from identical incoming states: every frame of another pitch code after a tone or a mute, a b0 124 frame after anything else, and any frame with one state object in two roles (in a continuous stream a frame after one of the two can still render otherwise, through the state the rule left: docs/dvsi-parity.md gives a stream with channel errors where the voiced frame after the null frame moves; that is a claim about calls, not about DVSI's vectors, for which these sets give the result). DVSI's vectors hold one b0 124 frame, dam_e5_hd frame 1102, whose C0 word is uncorrectable, so it plays as a lost frame; and the change is in D-STAR's path alone. So no decode of DVSI's bits and no encoder row may change. What these sets compare, by hash: every decode their runs make (the speech, tone and channel vectors' 16-bit PCM) and the encoder rows the scoreboard records, which are the speech vectors' encodings alone (25 per mode in the development and validation partitions; it records no row hash for the encoding of a tone vector's input); the encodings of every other input are compared by hash apart from these sets. The evidence for the two rules is hardware data outside these sets; these sets only show that DVSI's vectors do not move. Measured before they were declared: scratch builds of the two rules (environment switches, outside the repository) decoded all 108 D-STAR bit files of DVSI's archive with each switch off and on, the held-out recordings irstia and mark among them, and no decode differed; the held-out partition is therefore not unread for D-STAR's decodes in this change set, and its set can show no more than the others do. The baseline is origin/main (71dfaeb). How the sets are scored: the development, validation, tones and channel sets in one combined run of those four partitions (both runs aligning freely first, then at their joint lags), the final set on a run of its own, once, on the head the review passed. The counters count the whole run, whichever partition a set judges; here nothing may change anywhere, so a counter of 0 over the run is what each set asks. The encoder-row counter has a value only in a run that holds speech vectors, so it is declared in the development, validation and final sets and not in the tones or channel sets. Final (irstia and mark), scored once on a run of its own: a prediction of no change, which asks no gain and can show none: every decode and every recorded encoder row of the three modes the baseline's.",
+    "partition": "final",
+    "checks": [
+      {
+        "mode": [
+          "dstar",
+          "p25",
+          "r33"
+        ],
+        "metric": "speech.pcm_changed_vectors",
+        "rule": "max",
+        "value": 0
+      },
+      {
+        "mode": [
+          "dstar",
+          "p25",
+          "r33"
+        ],
+        "metric": "encoder.rows_changed_vectors",
+        "rule": "max",
+        "value": 0
+      }
+    ]
+  },
+  "dstar-tone-train-development": {
+    "description": "A D-STAR tone frame right after a heard, unrepeated voiced frame (three distinct state objects) starts its oscillators where that frame's pulse train leaves it, as DVSI's decoder runs the train on into the tone: the fresh start moved on by phi + 40 (f_v - f_t) cycles of the tone's fundamental, each component by its harmonic number, after the train's octave step (docs/dvsi-parity.md, \"D-STAR tone transitions\"; issue #218). Every other frame renders as before: a tone after a frame with no voiced band, after a lost frame's repeat, a b0 124 frame, a muted frame or a tone's tail, a tone after a tone, every voice frame (but the tail a changed tone run leaves in the first 80 samples of the frame after it), and P25 and rate 33 entirely. Re-declared after the review of the first declaration (which capped the changed tone decodes at a count, judged mute decisions by their agreement share and the soft-decision distance by its mean, and asked no coverage of encoder hashes or of the tone metrics): changed decodes are named, every other vector's decode must keep its hash, mute decisions are compared frame by frame, the distance limit holds per vector, and each paired check names the vectors it must measure (the baseline's coverage of that metric; the detector agreement and the encoder's extra rate on every tone vector). Measured before the first declaration: a scratch build of the rule decoded all 108 D-STAR bit files and changed 8: alltone, cp2, cp31, dtmf and dtmfvbad of the tones partition, sine0_1k and sine0_4k (tone sweeps the scoreboard's tones partition does not hold; the full-file comparison outside these sets covers them) and dam_e10_sd of the channel partition, only in the first tone frame after a voiced frame, the rest of its tone run and the frame after; the held-out recordings irstia and mark hold no tone and did not change, so the held-out partition is not unread for D-STAR's decodes in this change set and its set can show no more than the others do. The first declaration's run of the rule against the baseline moved D-STAR's tone level error by -0.002 dB on average (cp31 -0.0448, the largest), its frequency error by at most -0.0002 (cp2) and its balance error by at most +1.2e-5 dB (cp31); the limits below are set from those. The baseline is origin/main (71dfaeb). How the sets are scored: the development, validation, tones and channel sets in one combined run of those four partitions (both runs aligning freely first, then at their joint lags), the final set on a run of its own, once, on the head the review passed. The counters count the whole run, whichever partition a set judges. The encoder-row counters have a value only in a run that holds speech vectors, so they are declared in the development, validation and final sets. Development: no speech decode and no encoder row of the three modes changes, and every speech vector's encoding is hashed in both runs (the counters over the run).",
+    "partition": "development",
+    "checks": [
+      {
+        "mode": [
+          "dstar",
+          "p25",
+          "r33"
+        ],
+        "metric": "speech.pcm_changed_vectors",
+        "rule": "max",
+        "value": 0
+      },
+      {
+        "mode": [
+          "dstar",
+          "p25",
+          "r33"
+        ],
+        "metric": "encoder.rows_changed_vectors",
+        "rule": "max",
+        "value": 0
+      },
+      {
+        "mode": [
+          "dstar",
+          "p25",
+          "r33"
+        ],
+        "metric": "encoder.rows_unhashed_vectors",
+        "rule": "max",
+        "value": 0
+      }
+    ]
+  },
+  "dstar-tone-train-validation": {
+    "description": "A D-STAR tone frame right after a heard, unrepeated voiced frame (three distinct state objects) starts its oscillators where that frame's pulse train leaves it, as DVSI's decoder runs the train on into the tone: the fresh start moved on by phi + 40 (f_v - f_t) cycles of the tone's fundamental, each component by its harmonic number, after the train's octave step (docs/dvsi-parity.md, \"D-STAR tone transitions\"; issue #218). Every other frame renders as before: a tone after a frame with no voiced band, after a lost frame's repeat, a b0 124 frame, a muted frame or a tone's tail, a tone after a tone, every voice frame (but the tail a changed tone run leaves in the first 80 samples of the frame after it), and P25 and rate 33 entirely. Re-declared after the review of the first declaration (which capped the changed tone decodes at a count, judged mute decisions by their agreement share and the soft-decision distance by its mean, and asked no coverage of encoder hashes or of the tone metrics): changed decodes are named, every other vector's decode must keep its hash, mute decisions are compared frame by frame, the distance limit holds per vector, and each paired check names the vectors it must measure (the baseline's coverage of that metric; the detector agreement and the encoder's extra rate on every tone vector). Measured before the first declaration: a scratch build of the rule decoded all 108 D-STAR bit files and changed 8: alltone, cp2, cp31, dtmf and dtmfvbad of the tones partition, sine0_1k and sine0_4k (tone sweeps the scoreboard's tones partition does not hold; the full-file comparison outside these sets covers them) and dam_e10_sd of the channel partition, only in the first tone frame after a voiced frame, the rest of its tone run and the frame after; the held-out recordings irstia and mark hold no tone and did not change, so the held-out partition is not unread for D-STAR's decodes in this change set and its set can show no more than the others do. The first declaration's run of the rule against the baseline moved D-STAR's tone level error by -0.002 dB on average (cp31 -0.0448, the largest), its frequency error by at most -0.0002 (cp2) and its balance error by at most +1.2e-5 dB (cp31); the limits below are set from those. The baseline is origin/main (71dfaeb). How the sets are scored: the development, validation, tones and channel sets in one combined run of those four partitions (both runs aligning freely first, then at their joint lags), the final set on a run of its own, once, on the head the review passed. The counters count the whole run, whichever partition a set judges. The encoder-row counters have a value only in a run that holds speech vectors, so they are declared in the development, validation and final sets. Validation: no speech decode and no encoder row of the three modes changes, and every speech vector's encoding is hashed in both runs (the counters over the run).",
+    "partition": "validation",
+    "checks": [
+      {
+        "mode": [
+          "dstar",
+          "p25",
+          "r33"
+        ],
+        "metric": "speech.pcm_changed_vectors",
+        "rule": "max",
+        "value": 0
+      },
+      {
+        "mode": [
+          "dstar",
+          "p25",
+          "r33"
+        ],
+        "metric": "encoder.rows_changed_vectors",
+        "rule": "max",
+        "value": 0
+      },
+      {
+        "mode": [
+          "dstar",
+          "p25",
+          "r33"
+        ],
+        "metric": "encoder.rows_unhashed_vectors",
+        "rule": "max",
+        "value": 0
+      }
+    ]
+  },
+  "dstar-tone-train-tones": {
+    "description": "A D-STAR tone frame right after a heard, unrepeated voiced frame (three distinct state objects) starts its oscillators where that frame's pulse train leaves it, as DVSI's decoder runs the train on into the tone: the fresh start moved on by phi + 40 (f_v - f_t) cycles of the tone's fundamental, each component by its harmonic number, after the train's octave step (docs/dvsi-parity.md, \"D-STAR tone transitions\"; issue #218). Every other frame renders as before: a tone after a frame with no voiced band, after a lost frame's repeat, a b0 124 frame, a muted frame or a tone's tail, a tone after a tone, every voice frame (but the tail a changed tone run leaves in the first 80 samples of the frame after it), and P25 and rate 33 entirely. Re-declared after the review of the first declaration (which capped the changed tone decodes at a count, judged mute decisions by their agreement share and the soft-decision distance by its mean, and asked no coverage of encoder hashes or of the tone metrics): changed decodes are named, every other vector's decode must keep its hash, mute decisions are compared frame by frame, the distance limit holds per vector, and each paired check names the vectors it must measure (the baseline's coverage of that metric; the detector agreement and the encoder's extra rate on every tone vector). Measured before the first declaration: a scratch build of the rule decoded all 108 D-STAR bit files and changed 8: alltone, cp2, cp31, dtmf and dtmfvbad of the tones partition, sine0_1k and sine0_4k (tone sweeps the scoreboard's tones partition does not hold; the full-file comparison outside these sets covers them) and dam_e10_sd of the channel partition, only in the first tone frame after a voiced frame, the rest of its tone run and the frame after; the held-out recordings irstia and mark hold no tone and did not change, so the held-out partition is not unread for D-STAR's decodes in this change set and its set can show no more than the others do. The first declaration's run of the rule against the baseline moved D-STAR's tone level error by -0.002 dB on average (cp31 -0.0448, the largest), its frequency error by at most -0.0002 (cp2) and its balance error by at most +1.2e-5 dB (cp31); the limits below are set from those. The baseline is origin/main (71dfaeb). How the sets are scored: the development, validation, tones and channel sets in one combined run of those four partitions (both runs aligning freely first, then at their joint lags), the final set on a run of its own, once, on the head the review passed. The counters count the whole run, whichever partition a set judges. The encoder-row counters have a value only in a run that holds speech vectors, so they are declared in the development, validation and final sets. Tones: the D-STAR tone decodes that change are exactly alltone, cp2, cp31, dtmf and dtmfvbad, every other tone decode of the three modes keeps its hash; no D-STAR tone vector's level, frequency or balance error grows (the balance by at most 1e-4 dB), the level error moves by at most 0.05 dB and the frequency error by at most 0.0005 on any vector; the detector's agreement and wrong-tone fraction and every encoder tone figure stay as they were, and rate 33's tone levels too; each on the vectors the baseline measures it on.",
+    "partition": "tones",
+    "checks": [
+      {
+        "mode": "dstar",
+        "metric": "tone.pcm_changed_vectors",
+        "rule": "changed_names",
+        "value": [
+          "alltone",
+          "cp2",
+          "cp31",
+          "dtmf",
+          "dtmfvbad"
+        ]
+      },
+      {
+        "mode": [
+          "p25",
+          "r33"
+        ],
+        "metric": "tone.pcm_changed_vectors",
+        "rule": "changed_names",
+        "value": []
+      },
+      {
+        "mode": "dstar",
+        "metric": "tone.level_abs_error_db",
+        "rule": "all_no_increase",
+        "value": 0.0,
+        "require_vectors": [
+          "alert",
+          "alltone",
+          "cp0",
+          "cp2",
+          "cp31",
+          "dtmf",
+          "dtmf100",
+          "dtmf15n",
+          "dtmf15p",
+          "dtmf180",
+          "dtmf25",
+          "dtmf4",
+          "dtmf4r",
+          "dtmf50",
+          "dtmf60",
+          "dtmf8",
+          "dtmf8r",
+          "dtone_1",
+          "dtone_10",
+          "dtone_11",
+          "dtone_12",
+          "dtone_13",
+          "dtone_14",
+          "dtone_15",
+          "dtone_16",
+          "dtone_2",
+          "dtone_3",
+          "dtone_4",
+          "dtone_5",
+          "dtone_6",
+          "dtone_7",
+          "dtone_8",
+          "dtone_9",
+          "knox_1",
+          "knox_10",
+          "knox_11",
+          "knox_12",
+          "knox_13",
+          "knox_15",
+          "knox_16",
+          "knox_4",
+          "knox_6",
+          "knox_8",
+          "knox_9"
+        ]
+      },
+      {
+        "mode": "dstar",
+        "metric": "tone.level_abs_error_db",
+        "rule": "abs_delta_max",
+        "value": 0.05,
+        "worst": 0.05,
+        "require_vectors": [
+          "alert",
+          "alltone",
+          "cp0",
+          "cp2",
+          "cp31",
+          "dtmf",
+          "dtmf100",
+          "dtmf15n",
+          "dtmf15p",
+          "dtmf180",
+          "dtmf25",
+          "dtmf4",
+          "dtmf4r",
+          "dtmf50",
+          "dtmf60",
+          "dtmf8",
+          "dtmf8r",
+          "dtone_1",
+          "dtone_10",
+          "dtone_11",
+          "dtone_12",
+          "dtone_13",
+          "dtone_14",
+          "dtone_15",
+          "dtone_16",
+          "dtone_2",
+          "dtone_3",
+          "dtone_4",
+          "dtone_5",
+          "dtone_6",
+          "dtone_7",
+          "dtone_8",
+          "dtone_9",
+          "knox_1",
+          "knox_10",
+          "knox_11",
+          "knox_12",
+          "knox_13",
+          "knox_15",
+          "knox_16",
+          "knox_4",
+          "knox_6",
+          "knox_8",
+          "knox_9"
+        ]
+      },
+      {
+        "mode": "dstar",
+        "metric": "tone.freq_rel_error",
+        "rule": "all_no_increase",
+        "value": 0.0,
+        "require_vectors": [
+          "alert",
+          "alltone",
+          "cp0",
+          "cp2",
+          "cp31",
+          "dtmf",
+          "dtmf100",
+          "dtmf15n",
+          "dtmf15p",
+          "dtmf180",
+          "dtmf25",
+          "dtmf4",
+          "dtmf4r",
+          "dtmf50",
+          "dtmf60",
+          "dtmf8",
+          "dtmf8r",
+          "dtone_1",
+          "dtone_10",
+          "dtone_11",
+          "dtone_12",
+          "dtone_13",
+          "dtone_14",
+          "dtone_15",
+          "dtone_16",
+          "dtone_2",
+          "dtone_3",
+          "dtone_4",
+          "dtone_5",
+          "dtone_6",
+          "dtone_7",
+          "dtone_8",
+          "dtone_9",
+          "knox_1",
+          "knox_10",
+          "knox_11",
+          "knox_12",
+          "knox_13",
+          "knox_15",
+          "knox_16",
+          "knox_4",
+          "knox_6",
+          "knox_8",
+          "knox_9"
+        ]
+      },
+      {
+        "mode": "dstar",
+        "metric": "tone.freq_rel_error",
+        "rule": "abs_delta_max",
+        "value": 0.0005,
+        "worst": 0.0005,
+        "require_vectors": [
+          "alert",
+          "alltone",
+          "cp0",
+          "cp2",
+          "cp31",
+          "dtmf",
+          "dtmf100",
+          "dtmf15n",
+          "dtmf15p",
+          "dtmf180",
+          "dtmf25",
+          "dtmf4",
+          "dtmf4r",
+          "dtmf50",
+          "dtmf60",
+          "dtmf8",
+          "dtmf8r",
+          "dtone_1",
+          "dtone_10",
+          "dtone_11",
+          "dtone_12",
+          "dtone_13",
+          "dtone_14",
+          "dtone_15",
+          "dtone_16",
+          "dtone_2",
+          "dtone_3",
+          "dtone_4",
+          "dtone_5",
+          "dtone_6",
+          "dtone_7",
+          "dtone_8",
+          "dtone_9",
+          "knox_1",
+          "knox_10",
+          "knox_11",
+          "knox_12",
+          "knox_13",
+          "knox_15",
+          "knox_16",
+          "knox_4",
+          "knox_6",
+          "knox_8",
+          "knox_9"
+        ]
+      },
+      {
+        "mode": "dstar",
+        "metric": "tone.balance_abs_error_db",
+        "rule": "all_no_increase",
+        "value": 0.0001,
+        "require_vectors": [
+          "alltone",
+          "cp0",
+          "cp2",
+          "cp31",
+          "dtmf",
+          "dtmf100",
+          "dtmf15n",
+          "dtmf15p",
+          "dtmf180",
+          "dtmf25",
+          "dtmf4",
+          "dtmf4r",
+          "dtmf50",
+          "dtmf60",
+          "dtmf8",
+          "dtmf8r",
+          "dtone_1",
+          "dtone_10",
+          "dtone_11",
+          "dtone_12",
+          "dtone_13",
+          "dtone_14",
+          "dtone_15",
+          "dtone_16",
+          "dtone_2",
+          "dtone_3",
+          "dtone_4",
+          "dtone_5",
+          "dtone_6",
+          "dtone_7",
+          "dtone_8",
+          "dtone_9",
+          "knox_1",
+          "knox_10",
+          "knox_11",
+          "knox_12",
+          "knox_13",
+          "knox_15",
+          "knox_16",
+          "knox_4",
+          "knox_6",
+          "knox_8",
+          "knox_9"
+        ]
+      },
+      {
+        "mode": [
+          "dstar",
+          "r33"
+        ],
+        "metric": "tone.detector_agreement",
+        "rule": "abs_delta_max",
+        "value": 0.0,
+        "worst": 0.0,
+        "every_vector": true
+      },
+      {
+        "mode": "dstar",
+        "metric": "tone.wrong_tone_fraction",
+        "rule": "abs_delta_max",
+        "value": 0.0,
+        "worst": 0.0,
+        "require_vectors": [
+          "alert",
+          "alltone",
+          "cp0",
+          "cp2",
+          "cp31",
+          "dtmf",
+          "dtmf100",
+          "dtmf15n",
+          "dtmf15p",
+          "dtmf180",
+          "dtmf25",
+          "dtmf4",
+          "dtmf4r",
+          "dtmf50",
+          "dtmf60",
+          "dtmf8",
+          "dtmf8r",
+          "dtone_1",
+          "dtone_10",
+          "dtone_11",
+          "dtone_12",
+          "dtone_13",
+          "dtone_14",
+          "dtone_15",
+          "dtone_16",
+          "dtone_2",
+          "dtone_3",
+          "dtone_4",
+          "dtone_5",
+          "dtone_6",
+          "dtone_7",
+          "dtone_8",
+          "dtone_9",
+          "knox_1",
+          "knox_10",
+          "knox_11",
+          "knox_12",
+          "knox_13",
+          "knox_15",
+          "knox_16",
+          "knox_4",
+          "knox_6",
+          "knox_8",
+          "knox_9"
+        ]
+      },
+      {
+        "mode": "r33",
+        "metric": "tone.wrong_tone_fraction",
+        "rule": "abs_delta_max",
+        "value": 0.0,
+        "worst": 0.0,
+        "require_vectors": [
+          "alert",
+          "alltone",
+          "cp0",
+          "cp2",
+          "cp31",
+          "dtmf",
+          "dtmf100",
+          "dtmf15n",
+          "dtmf15p",
+          "dtmf180",
+          "dtmf25",
+          "dtmf4",
+          "dtmf4r",
+          "dtmf50",
+          "dtmf60",
+          "dtmf8",
+          "dtmf8r",
+          "dtone_1",
+          "dtone_10",
+          "dtone_11",
+          "dtone_12",
+          "dtone_13",
+          "dtone_14",
+          "dtone_15",
+          "dtone_16",
+          "dtone_2",
+          "dtone_3",
+          "dtone_4",
+          "dtone_5",
+          "dtone_6",
+          "dtone_7",
+          "dtone_8",
+          "dtone_9",
+          "knox_1",
+          "knox_10",
+          "knox_11",
+          "knox_12",
+          "knox_13",
+          "knox_14",
+          "knox_15",
+          "knox_16",
+          "knox_2",
+          "knox_3",
+          "knox_4",
+          "knox_5",
+          "knox_6",
+          "knox_7",
+          "knox_8",
+          "knox_9"
+        ]
+      },
+      {
+        "mode": "r33",
+        "metric": "tone.level_abs_error_db",
+        "rule": "abs_delta_max",
+        "value": 0.0,
+        "worst": 0.0,
+        "require_vectors": [
+          "alert",
+          "alltone",
+          "cp0",
+          "cp2",
+          "cp31",
+          "dtmf",
+          "dtmf100",
+          "dtmf15n",
+          "dtmf15p",
+          "dtmf180",
+          "dtmf25",
+          "dtmf4",
+          "dtmf4r",
+          "dtmf50",
+          "dtmf60",
+          "dtmf8",
+          "dtmf8r",
+          "dtone_1",
+          "dtone_10",
+          "dtone_11",
+          "dtone_12",
+          "dtone_13",
+          "dtone_14",
+          "dtone_15",
+          "dtone_16",
+          "dtone_2",
+          "dtone_3",
+          "dtone_4",
+          "dtone_5",
+          "dtone_6",
+          "dtone_7",
+          "dtone_8",
+          "dtone_9",
+          "knox_1",
+          "knox_10",
+          "knox_11",
+          "knox_12",
+          "knox_13",
+          "knox_14",
+          "knox_15",
+          "knox_16",
+          "knox_2",
+          "knox_3",
+          "knox_4",
+          "knox_5",
+          "knox_6",
+          "knox_7",
+          "knox_8",
+          "knox_9"
+        ]
+      },
+      {
+        "mode": "dstar",
+        "metric": "tone.encoder_agreement",
+        "rule": "abs_delta_max",
+        "value": 0.0,
+        "worst": 0.0,
+        "require_vectors": [
+          "alert",
+          "alltone",
+          "cp0",
+          "cp1",
+          "cp2",
+          "cp31",
+          "dtmf",
+          "dtmf100",
+          "dtmf15n",
+          "dtmf15p",
+          "dtmf180",
+          "dtmf25",
+          "dtmf4",
+          "dtmf4r",
+          "dtmf50",
+          "dtmf60",
+          "dtmf8",
+          "dtmf8r",
+          "dtmfvbad",
+          "dtone_1",
+          "dtone_10",
+          "dtone_11",
+          "dtone_12",
+          "dtone_13",
+          "dtone_14",
+          "dtone_15",
+          "dtone_16",
+          "dtone_2",
+          "dtone_3",
+          "dtone_4",
+          "dtone_5",
+          "dtone_6",
+          "dtone_7",
+          "dtone_8",
+          "dtone_9"
+        ]
+      },
+      {
+        "mode": "r33",
+        "metric": "tone.encoder_agreement",
+        "rule": "abs_delta_max",
+        "value": 0.0,
+        "worst": 0.0,
+        "require_vectors": [
+          "alert",
+          "alltone",
+          "cp0",
+          "cp1",
+          "cp2",
+          "cp31",
+          "dtmf",
+          "dtmf100",
+          "dtmf15n",
+          "dtmf15p",
+          "dtmf180",
+          "dtmf25",
+          "dtmf4",
+          "dtmf4r",
+          "dtmf50",
+          "dtmf60",
+          "dtmf8",
+          "dtmf8r",
+          "dtmfvbad",
+          "dtone_1",
+          "dtone_10",
+          "dtone_11",
+          "dtone_12",
+          "dtone_13",
+          "dtone_14",
+          "dtone_15",
+          "dtone_16",
+          "dtone_2",
+          "dtone_3",
+          "dtone_4",
+          "dtone_5",
+          "dtone_6",
+          "dtone_7",
+          "dtone_8",
+          "dtone_9",
+          "knox_1",
+          "knox_10",
+          "knox_11",
+          "knox_12",
+          "knox_13",
+          "knox_14",
+          "knox_15",
+          "knox_16",
+          "knox_2",
+          "knox_3",
+          "knox_4",
+          "knox_5",
+          "knox_6",
+          "knox_7",
+          "knox_8",
+          "knox_9"
+        ]
+      },
+      {
+        "mode": [
+          "dstar",
+          "r33"
+        ],
+        "metric": "tone.encoder_extra_rate",
+        "rule": "abs_delta_max",
+        "value": 0.0,
+        "worst": 0.0,
+        "every_vector": true
+      },
+      {
+        "mode": "r33",
+        "metric": "tone.encoder_level_error_ad",
+        "rule": "abs_delta_max",
+        "value": 0.0,
+        "worst": 0.0,
+        "require_vectors": [
+          "alert",
+          "alltone",
+          "cp0",
+          "cp1",
+          "cp2",
+          "cp31",
+          "dtmf",
+          "dtmf100",
+          "dtmf15n",
+          "dtmf15p",
+          "dtmf180",
+          "dtmf25",
+          "dtmf4",
+          "dtmf4r",
+          "dtmf50",
+          "dtmf60",
+          "dtmf8",
+          "dtmf8r",
+          "dtmfvbad",
+          "dtone_1",
+          "dtone_10",
+          "dtone_11",
+          "dtone_12",
+          "dtone_13",
+          "dtone_14",
+          "dtone_15",
+          "dtone_16",
+          "dtone_2",
+          "dtone_3",
+          "dtone_4",
+          "dtone_5",
+          "dtone_6",
+          "dtone_7",
+          "dtone_8",
+          "dtone_9",
+          "knox_1",
+          "knox_10",
+          "knox_11",
+          "knox_12",
+          "knox_13",
+          "knox_14",
+          "knox_15",
+          "knox_16",
+          "knox_2",
+          "knox_3",
+          "knox_4",
+          "knox_5",
+          "knox_6",
+          "knox_7",
+          "knox_8",
+          "knox_9"
+        ]
+      },
+      {
+        "mode": "dstar",
+        "metric": "tone.encoder_level_error_volume",
+        "rule": "abs_delta_max",
+        "value": 0.0,
+        "worst": 0.0,
+        "require_vectors": [
+          "alert",
+          "alltone",
+          "cp0",
+          "cp1",
+          "cp2",
+          "cp31",
+          "dtmf",
+          "dtmf100",
+          "dtmf15n",
+          "dtmf15p",
+          "dtmf180",
+          "dtmf25",
+          "dtmf4",
+          "dtmf4r",
+          "dtmf50",
+          "dtmf60",
+          "dtmf8",
+          "dtmf8r",
+          "dtmfvbad",
+          "dtone_1",
+          "dtone_10",
+          "dtone_11",
+          "dtone_12",
+          "dtone_13",
+          "dtone_14",
+          "dtone_15",
+          "dtone_16",
+          "dtone_2",
+          "dtone_3",
+          "dtone_4",
+          "dtone_5",
+          "dtone_6",
+          "dtone_7",
+          "dtone_8",
+          "dtone_9"
+        ]
+      }
+    ]
+  },
+  "dstar-tone-train-channel": {
+    "description": "A D-STAR tone frame right after a heard, unrepeated voiced frame (three distinct state objects) starts its oscillators where that frame's pulse train leaves it, as DVSI's decoder runs the train on into the tone: the fresh start moved on by phi + 40 (f_v - f_t) cycles of the tone's fundamental, each component by its harmonic number, after the train's octave step (docs/dvsi-parity.md, \"D-STAR tone transitions\"; issue #218). Every other frame renders as before: a tone after a frame with no voiced band, after a lost frame's repeat, a b0 124 frame, a muted frame or a tone's tail, a tone after a tone, every voice frame (but the tail a changed tone run leaves in the first 80 samples of the frame after it), and P25 and rate 33 entirely. Re-declared after the review of the first declaration (which capped the changed tone decodes at a count, judged mute decisions by their agreement share and the soft-decision distance by its mean, and asked no coverage of encoder hashes or of the tone metrics): changed decodes are named, every other vector's decode must keep its hash, mute decisions are compared frame by frame, the distance limit holds per vector, and each paired check names the vectors it must measure (the baseline's coverage of that metric; the detector agreement and the encoder's extra rate on every tone vector). Measured before the first declaration: a scratch build of the rule decoded all 108 D-STAR bit files and changed 8: alltone, cp2, cp31, dtmf and dtmfvbad of the tones partition, sine0_1k and sine0_4k (tone sweeps the scoreboard's tones partition does not hold; the full-file comparison outside these sets covers them) and dam_e10_sd of the channel partition, only in the first tone frame after a voiced frame, the rest of its tone run and the frame after; the held-out recordings irstia and mark hold no tone and did not change, so the held-out partition is not unread for D-STAR's decodes in this change set and its set can show no more than the others do. The first declaration's run of the rule against the baseline moved D-STAR's tone level error by -0.002 dB on average (cp31 -0.0448, the largest), its frequency error by at most -0.0002 (cp2) and its balance error by at most +1.2e-5 dB (cp31); the limits below are set from those. The baseline is origin/main (71dfaeb). How the sets are scored: the development, validation, tones and channel sets in one combined run of those four partitions (both runs aligning freely first, then at their joint lags), the final set on a run of its own, once, on the head the review passed. The counters count the whole run, whichever partition a set judges. The encoder-row counters have a value only in a run that holds speech vectors, so they are declared in the development, validation and final sets. Channel errors (hard and soft decisions): the only decode that changes is D-STAR's dam_e10_sd (its one tone after a voiced frame sits where DVSI's decode is at rms 1), every other channel decode of the three modes keeps its hash; every frame's mute decision on every channel vector is the baseline's; the hard-decision distance on common frames does not move, and D-STAR's soft-decision one grows by at most 0.01 dB on any vector.",
+    "partition": "channel",
+    "checks": [
+      {
+        "mode": "dstar",
+        "metric": "channel.pcm_changed_vectors",
+        "rule": "changed_names",
+        "value": [
+          "dam_e10_sd"
+        ]
+      },
+      {
+        "mode": [
+          "p25",
+          "r33"
+        ],
+        "metric": "channel.pcm_changed_vectors",
+        "rule": "changed_names",
+        "value": []
+      },
+      {
+        "mode": [
+          "dstar",
+          "p25",
+          "r33"
+        ],
+        "metric": "channel.mute_changed_vectors",
+        "rule": "changed_names",
+        "value": []
+      },
+      {
+        "mode": [
+          "dstar",
+          "p25",
+          "r33"
+        ],
+        "metric": "channel.hd.lsd_common_db",
+        "rule": "abs_delta_max",
+        "value": 0.0,
+        "worst": 0.0,
+        "require_vectors": [
+          "dam_e10_hd",
+          "dam_e1_hd",
+          "dam_e2_hd",
+          "dam_e5_hd"
+        ]
+      },
+      {
+        "mode": [
+          "p25",
+          "r33"
+        ],
+        "metric": "channel.sd.lsd_common_db",
+        "rule": "abs_delta_max",
+        "value": 0.0,
+        "worst": 0.0,
+        "require_vectors": [
+          "dam_e10_sd",
+          "dam_e1_sd",
+          "dam_e2_sd",
+          "dam_e5_sd"
+        ]
+      },
+      {
+        "mode": "dstar",
+        "metric": "channel.sd.lsd_common_db",
+        "rule": "all_no_increase",
+        "value": 0.01,
+        "require_vectors": [
+          "dam_e10_sd",
+          "dam_e1_sd",
+          "dam_e2_sd",
+          "dam_e5_sd"
+        ]
+      }
+    ]
+  },
+  "dstar-tone-train-final": {
+    "description": "A D-STAR tone frame right after a heard, unrepeated voiced frame (three distinct state objects) starts its oscillators where that frame's pulse train leaves it, as DVSI's decoder runs the train on into the tone: the fresh start moved on by phi + 40 (f_v - f_t) cycles of the tone's fundamental, each component by its harmonic number, after the train's octave step (docs/dvsi-parity.md, \"D-STAR tone transitions\"; issue #218). Every other frame renders as before: a tone after a frame with no voiced band, after a lost frame's repeat, a b0 124 frame, a muted frame or a tone's tail, a tone after a tone, every voice frame (but the tail a changed tone run leaves in the first 80 samples of the frame after it), and P25 and rate 33 entirely. Re-declared after the review of the first declaration (which capped the changed tone decodes at a count, judged mute decisions by their agreement share and the soft-decision distance by its mean, and asked no coverage of encoder hashes or of the tone metrics): changed decodes are named, every other vector's decode must keep its hash, mute decisions are compared frame by frame, the distance limit holds per vector, and each paired check names the vectors it must measure (the baseline's coverage of that metric; the detector agreement and the encoder's extra rate on every tone vector). Measured before the first declaration: a scratch build of the rule decoded all 108 D-STAR bit files and changed 8: alltone, cp2, cp31, dtmf and dtmfvbad of the tones partition, sine0_1k and sine0_4k (tone sweeps the scoreboard's tones partition does not hold; the full-file comparison outside these sets covers them) and dam_e10_sd of the channel partition, only in the first tone frame after a voiced frame, the rest of its tone run and the frame after; the held-out recordings irstia and mark hold no tone and did not change, so the held-out partition is not unread for D-STAR's decodes in this change set and its set can show no more than the others do. The first declaration's run of the rule against the baseline moved D-STAR's tone level error by -0.002 dB on average (cp31 -0.0448, the largest), its frequency error by at most -0.0002 (cp2) and its balance error by at most +1.2e-5 dB (cp31); the limits below are set from those. The baseline is origin/main (71dfaeb). How the sets are scored: the development, validation, tones and channel sets in one combined run of those four partitions (both runs aligning freely first, then at their joint lags), the final set on a run of its own, once, on the head the review passed. The counters count the whole run, whichever partition a set judges. The encoder-row counters have a value only in a run that holds speech vectors, so they are declared in the development, validation and final sets. Final (irstia and mark), scored once on a run of its own: a prediction of no change, which asks no gain and can show none: every decode and every encoder row of the three modes the baseline's, every encoding hashed.",
+    "partition": "final",
+    "checks": [
+      {
+        "mode": [
+          "dstar",
+          "p25",
+          "r33"
+        ],
+        "metric": "speech.pcm_changed_vectors",
+        "rule": "max",
+        "value": 0
+      },
+      {
+        "mode": [
+          "dstar",
+          "p25",
+          "r33"
+        ],
+        "metric": "encoder.rows_changed_vectors",
+        "rule": "max",
+        "value": 0
+      },
+      {
+        "mode": [
+          "dstar",
+          "p25",
+          "r33"
+        ],
+        "metric": "encoder.rows_unhashed_vectors",
+        "rule": "max",
+        "value": 0
+      }
+    ]
+  },
+  "r33-silence-mean-development": {
+    "description": "Rate 33's voice frame right after a heard silence frame (issue #219): its mid-frame mean reads the silence model as if decoded at gain 3.5, in its magnitudes and its phase source, in the rate-33 rendering only (docs/dvsi-parity.md, \"Rate 33: the frame after a silence frame\"). A silence model repeated for a lost frame, kept through a mute or under a tone, and every other frame render as before; D-STAR, P25, ProVoice, TETRA, the TIA-102.BABA rendering and the encoders are to stay as they are (no encoder sends silence frames). Measured before these sets were declared, on a scratch build of the rule (an environment switch, outside the repository; switch off, every decode of the 106 non-final rate-33 files equal to the baseline's): the frames after a heard silence frame in DVSI's rate-33 files are 57, in clean_dtx, dam_dtx and noisy_dtx (the DTX files, which the scoreboard does not score; the full-file comparison outside these sets covers them) and one each in dam_e10_hd and dam_e10_sd of the channel partition; no speech, tone or held-out file holds one. Both channel frames move away from DVSI's decode (one at about -78 dBFS, one where DVSI's decode of the frame before lies about 10 dB over the library's silence model). The baseline is origin/main (3976e58). How the sets are scored: the development, validation, tones and channel sets in one combined run of those four partitions (both runs aligning freely first, then at their joint lags), the final set on a run of its own, once, on the head the review passed. The counters count the whole run, whichever partition a set judges. Development: every decode and every encoder row of the three modes the baseline's, and every expected speech encoding hashed in both reports (encoder.rows_unhashed_vectors 0).",
+    "partition": "development",
+    "checks": [
+      {
+        "mode": [
+          "dstar",
+          "p25",
+          "r33"
+        ],
+        "metric": "speech.pcm_changed_vectors",
+        "rule": "max",
+        "value": 0
+      },
+      {
+        "mode": [
+          "dstar",
+          "p25",
+          "r33"
+        ],
+        "metric": "encoder.rows_changed_vectors",
+        "rule": "max",
+        "value": 0
+      },
+      {
+        "mode": [
+          "dstar",
+          "p25",
+          "r33"
+        ],
+        "metric": "encoder.rows_unhashed_vectors",
+        "rule": "max",
+        "value": 0
+      }
+    ]
+  },
+  "r33-silence-mean-validation": {
+    "description": "Rate 33's voice frame right after a heard silence frame (issue #219): its mid-frame mean reads the silence model as if decoded at gain 3.5, in its magnitudes and its phase source, in the rate-33 rendering only (docs/dvsi-parity.md, \"Rate 33: the frame after a silence frame\"). A silence model repeated for a lost frame, kept through a mute or under a tone, and every other frame render as before; D-STAR, P25, ProVoice, TETRA, the TIA-102.BABA rendering and the encoders are to stay as they are (no encoder sends silence frames). Measured before these sets were declared, on a scratch build of the rule (an environment switch, outside the repository; switch off, every decode of the 106 non-final rate-33 files equal to the baseline's): the frames after a heard silence frame in DVSI's rate-33 files are 57, in clean_dtx, dam_dtx and noisy_dtx (the DTX files, which the scoreboard does not score; the full-file comparison outside these sets covers them) and one each in dam_e10_hd and dam_e10_sd of the channel partition; no speech, tone or held-out file holds one. Both channel frames move away from DVSI's decode (one at about -78 dBFS, one where DVSI's decode of the frame before lies about 10 dB over the library's silence model). The baseline is origin/main (3976e58). How the sets are scored: the development, validation, tones and channel sets in one combined run of those four partitions (both runs aligning freely first, then at their joint lags), the final set on a run of its own, once, on the head the review passed. The counters count the whole run, whichever partition a set judges. Validation: every decode and every encoder row of the three modes the baseline's, and every expected speech encoding hashed in both reports.",
+    "partition": "validation",
+    "checks": [
+      {
+        "mode": [
+          "dstar",
+          "p25",
+          "r33"
+        ],
+        "metric": "speech.pcm_changed_vectors",
+        "rule": "max",
+        "value": 0
+      },
+      {
+        "mode": [
+          "dstar",
+          "p25",
+          "r33"
+        ],
+        "metric": "encoder.rows_changed_vectors",
+        "rule": "max",
+        "value": 0
+      },
+      {
+        "mode": [
+          "dstar",
+          "p25",
+          "r33"
+        ],
+        "metric": "encoder.rows_unhashed_vectors",
+        "rule": "max",
+        "value": 0
+      }
+    ]
+  },
+  "r33-silence-mean-tones": {
+    "description": "Rate 33's voice frame right after a heard silence frame (issue #219): its mid-frame mean reads the silence model as if decoded at gain 3.5, in its magnitudes and its phase source, in the rate-33 rendering only (docs/dvsi-parity.md, \"Rate 33: the frame after a silence frame\"). A silence model repeated for a lost frame, kept through a mute or under a tone, and every other frame render as before; D-STAR, P25, ProVoice, TETRA, the TIA-102.BABA rendering and the encoders are to stay as they are (no encoder sends silence frames). Measured before these sets were declared, on a scratch build of the rule (an environment switch, outside the repository; switch off, every decode of the 106 non-final rate-33 files equal to the baseline's): the frames after a heard silence frame in DVSI's rate-33 files are 57, in clean_dtx, dam_dtx and noisy_dtx (the DTX files, which the scoreboard does not score; the full-file comparison outside these sets covers them) and one each in dam_e10_hd and dam_e10_sd of the channel partition; no speech, tone or held-out file holds one. Both channel frames move away from DVSI's decode (one at about -78 dBFS, one where DVSI's decode of the frame before lies about 10 dB over the library's silence model). The baseline is origin/main (3976e58). How the sets are scored: the development, validation, tones and channel sets in one combined run of those four partitions (both runs aligning freely first, then at their joint lags), the final set on a run of its own, once, on the head the review passed. The counters count the whole run, whichever partition a set judges. Tones: every tone decode of the three modes the baseline's.",
+    "partition": "tones",
+    "checks": [
+      {
+        "mode": [
+          "dstar",
+          "p25",
+          "r33"
+        ],
+        "metric": "tone.pcm_changed_vectors",
+        "rule": "max",
+        "value": 0
+      }
+    ]
+  },
+  "r33-silence-mean-channel": {
+    "description": "Rate 33's voice frame right after a heard silence frame (issue #219): its mid-frame mean reads the silence model as if decoded at gain 3.5, in its magnitudes and its phase source, in the rate-33 rendering only (docs/dvsi-parity.md, \"Rate 33: the frame after a silence frame\"). A silence model repeated for a lost frame, kept through a mute or under a tone, and every other frame render as before; D-STAR, P25, ProVoice, TETRA, the TIA-102.BABA rendering and the encoders are to stay as they are (no encoder sends silence frames). Measured before these sets were declared, on a scratch build of the rule (an environment switch, outside the repository; switch off, every decode of the 106 non-final rate-33 files equal to the baseline's): the frames after a heard silence frame in DVSI's rate-33 files are 57, in clean_dtx, dam_dtx and noisy_dtx (the DTX files, which the scoreboard does not score; the full-file comparison outside these sets covers them) and one each in dam_e10_hd and dam_e10_sd of the channel partition; no speech, tone or held-out file holds one. Both channel frames move away from DVSI's decode (one at about -78 dBFS, one where DVSI's decode of the frame before lies about 10 dB over the library's silence model). The baseline is origin/main (3976e58). How the sets are scored: the development, validation, tones and channel sets in one combined run of those four partitions (both runs aligning freely first, then at their joint lags), the final set on a run of its own, once, on the head the review passed. The counters count the whole run, whichever partition a set judges. Channel errors (hard and soft decisions): D-STAR's and P25's decodes the baseline's; rate 33's changed on dam_e10_hd and dam_e10_sd and on no other vector, by name (changed_names), its mute agreement with DVSI's on no vector lower, and its log-spectral distance from DVSI's decode on the loud frames both runs measure no higher on average, with both kinds of decision, each paired check naming the four vectors of its kind it must measure in both runs (require_vectors).",
+    "partition": "channel",
+    "checks": [
+      {
+        "mode": [
+          "dstar",
+          "p25"
+        ],
+        "metric": "channel.pcm_changed_vectors",
+        "rule": "max",
+        "value": 0
+      },
+      {
+        "mode": "r33",
+        "metric": "channel.pcm_changed_vectors",
+        "rule": "changed_names",
+        "value": [
+          "dam_e10_hd",
+          "dam_e10_sd"
+        ]
+      },
+      {
+        "mode": "r33",
+        "metric": "channel.hd.mute_agreement",
+        "rule": "all_no_decrease",
+        "require_vectors": [
+          "dam_e1_hd",
+          "dam_e2_hd",
+          "dam_e5_hd",
+          "dam_e10_hd"
+        ]
+      },
+      {
+        "mode": "r33",
+        "metric": "channel.sd.mute_agreement",
+        "rule": "all_no_decrease",
+        "require_vectors": [
+          "dam_e1_sd",
+          "dam_e2_sd",
+          "dam_e5_sd",
+          "dam_e10_sd"
+        ]
+      },
+      {
+        "mode": "r33",
+        "metric": "channel.hd.lsd_common_db",
+        "rule": "no_increase",
+        "value": 0.0,
+        "min_coverage": 0.1,
+        "require_vectors": [
+          "dam_e1_hd",
+          "dam_e2_hd",
+          "dam_e5_hd",
+          "dam_e10_hd"
+        ]
+      },
+      {
+        "mode": "r33",
+        "metric": "channel.sd.lsd_common_db",
+        "rule": "no_increase",
+        "value": 0.0,
+        "min_coverage": 0.1,
+        "require_vectors": [
+          "dam_e1_sd",
+          "dam_e2_sd",
+          "dam_e5_sd",
+          "dam_e10_sd"
+        ]
+      }
+    ]
+  },
+  "r33-silence-mean-final": {
+    "description": "Rate 33's voice frame right after a heard silence frame (issue #219): its mid-frame mean reads the silence model as if decoded at gain 3.5, in its magnitudes and its phase source, in the rate-33 rendering only (docs/dvsi-parity.md, \"Rate 33: the frame after a silence frame\"). A silence model repeated for a lost frame, kept through a mute or under a tone, and every other frame render as before; D-STAR, P25, ProVoice, TETRA, the TIA-102.BABA rendering and the encoders are to stay as they are (no encoder sends silence frames). Measured before these sets were declared, on a scratch build of the rule (an environment switch, outside the repository; switch off, every decode of the 106 non-final rate-33 files equal to the baseline's): the frames after a heard silence frame in DVSI's rate-33 files are 57, in clean_dtx, dam_dtx and noisy_dtx (the DTX files, which the scoreboard does not score; the full-file comparison outside these sets covers them) and one each in dam_e10_hd and dam_e10_sd of the channel partition; no speech, tone or held-out file holds one. Both channel frames move away from DVSI's decode (one at about -78 dBFS, one where DVSI's decode of the frame before lies about 10 dB over the library's silence model). The baseline is origin/main (3976e58). How the sets are scored: the development, validation, tones and channel sets in one combined run of those four partitions (both runs aligning freely first, then at their joint lags), the final set on a run of its own, once, on the head the review passed. The counters count the whole run, whichever partition a set judges. Final (irstia and mark), scored once on a run of its own: a prediction of no change (neither recording holds a silence frame), which asks no gain and can show none: every decode and every encoder row of the three modes the baseline's, every expected speech encoding hashed in both reports.",
+    "partition": "final",
+    "checks": [
+      {
+        "mode": [
+          "dstar",
+          "p25",
+          "r33"
+        ],
+        "metric": "speech.pcm_changed_vectors",
+        "rule": "max",
+        "value": 0
+      },
+      {
+        "mode": [
+          "dstar",
+          "p25",
+          "r33"
+        ],
+        "metric": "encoder.rows_changed_vectors",
+        "rule": "max",
+        "value": 0
+      },
+      {
+        "mode": [
+          "dstar",
+          "p25",
+          "r33"
+        ],
+        "metric": "encoder.rows_unhashed_vectors",
+        "rule": "max",
+        "value": 0
+      }
+    ]
+  },
+  "dstar-late-pulse-development": {
+    "description": "D-STAR's late pulses (issue #231; docs/dvsi-parity.md, \"D-STAR and P25: the pulsed state\", clauses 9 to 11, and \"D-STAR lost frames\"), in D-STAR's rendering alone: a pulse of the pulsed state plays on past its interval through the pulsed bands of the model at the point it crosses, under that model's falling crossfade (the last frame's mid-frame pulse through the last frame's own model where the stored slot says it emitted, the last frame's own model's pulse past sample 80 through the mid-frame model); a frame with no code of its own at the pitch of b0 34 or b0 120 (by bit pattern; a follower at any other pitch keeps its mid-frame model as before) after a frame whose own model has a pulsed band, with no voiced band at mid-frame or in its own model and no mark that puts another model at mid-frame, gives its mid-frame model the channel pairs of the last own pattern (channel k where k and k + 1 are pulsed, channel 7 never); and a lost frame's repeat (repeat count 1 to 3) of a code that is not one whose own pattern alone pulses gives its mid-frame model the code's own pattern, every pulsed model emitting, each pulse through the next model alone, rising. The evidence is an AMBE-3000R's decodes of constructed streams and DVSI's vectors; these sets judge DVSI's vectors. Measured before they were declared: a scratch build of the same rules, but with the follower's pair channels at every pitch (environment switches, outside the repository) against the baseline, scored in one combined run of the development, validation, tones and channel partitions at joint lags: D-STAR's distance from DVSI's decode -0.023 dB on the development vectors and -0.022 dB on the validation ones (24 of the 25 lower, dam10 unchanged), envelope correlation up; P25's and rate 33's decodes unchanged. The held-out partition (irstia and mark) is not unseen: before these sets were declared, the studies behind the change decoded both files and computed whole-record correlations and per-pair levels and residuals on them before their rows were filtered out (the correlations were printed), counted their changed frames, and the search that found the tails selected one of its frames, whose levels and residual one aggregate figure of a reproduction disclosed. Its scoreboard has not been run: dstar-late-pulse-final is scored once, on the reviewed head, and can show no more than that prior exposure allows. The baseline is origin/main (ae52647). How the sets are scored: the development, validation, tones and channel partitions in one combined run (both runs aligning freely first, then at their joint lags), the baseline's tools and the candidate's separate builds, one build of the baseline decoding both runs' encodings; the final set on a run of its own, once. The counters count the whole run, whichever partition a set judges. Development: D-STAR's distance from DVSI's decode no higher and its envelope correlation no lower on average, both measured on every vector in both runs; no P25 or rate-33 decode and no encoder row of the three modes changes, every encoding hashed in both runs.",
+    "partition": "development",
+    "checks": [
+      {
+        "mode": "dstar",
+        "metric": "vs_dvsi.lsd_db",
+        "rule": "no_increase",
+        "value": 0.0,
+        "every_vector": true
+      },
+      {
+        "mode": "dstar",
+        "metric": "vs_dvsi.env_corr",
+        "rule": "no_decrease",
+        "value": 0.0,
+        "every_vector": true
+      },
+      {
+        "mode": [
+          "p25",
+          "r33"
+        ],
+        "metric": "speech.pcm_changed_vectors",
+        "rule": "max",
+        "value": 0
+      },
+      {
+        "mode": [
+          "dstar",
+          "p25",
+          "r33"
+        ],
+        "metric": "encoder.rows_changed_vectors",
+        "rule": "max",
+        "value": 0
+      },
+      {
+        "mode": [
+          "dstar",
+          "p25",
+          "r33"
+        ],
+        "metric": "encoder.rows_unhashed_vectors",
+        "rule": "max",
+        "value": 0
+      }
+    ]
+  },
+  "dstar-late-pulse-validation": {
+    "description": "D-STAR's late pulses (issue #231; docs/dvsi-parity.md, \"D-STAR and P25: the pulsed state\", clauses 9 to 11, and \"D-STAR lost frames\"), in D-STAR's rendering alone: a pulse of the pulsed state plays on past its interval through the pulsed bands of the model at the point it crosses, under that model's falling crossfade (the last frame's mid-frame pulse through the last frame's own model where the stored slot says it emitted, the last frame's own model's pulse past sample 80 through the mid-frame model); a frame with no code of its own at the pitch of b0 34 or b0 120 (by bit pattern; a follower at any other pitch keeps its mid-frame model as before) after a frame whose own model has a pulsed band, with no voiced band at mid-frame or in its own model and no mark that puts another model at mid-frame, gives its mid-frame model the channel pairs of the last own pattern (channel k where k and k + 1 are pulsed, channel 7 never); and a lost frame's repeat (repeat count 1 to 3) of a code that is not one whose own pattern alone pulses gives its mid-frame model the code's own pattern, every pulsed model emitting, each pulse through the next model alone, rising. The evidence is an AMBE-3000R's decodes of constructed streams and DVSI's vectors; these sets judge DVSI's vectors. Measured before they were declared: a scratch build of the same rules, but with the follower's pair channels at every pitch (environment switches, outside the repository) against the baseline, scored in one combined run of the development, validation, tones and channel partitions at joint lags: D-STAR's distance from DVSI's decode -0.023 dB on the development vectors and -0.022 dB on the validation ones (24 of the 25 lower, dam10 unchanged), envelope correlation up; P25's and rate 33's decodes unchanged. The held-out partition (irstia and mark) is not unseen: before these sets were declared, the studies behind the change decoded both files and computed whole-record correlations and per-pair levels and residuals on them before their rows were filtered out (the correlations were printed), counted their changed frames, and the search that found the tails selected one of its frames, whose levels and residual one aggregate figure of a reproduction disclosed. Its scoreboard has not been run: dstar-late-pulse-final is scored once, on the reviewed head, and can show no more than that prior exposure allows. The baseline is origin/main (ae52647). How the sets are scored: the development, validation, tones and channel partitions in one combined run (both runs aligning freely first, then at their joint lags), the baseline's tools and the candidate's separate builds, one build of the baseline decoding both runs' encodings; the final set on a run of its own, once. The counters count the whole run, whichever partition a set judges. Validation: as the development set.",
+    "partition": "validation",
+    "checks": [
+      {
+        "mode": "dstar",
+        "metric": "vs_dvsi.lsd_db",
+        "rule": "no_increase",
+        "value": 0.0,
+        "every_vector": true
+      },
+      {
+        "mode": "dstar",
+        "metric": "vs_dvsi.env_corr",
+        "rule": "no_decrease",
+        "value": 0.0,
+        "every_vector": true
+      },
+      {
+        "mode": [
+          "p25",
+          "r33"
+        ],
+        "metric": "speech.pcm_changed_vectors",
+        "rule": "max",
+        "value": 0
+      },
+      {
+        "mode": [
+          "dstar",
+          "p25",
+          "r33"
+        ],
+        "metric": "encoder.rows_changed_vectors",
+        "rule": "max",
+        "value": 0
+      },
+      {
+        "mode": [
+          "dstar",
+          "p25",
+          "r33"
+        ],
+        "metric": "encoder.rows_unhashed_vectors",
+        "rule": "max",
+        "value": 0
+      }
+    ]
+  },
+  "dstar-late-pulse-channel": {
+    "description": "D-STAR's late pulses (issue #231; docs/dvsi-parity.md, \"D-STAR and P25: the pulsed state\", clauses 9 to 11, and \"D-STAR lost frames\"), in D-STAR's rendering alone: a pulse of the pulsed state plays on past its interval through the pulsed bands of the model at the point it crosses, under that model's falling crossfade (the last frame's mid-frame pulse through the last frame's own model where the stored slot says it emitted, the last frame's own model's pulse past sample 80 through the mid-frame model); a frame with no code of its own at the pitch of b0 34 or b0 120 (by bit pattern; a follower at any other pitch keeps its mid-frame model as before) after a frame whose own model has a pulsed band, with no voiced band at mid-frame or in its own model and no mark that puts another model at mid-frame, gives its mid-frame model the channel pairs of the last own pattern (channel k where k and k + 1 are pulsed, channel 7 never); and a lost frame's repeat (repeat count 1 to 3) of a code that is not one whose own pattern alone pulses gives its mid-frame model the code's own pattern, every pulsed model emitting, each pulse through the next model alone, rising. The evidence is an AMBE-3000R's decodes of constructed streams and DVSI's vectors; these sets judge DVSI's vectors. Measured before they were declared: a scratch build of the same rules, but with the follower's pair channels at every pitch (environment switches, outside the repository) against the baseline, scored in one combined run of the development, validation, tones and channel partitions at joint lags: D-STAR's distance from DVSI's decode -0.023 dB on the development vectors and -0.022 dB on the validation ones (24 of the 25 lower, dam10 unchanged), envelope correlation up; P25's and rate 33's decodes unchanged. The held-out partition (irstia and mark) is not unseen: before these sets were declared, the studies behind the change decoded both files and computed whole-record correlations and per-pair levels and residuals on them before their rows were filtered out (the correlations were printed), counted their changed frames, and the search that found the tails selected one of its frames, whose levels and residual one aggregate figure of a reproduction disclosed. Its scoreboard has not been run: dstar-late-pulse-final is scored once, on the reviewed head, and can show no more than that prior exposure allows. The baseline is origin/main (ae52647). How the sets are scored: the development, validation, tones and channel partitions in one combined run (both runs aligning freely first, then at their joint lags), the baseline's tools and the candidate's separate builds, one build of the baseline decoding both runs' encodings; the final set on a run of its own, once. The counters count the whole run, whichever partition a set judges. Channel errors (hard and soft decisions): D-STAR's mute agreement no lower, measured on each of the four vectors of each decision type in both runs. Mute agreement reads the library's own mute decisions (the frame flags), not its PCM, so it cannot see a repeat that plays louder; the PCM level is judged by D-STAR's log-spectral distance on common frames (lsd_common_db, frames loud in DVSI's clean decode that neither DVSI nor a run mutes, nor their neighbours), no higher on any of the eight vectors. That measure leaves out the frames DVSI's decode plays near silence. Outside the scoreboard, recorded with the change: a paired waveform check bounds the repeats the channel vectors play with DVSI's frame above -90 dBFS (not muted, residual against DVSI's decode per vector); the repeats DVSI plays near silence (-94.6 to -95.7 dBFS), which that check leaves out and where the rules raise some that the soft-decision decode plays audibly, are bounded apart: dam_e10_sd frames 441, 442, 490, 491, 522, 593, 849, 876, 1094, 1242 and 1274 (0-based) must equal this change's own decode of the file (revision 6a1dd96: the 16-bit output of the library's Debug build of the quality tools, mbe_quality_eval with soft decisions, on DVSI's bits as mbe_quality_reframe --from-dvsi gives them) sample for sample: the SHA-256 of the eleven 160-sample slices, little-endian, in frame order, is b377ef783f6b9f8b5b76e503169515a2c57068707aa1b93d200276af9ff2d02a, the level each moves by listed with the change. No P25 or rate-33 channel decode changes, every one hashed in both runs.",
+    "partition": "channel",
+    "checks": [
+      {
+        "mode": "dstar",
+        "metric": "channel.hd.mute_agreement",
+        "rule": "no_decrease",
+        "value": 0.0,
+        "require_vectors": [
+          "dam_e1_hd",
+          "dam_e2_hd",
+          "dam_e5_hd",
+          "dam_e10_hd"
+        ]
+      },
+      {
+        "mode": "dstar",
+        "metric": "channel.sd.mute_agreement",
+        "rule": "no_decrease",
+        "value": 0.0,
+        "require_vectors": [
+          "dam_e1_sd",
+          "dam_e2_sd",
+          "dam_e5_sd",
+          "dam_e10_sd"
+        ]
+      },
+      {
+        "mode": "dstar",
+        "metric": "channel.hd.lsd_common_db",
+        "rule": "all_no_increase",
+        "value": 0.0,
+        "min_coverage": 0.1,
+        "require_vectors": [
+          "dam_e1_hd",
+          "dam_e2_hd",
+          "dam_e5_hd",
+          "dam_e10_hd"
+        ]
+      },
+      {
+        "mode": "dstar",
+        "metric": "channel.sd.lsd_common_db",
+        "rule": "all_no_increase",
+        "value": 0.0,
+        "min_coverage": 0.1,
+        "require_vectors": [
+          "dam_e1_sd",
+          "dam_e2_sd",
+          "dam_e5_sd",
+          "dam_e10_sd"
+        ]
+      },
+      {
+        "mode": [
+          "p25",
+          "r33"
+        ],
+        "metric": "channel.pcm_changed_vectors",
+        "rule": "changed_names",
+        "value": []
+      }
+    ]
+  },
+  "dstar-late-pulse-tones": {
+    "description": "D-STAR's late pulses (issue #231; docs/dvsi-parity.md, \"D-STAR and P25: the pulsed state\", clauses 9 to 11, and \"D-STAR lost frames\"), in D-STAR's rendering alone: a pulse of the pulsed state plays on past its interval through the pulsed bands of the model at the point it crosses, under that model's falling crossfade (the last frame's mid-frame pulse through the last frame's own model where the stored slot says it emitted, the last frame's own model's pulse past sample 80 through the mid-frame model); a frame with no code of its own at the pitch of b0 34 or b0 120 (by bit pattern; a follower at any other pitch keeps its mid-frame model as before) after a frame whose own model has a pulsed band, with no voiced band at mid-frame or in its own model and no mark that puts another model at mid-frame, gives its mid-frame model the channel pairs of the last own pattern (channel k where k and k + 1 are pulsed, channel 7 never); and a lost frame's repeat (repeat count 1 to 3) of a code that is not one whose own pattern alone pulses gives its mid-frame model the code's own pattern, every pulsed model emitting, each pulse through the next model alone, rising. The evidence is an AMBE-3000R's decodes of constructed streams and DVSI's vectors; these sets judge DVSI's vectors. Measured before they were declared: a scratch build of the same rules, but with the follower's pair channels at every pitch (environment switches, outside the repository) against the baseline, scored in one combined run of the development, validation, tones and channel partitions at joint lags: D-STAR's distance from DVSI's decode -0.023 dB on the development vectors and -0.022 dB on the validation ones (24 of the 25 lower, dam10 unchanged), envelope correlation up; P25's and rate 33's decodes unchanged. The held-out partition (irstia and mark) is not unseen: before these sets were declared, the studies behind the change decoded both files and computed whole-record correlations and per-pair levels and residuals on them before their rows were filtered out (the correlations were printed), counted their changed frames, and the search that found the tails selected one of its frames, whose levels and residual one aggregate figure of a reproduction disclosed. Its scoreboard has not been run: dstar-late-pulse-final is scored once, on the reviewed head, and can show no more than that prior exposure allows. The baseline is origin/main (ae52647). How the sets are scored: the development, validation, tones and channel partitions in one combined run (both runs aligning freely first, then at their joint lags), the baseline's tools and the candidate's separate builds, one build of the baseline decoding both runs' encodings; the final set on a run of its own, once. The counters count the whole run, whichever partition a set judges. Tones: no P25 or rate-33 tone vector's decode changes, every one hashed in both runs (the speech counters do not count the tone vectors).",
+    "partition": "tones",
+    "checks": [
+      {
+        "mode": [
+          "p25",
+          "r33"
+        ],
+        "metric": "tone.pcm_changed_vectors",
+        "rule": "changed_names",
+        "value": []
+      }
+    ]
+  },
+  "dstar-late-pulse-final": {
+    "description": "D-STAR's late pulses (issue #231; docs/dvsi-parity.md, \"D-STAR and P25: the pulsed state\", clauses 9 to 11, and \"D-STAR lost frames\"), in D-STAR's rendering alone: a pulse of the pulsed state plays on past its interval through the pulsed bands of the model at the point it crosses, under that model's falling crossfade (the last frame's mid-frame pulse through the last frame's own model where the stored slot says it emitted, the last frame's own model's pulse past sample 80 through the mid-frame model); a frame with no code of its own at the pitch of b0 34 or b0 120 (by bit pattern; a follower at any other pitch keeps its mid-frame model as before) after a frame whose own model has a pulsed band, with no voiced band at mid-frame or in its own model and no mark that puts another model at mid-frame, gives its mid-frame model the channel pairs of the last own pattern (channel k where k and k + 1 are pulsed, channel 7 never); and a lost frame's repeat (repeat count 1 to 3) of a code that is not one whose own pattern alone pulses gives its mid-frame model the code's own pattern, every pulsed model emitting, each pulse through the next model alone, rising. The evidence is an AMBE-3000R's decodes of constructed streams and DVSI's vectors; these sets judge DVSI's vectors. Measured before they were declared: a scratch build of the same rules, but with the follower's pair channels at every pitch (environment switches, outside the repository) against the baseline, scored in one combined run of the development, validation, tones and channel partitions at joint lags: D-STAR's distance from DVSI's decode -0.023 dB on the development vectors and -0.022 dB on the validation ones (24 of the 25 lower, dam10 unchanged), envelope correlation up; P25's and rate 33's decodes unchanged. The held-out partition (irstia and mark) is not unseen: before these sets were declared, the studies behind the change decoded both files and computed whole-record correlations and per-pair levels and residuals on them before their rows were filtered out (the correlations were printed), counted their changed frames, and the search that found the tails selected one of its frames, whose levels and residual one aggregate figure of a reproduction disclosed. Its scoreboard has not been run: dstar-late-pulse-final is scored once, on the reviewed head, and can show no more than that prior exposure allows. The baseline is origin/main (ae52647). How the sets are scored: the development, validation, tones and channel partitions in one combined run (both runs aligning freely first, then at their joint lags), the baseline's tools and the candidate's separate builds, one build of the baseline decoding both runs' encodings; the final set on a run of its own, once. The counters count the whole run, whichever partition a set judges. Final (irstia and mark), scored once on a run of its own on the reviewed head, its checks those of the development set.",
+    "partition": "final",
+    "checks": [
+      {
+        "mode": "dstar",
+        "metric": "vs_dvsi.lsd_db",
+        "rule": "no_increase",
+        "value": 0.0,
+        "every_vector": true
+      },
+      {
+        "mode": "dstar",
+        "metric": "vs_dvsi.env_corr",
+        "rule": "no_decrease",
+        "value": 0.0,
+        "every_vector": true
+      },
+      {
+        "mode": [
+          "p25",
+          "r33"
+        ],
+        "metric": "speech.pcm_changed_vectors",
+        "rule": "max",
+        "value": 0
+      },
+      {
+        "mode": [
+          "dstar",
+          "p25",
+          "r33"
+        ],
+        "metric": "encoder.rows_changed_vectors",
+        "rule": "max",
+        "value": 0
+      },
+      {
+        "mode": [
+          "dstar",
+          "p25",
+          "r33"
+        ],
+        "metric": "encoder.rows_unhashed_vectors",
+        "rule": "max",
+        "value": 0
+      }
+    ]
+  },
+  "dstar-smoothing-voicing-development": {
+    "description": "D-STAR's adaptive smoothing voices no band (issue #240; docs/dvsi-parity.md, \"Rate 33 and D-STAR: adaptive smoothing voices no band\"): in D-STAR's rendering the smoothing of TIA-102.BABA eqs 111-116 keeps its energy, amplitude threshold and scaling and leaves the voicing of the model it is handed as it is, as rate 33's does since #238 (eqs 112-113 voice no band); and a tone continues the last voiced frame's pulse train only when the decoded and the synthesized model hold one voicing word at every harmonic. The evidence is DVSI's DTX and channel-error vectors; these sets judge DVSI's vectors. Measured before they were declared, with a scratch build of the same rule (an environment switch, outside the repository) against the baseline, outside the scoreboard: decoded full length, D-STAR's dtx variants (clean_dtx, dam_dtx, noisy_dtx) and six channel-error vectors (dam_e1_hd, dam_e2_hd, dam_e5_hd, dam_e10_hd, dam_e5_sd, dam_e10_sd) change, every other D-STAR vector of the three directories but the final two decoding byte for byte as before; on the frames that change the residual against DVSI's decode at lag 0 falls on all nine, pooled from 1.577 to 0.464 of DVSI's energy there. The held-out partition (irstia and mark) is not unseen: before these sets were declared, the study behind the change decoded both files under the baseline and the scratch build, searched their lag, computed their whole-file SNR against DVSI's decode (equal in both) and counted their changed frames (none). Its scoreboard has not been run: dstar-smoothing-voicing-final is scored once, on the reviewed head, and can show no more than that prior exposure allows. The baseline is origin/main (5bf8290). How the sets are scored: the development, validation, tones and channel partitions in one combined run (both runs aligning freely first, then at their joint lags), the baseline's tools and the candidate's separate builds, one build of the baseline decoding both runs' encodings; the final set on a run of its own, once. The counters count the whole run, whichever partition a set judges. Development: no D-STAR, P25 or rate-33 speech decode changes and no encoder row of the three modes changes, every encoding of the speech vectors hashed in both runs (the tone vectors' encodings are not hashed).",
+    "partition": "development",
+    "checks": [
+      {
+        "mode": [
+          "dstar",
+          "p25",
+          "r33"
+        ],
+        "metric": "speech.pcm_changed_vectors",
+        "rule": "max",
+        "value": 0
+      },
+      {
+        "mode": [
+          "dstar",
+          "p25",
+          "r33"
+        ],
+        "metric": "encoder.rows_changed_vectors",
+        "rule": "max",
+        "value": 0
+      },
+      {
+        "mode": [
+          "dstar",
+          "p25",
+          "r33"
+        ],
+        "metric": "encoder.rows_unhashed_vectors",
+        "rule": "max",
+        "value": 0
+      }
+    ]
+  },
+  "dstar-smoothing-voicing-validation": {
+    "description": "D-STAR's adaptive smoothing voices no band (issue #240; docs/dvsi-parity.md, \"Rate 33 and D-STAR: adaptive smoothing voices no band\"): in D-STAR's rendering the smoothing of TIA-102.BABA eqs 111-116 keeps its energy, amplitude threshold and scaling and leaves the voicing of the model it is handed as it is, as rate 33's does since #238 (eqs 112-113 voice no band); and a tone continues the last voiced frame's pulse train only when the decoded and the synthesized model hold one voicing word at every harmonic. The evidence is DVSI's DTX and channel-error vectors; these sets judge DVSI's vectors. Measured before they were declared, with a scratch build of the same rule (an environment switch, outside the repository) against the baseline, outside the scoreboard: decoded full length, D-STAR's dtx variants (clean_dtx, dam_dtx, noisy_dtx) and six channel-error vectors (dam_e1_hd, dam_e2_hd, dam_e5_hd, dam_e10_hd, dam_e5_sd, dam_e10_sd) change, every other D-STAR vector of the three directories but the final two decoding byte for byte as before; on the frames that change the residual against DVSI's decode at lag 0 falls on all nine, pooled from 1.577 to 0.464 of DVSI's energy there. The held-out partition (irstia and mark) is not unseen: before these sets were declared, the study behind the change decoded both files under the baseline and the scratch build, searched their lag, computed their whole-file SNR against DVSI's decode (equal in both) and counted their changed frames (none). Its scoreboard has not been run: dstar-smoothing-voicing-final is scored once, on the reviewed head, and can show no more than that prior exposure allows. The baseline is origin/main (5bf8290). How the sets are scored: the development, validation, tones and channel partitions in one combined run (both runs aligning freely first, then at their joint lags), the baseline's tools and the candidate's separate builds, one build of the baseline decoding both runs' encodings; the final set on a run of its own, once. The counters count the whole run, whichever partition a set judges. Validation: as the development set.",
+    "partition": "validation",
+    "checks": [
+      {
+        "mode": [
+          "dstar",
+          "p25",
+          "r33"
+        ],
+        "metric": "speech.pcm_changed_vectors",
+        "rule": "max",
+        "value": 0
+      },
+      {
+        "mode": [
+          "dstar",
+          "p25",
+          "r33"
+        ],
+        "metric": "encoder.rows_changed_vectors",
+        "rule": "max",
+        "value": 0
+      },
+      {
+        "mode": [
+          "dstar",
+          "p25",
+          "r33"
+        ],
+        "metric": "encoder.rows_unhashed_vectors",
+        "rule": "max",
+        "value": 0
+      }
+    ]
+  },
+  "dstar-smoothing-voicing-tones": {
+    "description": "D-STAR's adaptive smoothing voices no band (issue #240; docs/dvsi-parity.md, \"Rate 33 and D-STAR: adaptive smoothing voices no band\"): in D-STAR's rendering the smoothing of TIA-102.BABA eqs 111-116 keeps its energy, amplitude threshold and scaling and leaves the voicing of the model it is handed as it is, as rate 33's does since #238 (eqs 112-113 voice no band); and a tone continues the last voiced frame's pulse train only when the decoded and the synthesized model hold one voicing word at every harmonic. The evidence is DVSI's DTX and channel-error vectors; these sets judge DVSI's vectors. Measured before they were declared, with a scratch build of the same rule (an environment switch, outside the repository) against the baseline, outside the scoreboard: decoded full length, D-STAR's dtx variants (clean_dtx, dam_dtx, noisy_dtx) and six channel-error vectors (dam_e1_hd, dam_e2_hd, dam_e5_hd, dam_e10_hd, dam_e5_sd, dam_e10_sd) change, every other D-STAR vector of the three directories but the final two decoding byte for byte as before; on the frames that change the residual against DVSI's decode at lag 0 falls on all nine, pooled from 1.577 to 0.464 of DVSI's energy there. The held-out partition (irstia and mark) is not unseen: before these sets were declared, the study behind the change decoded both files under the baseline and the scratch build, searched their lag, computed their whole-file SNR against DVSI's decode (equal in both) and counted their changed frames (none). Its scoreboard has not been run: dstar-smoothing-voicing-final is scored once, on the reviewed head, and can show no more than that prior exposure allows. The baseline is origin/main (5bf8290). How the sets are scored: the development, validation, tones and channel partitions in one combined run (both runs aligning freely first, then at their joint lags), the baseline's tools and the candidate's separate builds, one build of the baseline decoding both runs' encodings; the final set on a run of its own, once. The counters count the whole run, whichever partition a set judges. Tones: no D-STAR, P25 or rate-33 tone vector's decode changes, every one hashed in both runs (the speech counters do not count the tone vectors).",
+    "partition": "tones",
+    "checks": [
+      {
+        "mode": [
+          "dstar",
+          "p25",
+          "r33"
+        ],
+        "metric": "tone.pcm_changed_vectors",
+        "rule": "changed_names",
+        "value": []
+      }
+    ]
+  },
+  "dstar-smoothing-voicing-channel": {
+    "description": "D-STAR's adaptive smoothing voices no band (issue #240; docs/dvsi-parity.md, \"Rate 33 and D-STAR: adaptive smoothing voices no band\"): in D-STAR's rendering the smoothing of TIA-102.BABA eqs 111-116 keeps its energy, amplitude threshold and scaling and leaves the voicing of the model it is handed as it is, as rate 33's does since #238 (eqs 112-113 voice no band); and a tone continues the last voiced frame's pulse train only when the decoded and the synthesized model hold one voicing word at every harmonic. The evidence is DVSI's DTX and channel-error vectors; these sets judge DVSI's vectors. Measured before they were declared, with a scratch build of the same rule (an environment switch, outside the repository) against the baseline, outside the scoreboard: decoded full length, D-STAR's dtx variants (clean_dtx, dam_dtx, noisy_dtx) and six channel-error vectors (dam_e1_hd, dam_e2_hd, dam_e5_hd, dam_e10_hd, dam_e5_sd, dam_e10_sd) change, every other D-STAR vector of the three directories but the final two decoding byte for byte as before; on the frames that change the residual against DVSI's decode at lag 0 falls on all nine, pooled from 1.577 to 0.464 of DVSI's energy there. The held-out partition (irstia and mark) is not unseen: before these sets were declared, the study behind the change decoded both files under the baseline and the scratch build, searched their lag, computed their whole-file SNR against DVSI's decode (equal in both) and counted their changed frames (none). Its scoreboard has not been run: dstar-smoothing-voicing-final is scored once, on the reviewed head, and can show no more than that prior exposure allows. The baseline is origin/main (5bf8290). How the sets are scored: the development, validation, tones and channel partitions in one combined run (both runs aligning freely first, then at their joint lags), the baseline's tools and the candidate's separate builds, one build of the baseline decoding both runs' encodings; the final set on a run of its own, once. The counters count the whole run, whichever partition a set judges. Channel: D-STAR's decode changes on exactly dam_e1_hd, dam_e2_hd, dam_e5_hd, dam_e10_hd, dam_e5_sd and dam_e10_sd, and no mute decision changes on any (the voicing moves no error state); the agreement of D-STAR's mute decisions with DVSI's no lower with hard and with soft decisions, and the log-spectral distance from DVSI's decode no higher on any vector of either set, each measured on all four vectors of its set in both runs. That distance is the scoreboard's channel_lsd(): per vector, the mean over the frames that are loud in DVSI's clean decode (RMS 300 or more), that DVSI does not mute, that both runs measure, with no frame at or next to them that either run mutes (after alignment, whatever its level) and none there that is loud and DVSI mutes (DVSI's decode of the errored bits more than 30 dB under its clean decode); those frames must be at least a tenth of the loud frames DVSI leaves unmuted. No P25 or rate-33 channel decode changes, every one hashed in both runs.",
+    "partition": "channel",
+    "checks": [
+      {
+        "mode": "dstar",
+        "metric": "channel.pcm_changed_vectors",
+        "rule": "changed_names",
+        "value": [
+          "dam_e10_hd",
+          "dam_e10_sd",
+          "dam_e1_hd",
+          "dam_e2_hd",
+          "dam_e5_hd",
+          "dam_e5_sd"
+        ]
+      },
+      {
+        "mode": "dstar",
+        "metric": "channel.mute_changed_vectors",
+        "rule": "changed_names",
+        "value": []
+      },
+      {
+        "mode": "dstar",
+        "metric": "channel.hd.mute_agreement",
+        "rule": "no_decrease",
+        "value": 0.0,
+        "require_vectors": [
+          "dam_e1_hd",
+          "dam_e2_hd",
+          "dam_e5_hd",
+          "dam_e10_hd"
+        ]
+      },
+      {
+        "mode": "dstar",
+        "metric": "channel.sd.mute_agreement",
+        "rule": "no_decrease",
+        "value": 0.0,
+        "require_vectors": [
+          "dam_e1_sd",
+          "dam_e2_sd",
+          "dam_e5_sd",
+          "dam_e10_sd"
+        ]
+      },
+      {
+        "mode": "dstar",
+        "metric": "channel.hd.lsd_common_db",
+        "rule": "all_no_increase",
+        "value": 0.0,
+        "min_coverage": 0.1,
+        "require_vectors": [
+          "dam_e1_hd",
+          "dam_e2_hd",
+          "dam_e5_hd",
+          "dam_e10_hd"
+        ]
+      },
+      {
+        "mode": "dstar",
+        "metric": "channel.sd.lsd_common_db",
+        "rule": "all_no_increase",
+        "value": 0.0,
+        "min_coverage": 0.1,
+        "require_vectors": [
+          "dam_e1_sd",
+          "dam_e2_sd",
+          "dam_e5_sd",
+          "dam_e10_sd"
+        ]
+      },
+      {
+        "mode": [
+          "p25",
+          "r33"
+        ],
+        "metric": "channel.pcm_changed_vectors",
+        "rule": "changed_names",
+        "value": []
+      }
+    ]
+  },
+  "dstar-smoothing-voicing-final": {
+    "description": "D-STAR's adaptive smoothing voices no band (issue #240; docs/dvsi-parity.md, \"Rate 33 and D-STAR: adaptive smoothing voices no band\"): in D-STAR's rendering the smoothing of TIA-102.BABA eqs 111-116 keeps its energy, amplitude threshold and scaling and leaves the voicing of the model it is handed as it is, as rate 33's does since #238 (eqs 112-113 voice no band); and a tone continues the last voiced frame's pulse train only when the decoded and the synthesized model hold one voicing word at every harmonic. The evidence is DVSI's DTX and channel-error vectors; these sets judge DVSI's vectors. Measured before they were declared, with a scratch build of the same rule (an environment switch, outside the repository) against the baseline, outside the scoreboard: decoded full length, D-STAR's dtx variants (clean_dtx, dam_dtx, noisy_dtx) and six channel-error vectors (dam_e1_hd, dam_e2_hd, dam_e5_hd, dam_e10_hd, dam_e5_sd, dam_e10_sd) change, every other D-STAR vector of the three directories but the final two decoding byte for byte as before; on the frames that change the residual against DVSI's decode at lag 0 falls on all nine, pooled from 1.577 to 0.464 of DVSI's energy there. The held-out partition (irstia and mark) is not unseen: before these sets were declared, the study behind the change decoded both files under the baseline and the scratch build, searched their lag, computed their whole-file SNR against DVSI's decode (equal in both) and counted their changed frames (none). Its scoreboard has not been run: dstar-smoothing-voicing-final is scored once, on the reviewed head, and can show no more than that prior exposure allows. The baseline is origin/main (5bf8290). How the sets are scored: the development, validation, tones and channel partitions in one combined run (both runs aligning freely first, then at their joint lags), the baseline's tools and the candidate's separate builds, one build of the baseline decoding both runs' encodings; the final set on a run of its own, once. The counters count the whole run, whichever partition a set judges. Final (irstia and mark), scored once on a run of its own on the reviewed head, its checks those of the development set.",
+    "partition": "final",
+    "checks": [
+      {
+        "mode": [
+          "dstar",
+          "p25",
+          "r33"
+        ],
+        "metric": "speech.pcm_changed_vectors",
+        "rule": "max",
+        "value": 0
+      },
+      {
+        "mode": [
+          "dstar",
+          "p25",
+          "r33"
+        ],
+        "metric": "encoder.rows_changed_vectors",
+        "rule": "max",
+        "value": 0
+      },
+      {
+        "mode": [
+          "dstar",
+          "p25",
+          "r33"
+        ],
+        "metric": "encoder.rows_unhashed_vectors",
+        "rule": "max",
+        "value": 0
+      }
+    ]
+  },
+  "dstar-tone-exit-development": {
+    "description": "The first D-STAR voice frame after a tone continues the tone's pulse train, as DVSI's decoder plays it: its train starts at the phase of the tone's fundamental in the oscillators the fading tail plays, at the tone's rate, after the octave step of its first interval against the mid-frame pitch, and glides to the mid-frame pitch over that interval; halving there, and doubling on the way into a tone, only with the voice's pitch under 250 Hz (docs/dvsi-parity.md, \"D-STAR tone transitions\"; issue #218). Every other frame renders as before: an exit the rule refuses (a held tone not heard, a repeat or the frame after one, aliased states, no voiced band, a b0 124 frame, a frame the error level mutes, every harmonic number even, a dual tone's components disagreeing, a last model the mid-frame rule does not recognise, a word with bit 24 set: a held history of 32 or more harmonics or a P25 tone word; the decoder's reset model and a b0 124 frame's model are recognised, the mid-frame pitch the voice's own), every tone frame but those after an exit the rule serves (their entry continues the train the exit left) and those whose entry the 250 Hz limit moves (on DVSI's vectors none: it acts on none of the 29 entries after a heard voiced frame), and P25 and rate 33 entirely. Also in the change set and expected to move no scored decode: a rate-33 frame ends a held D-STAR tone in prev_mp where D-STAR's own test takes the word for a held tone and bit 24, the flag of P25's tone words, is clear (a held prediction history and the error level's mute stay, and every other word, P25's tone words among them), the staged decodes and the encoders return models with no held tone, and every tone index starts from fixed oscillator words (equal to the float start under round-to-nearest in every build measured). Measured before these sets were declared, with a scratch build of the same rule (an environment switch, outside the repository) and the implementation against the baseline, outside the scoreboard: decoded full length, 5 of the 108 D-STAR bit files change (alltone, dtmf, dtmf180 and dtmf60 of the tones partition, and xfer, which no partition holds), every other D-STAR file, and every rate-33 and P25 file in five builds, decoding byte for byte as before, every mute decision as before; over the 40 voiced exits of DVSI's vectors the residual against DVSI's decode at lag 0 falls from 0.637 to 0.052 of DVSI's energy (31 better, none worse, 9 left as they were), and of the 1,228 tone entries four change, each the entry of a tone after an earlier exit the rule serves (the 250 Hz limit moves none of them), and each comes closer. The held-out recordings irstia and mark hold no tone; the study decoded them only to check that their decodes are unchanged, and the final set predicts no change. The baseline is origin/main (6664f37). How the sets are scored: the development, validation, tones and channel sets in one combined run of those four partitions (both runs aligning freely first, then at their joint lags), the baseline's tools and the candidate's separate builds, one build of the baseline decoding both runs' encodings; the final set on a run of its own, once, on the head the review passed. The counters count the whole run, whichever partition a set judges. Development: no speech decode and no encoder row of the three modes changes, and every speech vector's encoding is hashed in both runs (the counters over the run).",
+    "partition": "development",
+    "checks": [
+      {
+        "mode": [
+          "dstar",
+          "p25",
+          "r33"
+        ],
+        "metric": "speech.pcm_changed_vectors",
+        "rule": "max",
+        "value": 0
+      },
+      {
+        "mode": [
+          "dstar",
+          "p25",
+          "r33"
+        ],
+        "metric": "encoder.rows_changed_vectors",
+        "rule": "max",
+        "value": 0
+      },
+      {
+        "mode": [
+          "dstar",
+          "p25",
+          "r33"
+        ],
+        "metric": "encoder.rows_unhashed_vectors",
+        "rule": "max",
+        "value": 0
+      }
+    ]
+  },
+  "dstar-tone-exit-validation": {
+    "description": "The first D-STAR voice frame after a tone continues the tone's pulse train, as DVSI's decoder plays it: its train starts at the phase of the tone's fundamental in the oscillators the fading tail plays, at the tone's rate, after the octave step of its first interval against the mid-frame pitch, and glides to the mid-frame pitch over that interval; halving there, and doubling on the way into a tone, only with the voice's pitch under 250 Hz (docs/dvsi-parity.md, \"D-STAR tone transitions\"; issue #218). Every other frame renders as before: an exit the rule refuses (a held tone not heard, a repeat or the frame after one, aliased states, no voiced band, a b0 124 frame, a frame the error level mutes, every harmonic number even, a dual tone's components disagreeing, a last model the mid-frame rule does not recognise, a word with bit 24 set: a held history of 32 or more harmonics or a P25 tone word; the decoder's reset model and a b0 124 frame's model are recognised, the mid-frame pitch the voice's own), every tone frame but those after an exit the rule serves (their entry continues the train the exit left) and those whose entry the 250 Hz limit moves (on DVSI's vectors none: it acts on none of the 29 entries after a heard voiced frame), and P25 and rate 33 entirely. Also in the change set and expected to move no scored decode: a rate-33 frame ends a held D-STAR tone in prev_mp where D-STAR's own test takes the word for a held tone and bit 24, the flag of P25's tone words, is clear (a held prediction history and the error level's mute stay, and every other word, P25's tone words among them), the staged decodes and the encoders return models with no held tone, and every tone index starts from fixed oscillator words (equal to the float start under round-to-nearest in every build measured). Measured before these sets were declared, with a scratch build of the same rule (an environment switch, outside the repository) and the implementation against the baseline, outside the scoreboard: decoded full length, 5 of the 108 D-STAR bit files change (alltone, dtmf, dtmf180 and dtmf60 of the tones partition, and xfer, which no partition holds), every other D-STAR file, and every rate-33 and P25 file in five builds, decoding byte for byte as before, every mute decision as before; over the 40 voiced exits of DVSI's vectors the residual against DVSI's decode at lag 0 falls from 0.637 to 0.052 of DVSI's energy (31 better, none worse, 9 left as they were), and of the 1,228 tone entries four change, each the entry of a tone after an earlier exit the rule serves (the 250 Hz limit moves none of them), and each comes closer. The held-out recordings irstia and mark hold no tone; the study decoded them only to check that their decodes are unchanged, and the final set predicts no change. The baseline is origin/main (6664f37). How the sets are scored: the development, validation, tones and channel sets in one combined run of those four partitions (both runs aligning freely first, then at their joint lags), the baseline's tools and the candidate's separate builds, one build of the baseline decoding both runs' encodings; the final set on a run of its own, once, on the head the review passed. The counters count the whole run, whichever partition a set judges. Validation: no speech decode and no encoder row of the three modes changes, and every speech vector's encoding is hashed in both runs.",
+    "partition": "validation",
+    "checks": [
+      {
+        "mode": [
+          "dstar",
+          "p25",
+          "r33"
+        ],
+        "metric": "speech.pcm_changed_vectors",
+        "rule": "max",
+        "value": 0
+      },
+      {
+        "mode": [
+          "dstar",
+          "p25",
+          "r33"
+        ],
+        "metric": "encoder.rows_changed_vectors",
+        "rule": "max",
+        "value": 0
+      },
+      {
+        "mode": [
+          "dstar",
+          "p25",
+          "r33"
+        ],
+        "metric": "encoder.rows_unhashed_vectors",
+        "rule": "max",
+        "value": 0
+      }
+    ]
+  },
+  "dstar-tone-exit-tones": {
+    "description": "The first D-STAR voice frame after a tone continues the tone's pulse train, as DVSI's decoder plays it: its train starts at the phase of the tone's fundamental in the oscillators the fading tail plays, at the tone's rate, after the octave step of its first interval against the mid-frame pitch, and glides to the mid-frame pitch over that interval; halving there, and doubling on the way into a tone, only with the voice's pitch under 250 Hz (docs/dvsi-parity.md, \"D-STAR tone transitions\"; issue #218). Every other frame renders as before: an exit the rule refuses (a held tone not heard, a repeat or the frame after one, aliased states, no voiced band, a b0 124 frame, a frame the error level mutes, every harmonic number even, a dual tone's components disagreeing, a last model the mid-frame rule does not recognise, a word with bit 24 set: a held history of 32 or more harmonics or a P25 tone word; the decoder's reset model and a b0 124 frame's model are recognised, the mid-frame pitch the voice's own), every tone frame but those after an exit the rule serves (their entry continues the train the exit left) and those whose entry the 250 Hz limit moves (on DVSI's vectors none: it acts on none of the 29 entries after a heard voiced frame), and P25 and rate 33 entirely. Also in the change set and expected to move no scored decode: a rate-33 frame ends a held D-STAR tone in prev_mp where D-STAR's own test takes the word for a held tone and bit 24, the flag of P25's tone words, is clear (a held prediction history and the error level's mute stay, and every other word, P25's tone words among them), the staged decodes and the encoders return models with no held tone, and every tone index starts from fixed oscillator words (equal to the float start under round-to-nearest in every build measured). Measured before these sets were declared, with a scratch build of the same rule (an environment switch, outside the repository) and the implementation against the baseline, outside the scoreboard: decoded full length, 5 of the 108 D-STAR bit files change (alltone, dtmf, dtmf180 and dtmf60 of the tones partition, and xfer, which no partition holds), every other D-STAR file, and every rate-33 and P25 file in five builds, decoding byte for byte as before, every mute decision as before; over the 40 voiced exits of DVSI's vectors the residual against DVSI's decode at lag 0 falls from 0.637 to 0.052 of DVSI's energy (31 better, none worse, 9 left as they were), and of the 1,228 tone entries four change, each the entry of a tone after an earlier exit the rule serves (the 250 Hz limit moves none of them), and each comes closer. The held-out recordings irstia and mark hold no tone; the study decoded them only to check that their decodes are unchanged, and the final set predicts no change. The baseline is origin/main (6664f37). How the sets are scored: the development, validation, tones and channel sets in one combined run of those four partitions (both runs aligning freely first, then at their joint lags), the baseline's tools and the candidate's separate builds, one build of the baseline decoding both runs' encodings; the final set on a run of its own, once, on the head the review passed. The counters count the whole run, whichever partition a set judges. Tones: the D-STAR tone decodes that change are exactly alltone, dtmf, dtmf180 and dtmf60, every other tone decode of the three modes keeps its hash; no D-STAR tone vector's level, frequency or balance error grows (the balance by at most 1e-4 dB), the level error moves by at most 0.05 dB and the frequency error by at most 0.0005 on any vector; the detector's agreement and wrong-tone fraction and every encoder tone figure stay as they were, and rate 33's tone levels too; each on the vectors the baseline measures it on.",
+    "partition": "tones",
+    "checks": [
+      {
+        "mode": "dstar",
+        "metric": "tone.pcm_changed_vectors",
+        "rule": "changed_names",
+        "value": [
+          "alltone",
+          "dtmf",
+          "dtmf180",
+          "dtmf60"
+        ]
+      },
+      {
+        "mode": [
+          "p25",
+          "r33"
+        ],
+        "metric": "tone.pcm_changed_vectors",
+        "rule": "changed_names",
+        "value": []
+      },
+      {
+        "mode": "dstar",
+        "metric": "tone.level_abs_error_db",
+        "rule": "all_no_increase",
+        "value": 0.0,
+        "require_vectors": [
+          "alert",
+          "alltone",
+          "cp0",
+          "cp2",
+          "cp31",
+          "dtmf",
+          "dtmf100",
+          "dtmf15n",
+          "dtmf15p",
+          "dtmf180",
+          "dtmf25",
+          "dtmf4",
+          "dtmf4r",
+          "dtmf50",
+          "dtmf60",
+          "dtmf8",
+          "dtmf8r",
+          "dtone_1",
+          "dtone_10",
+          "dtone_11",
+          "dtone_12",
+          "dtone_13",
+          "dtone_14",
+          "dtone_15",
+          "dtone_16",
+          "dtone_2",
+          "dtone_3",
+          "dtone_4",
+          "dtone_5",
+          "dtone_6",
+          "dtone_7",
+          "dtone_8",
+          "dtone_9",
+          "knox_1",
+          "knox_10",
+          "knox_11",
+          "knox_12",
+          "knox_13",
+          "knox_15",
+          "knox_16",
+          "knox_4",
+          "knox_6",
+          "knox_8",
+          "knox_9"
+        ]
+      },
+      {
+        "mode": "dstar",
+        "metric": "tone.level_abs_error_db",
+        "rule": "abs_delta_max",
+        "value": 0.05,
+        "worst": 0.05,
+        "require_vectors": [
+          "alert",
+          "alltone",
+          "cp0",
+          "cp2",
+          "cp31",
+          "dtmf",
+          "dtmf100",
+          "dtmf15n",
+          "dtmf15p",
+          "dtmf180",
+          "dtmf25",
+          "dtmf4",
+          "dtmf4r",
+          "dtmf50",
+          "dtmf60",
+          "dtmf8",
+          "dtmf8r",
+          "dtone_1",
+          "dtone_10",
+          "dtone_11",
+          "dtone_12",
+          "dtone_13",
+          "dtone_14",
+          "dtone_15",
+          "dtone_16",
+          "dtone_2",
+          "dtone_3",
+          "dtone_4",
+          "dtone_5",
+          "dtone_6",
+          "dtone_7",
+          "dtone_8",
+          "dtone_9",
+          "knox_1",
+          "knox_10",
+          "knox_11",
+          "knox_12",
+          "knox_13",
+          "knox_15",
+          "knox_16",
+          "knox_4",
+          "knox_6",
+          "knox_8",
+          "knox_9"
+        ]
+      },
+      {
+        "mode": "dstar",
+        "metric": "tone.freq_rel_error",
+        "rule": "all_no_increase",
+        "value": 0.0,
+        "require_vectors": [
+          "alert",
+          "alltone",
+          "cp0",
+          "cp2",
+          "cp31",
+          "dtmf",
+          "dtmf100",
+          "dtmf15n",
+          "dtmf15p",
+          "dtmf180",
+          "dtmf25",
+          "dtmf4",
+          "dtmf4r",
+          "dtmf50",
+          "dtmf60",
+          "dtmf8",
+          "dtmf8r",
+          "dtone_1",
+          "dtone_10",
+          "dtone_11",
+          "dtone_12",
+          "dtone_13",
+          "dtone_14",
+          "dtone_15",
+          "dtone_16",
+          "dtone_2",
+          "dtone_3",
+          "dtone_4",
+          "dtone_5",
+          "dtone_6",
+          "dtone_7",
+          "dtone_8",
+          "dtone_9",
+          "knox_1",
+          "knox_10",
+          "knox_11",
+          "knox_12",
+          "knox_13",
+          "knox_15",
+          "knox_16",
+          "knox_4",
+          "knox_6",
+          "knox_8",
+          "knox_9"
+        ]
+      },
+      {
+        "mode": "dstar",
+        "metric": "tone.freq_rel_error",
+        "rule": "abs_delta_max",
+        "value": 0.0005,
+        "worst": 0.0005,
+        "require_vectors": [
+          "alert",
+          "alltone",
+          "cp0",
+          "cp2",
+          "cp31",
+          "dtmf",
+          "dtmf100",
+          "dtmf15n",
+          "dtmf15p",
+          "dtmf180",
+          "dtmf25",
+          "dtmf4",
+          "dtmf4r",
+          "dtmf50",
+          "dtmf60",
+          "dtmf8",
+          "dtmf8r",
+          "dtone_1",
+          "dtone_10",
+          "dtone_11",
+          "dtone_12",
+          "dtone_13",
+          "dtone_14",
+          "dtone_15",
+          "dtone_16",
+          "dtone_2",
+          "dtone_3",
+          "dtone_4",
+          "dtone_5",
+          "dtone_6",
+          "dtone_7",
+          "dtone_8",
+          "dtone_9",
+          "knox_1",
+          "knox_10",
+          "knox_11",
+          "knox_12",
+          "knox_13",
+          "knox_15",
+          "knox_16",
+          "knox_4",
+          "knox_6",
+          "knox_8",
+          "knox_9"
+        ]
+      },
+      {
+        "mode": "dstar",
+        "metric": "tone.balance_abs_error_db",
+        "rule": "all_no_increase",
+        "value": 0.0001,
+        "require_vectors": [
+          "alltone",
+          "cp0",
+          "cp2",
+          "cp31",
+          "dtmf",
+          "dtmf100",
+          "dtmf15n",
+          "dtmf15p",
+          "dtmf180",
+          "dtmf25",
+          "dtmf4",
+          "dtmf4r",
+          "dtmf50",
+          "dtmf60",
+          "dtmf8",
+          "dtmf8r",
+          "dtone_1",
+          "dtone_10",
+          "dtone_11",
+          "dtone_12",
+          "dtone_13",
+          "dtone_14",
+          "dtone_15",
+          "dtone_16",
+          "dtone_2",
+          "dtone_3",
+          "dtone_4",
+          "dtone_5",
+          "dtone_6",
+          "dtone_7",
+          "dtone_8",
+          "dtone_9",
+          "knox_1",
+          "knox_10",
+          "knox_11",
+          "knox_12",
+          "knox_13",
+          "knox_15",
+          "knox_16",
+          "knox_4",
+          "knox_6",
+          "knox_8",
+          "knox_9"
+        ]
+      },
+      {
+        "mode": [
+          "dstar",
+          "r33"
+        ],
+        "metric": "tone.detector_agreement",
+        "rule": "abs_delta_max",
+        "value": 0.0,
+        "worst": 0.0,
+        "every_vector": true
+      },
+      {
+        "mode": "dstar",
+        "metric": "tone.wrong_tone_fraction",
+        "rule": "abs_delta_max",
+        "value": 0.0,
+        "worst": 0.0,
+        "require_vectors": [
+          "alert",
+          "alltone",
+          "cp0",
+          "cp2",
+          "cp31",
+          "dtmf",
+          "dtmf100",
+          "dtmf15n",
+          "dtmf15p",
+          "dtmf180",
+          "dtmf25",
+          "dtmf4",
+          "dtmf4r",
+          "dtmf50",
+          "dtmf60",
+          "dtmf8",
+          "dtmf8r",
+          "dtone_1",
+          "dtone_10",
+          "dtone_11",
+          "dtone_12",
+          "dtone_13",
+          "dtone_14",
+          "dtone_15",
+          "dtone_16",
+          "dtone_2",
+          "dtone_3",
+          "dtone_4",
+          "dtone_5",
+          "dtone_6",
+          "dtone_7",
+          "dtone_8",
+          "dtone_9",
+          "knox_1",
+          "knox_10",
+          "knox_11",
+          "knox_12",
+          "knox_13",
+          "knox_15",
+          "knox_16",
+          "knox_4",
+          "knox_6",
+          "knox_8",
+          "knox_9"
+        ]
+      },
+      {
+        "mode": "r33",
+        "metric": "tone.wrong_tone_fraction",
+        "rule": "abs_delta_max",
+        "value": 0.0,
+        "worst": 0.0,
+        "require_vectors": [
+          "alert",
+          "alltone",
+          "cp0",
+          "cp2",
+          "cp31",
+          "dtmf",
+          "dtmf100",
+          "dtmf15n",
+          "dtmf15p",
+          "dtmf180",
+          "dtmf25",
+          "dtmf4",
+          "dtmf4r",
+          "dtmf50",
+          "dtmf60",
+          "dtmf8",
+          "dtmf8r",
+          "dtone_1",
+          "dtone_10",
+          "dtone_11",
+          "dtone_12",
+          "dtone_13",
+          "dtone_14",
+          "dtone_15",
+          "dtone_16",
+          "dtone_2",
+          "dtone_3",
+          "dtone_4",
+          "dtone_5",
+          "dtone_6",
+          "dtone_7",
+          "dtone_8",
+          "dtone_9",
+          "knox_1",
+          "knox_10",
+          "knox_11",
+          "knox_12",
+          "knox_13",
+          "knox_14",
+          "knox_15",
+          "knox_16",
+          "knox_2",
+          "knox_3",
+          "knox_4",
+          "knox_5",
+          "knox_6",
+          "knox_7",
+          "knox_8",
+          "knox_9"
+        ]
+      },
+      {
+        "mode": "r33",
+        "metric": "tone.level_abs_error_db",
+        "rule": "abs_delta_max",
+        "value": 0.0,
+        "worst": 0.0,
+        "require_vectors": [
+          "alert",
+          "alltone",
+          "cp0",
+          "cp2",
+          "cp31",
+          "dtmf",
+          "dtmf100",
+          "dtmf15n",
+          "dtmf15p",
+          "dtmf180",
+          "dtmf25",
+          "dtmf4",
+          "dtmf4r",
+          "dtmf50",
+          "dtmf60",
+          "dtmf8",
+          "dtmf8r",
+          "dtone_1",
+          "dtone_10",
+          "dtone_11",
+          "dtone_12",
+          "dtone_13",
+          "dtone_14",
+          "dtone_15",
+          "dtone_16",
+          "dtone_2",
+          "dtone_3",
+          "dtone_4",
+          "dtone_5",
+          "dtone_6",
+          "dtone_7",
+          "dtone_8",
+          "dtone_9",
+          "knox_1",
+          "knox_10",
+          "knox_11",
+          "knox_12",
+          "knox_13",
+          "knox_14",
+          "knox_15",
+          "knox_16",
+          "knox_2",
+          "knox_3",
+          "knox_4",
+          "knox_5",
+          "knox_6",
+          "knox_7",
+          "knox_8",
+          "knox_9"
+        ]
+      },
+      {
+        "mode": "dstar",
+        "metric": "tone.encoder_agreement",
+        "rule": "abs_delta_max",
+        "value": 0.0,
+        "worst": 0.0,
+        "require_vectors": [
+          "alert",
+          "alltone",
+          "cp0",
+          "cp1",
+          "cp2",
+          "cp31",
+          "dtmf",
+          "dtmf100",
+          "dtmf15n",
+          "dtmf15p",
+          "dtmf180",
+          "dtmf25",
+          "dtmf4",
+          "dtmf4r",
+          "dtmf50",
+          "dtmf60",
+          "dtmf8",
+          "dtmf8r",
+          "dtmfvbad",
+          "dtone_1",
+          "dtone_10",
+          "dtone_11",
+          "dtone_12",
+          "dtone_13",
+          "dtone_14",
+          "dtone_15",
+          "dtone_16",
+          "dtone_2",
+          "dtone_3",
+          "dtone_4",
+          "dtone_5",
+          "dtone_6",
+          "dtone_7",
+          "dtone_8",
+          "dtone_9"
+        ]
+      },
+      {
+        "mode": "r33",
+        "metric": "tone.encoder_agreement",
+        "rule": "abs_delta_max",
+        "value": 0.0,
+        "worst": 0.0,
+        "require_vectors": [
+          "alert",
+          "alltone",
+          "cp0",
+          "cp1",
+          "cp2",
+          "cp31",
+          "dtmf",
+          "dtmf100",
+          "dtmf15n",
+          "dtmf15p",
+          "dtmf180",
+          "dtmf25",
+          "dtmf4",
+          "dtmf4r",
+          "dtmf50",
+          "dtmf60",
+          "dtmf8",
+          "dtmf8r",
+          "dtmfvbad",
+          "dtone_1",
+          "dtone_10",
+          "dtone_11",
+          "dtone_12",
+          "dtone_13",
+          "dtone_14",
+          "dtone_15",
+          "dtone_16",
+          "dtone_2",
+          "dtone_3",
+          "dtone_4",
+          "dtone_5",
+          "dtone_6",
+          "dtone_7",
+          "dtone_8",
+          "dtone_9",
+          "knox_1",
+          "knox_10",
+          "knox_11",
+          "knox_12",
+          "knox_13",
+          "knox_14",
+          "knox_15",
+          "knox_16",
+          "knox_2",
+          "knox_3",
+          "knox_4",
+          "knox_5",
+          "knox_6",
+          "knox_7",
+          "knox_8",
+          "knox_9"
+        ]
+      },
+      {
+        "mode": [
+          "dstar",
+          "r33"
+        ],
+        "metric": "tone.encoder_extra_rate",
+        "rule": "abs_delta_max",
+        "value": 0.0,
+        "worst": 0.0,
+        "every_vector": true
+      },
+      {
+        "mode": "r33",
+        "metric": "tone.encoder_level_error_ad",
+        "rule": "abs_delta_max",
+        "value": 0.0,
+        "worst": 0.0,
+        "require_vectors": [
+          "alert",
+          "alltone",
+          "cp0",
+          "cp1",
+          "cp2",
+          "cp31",
+          "dtmf",
+          "dtmf100",
+          "dtmf15n",
+          "dtmf15p",
+          "dtmf180",
+          "dtmf25",
+          "dtmf4",
+          "dtmf4r",
+          "dtmf50",
+          "dtmf60",
+          "dtmf8",
+          "dtmf8r",
+          "dtmfvbad",
+          "dtone_1",
+          "dtone_10",
+          "dtone_11",
+          "dtone_12",
+          "dtone_13",
+          "dtone_14",
+          "dtone_15",
+          "dtone_16",
+          "dtone_2",
+          "dtone_3",
+          "dtone_4",
+          "dtone_5",
+          "dtone_6",
+          "dtone_7",
+          "dtone_8",
+          "dtone_9",
+          "knox_1",
+          "knox_10",
+          "knox_11",
+          "knox_12",
+          "knox_13",
+          "knox_14",
+          "knox_15",
+          "knox_16",
+          "knox_2",
+          "knox_3",
+          "knox_4",
+          "knox_5",
+          "knox_6",
+          "knox_7",
+          "knox_8",
+          "knox_9"
+        ]
+      },
+      {
+        "mode": "dstar",
+        "metric": "tone.encoder_level_error_volume",
+        "rule": "abs_delta_max",
+        "value": 0.0,
+        "worst": 0.0,
+        "require_vectors": [
+          "alert",
+          "alltone",
+          "cp0",
+          "cp1",
+          "cp2",
+          "cp31",
+          "dtmf",
+          "dtmf100",
+          "dtmf15n",
+          "dtmf15p",
+          "dtmf180",
+          "dtmf25",
+          "dtmf4",
+          "dtmf4r",
+          "dtmf50",
+          "dtmf60",
+          "dtmf8",
+          "dtmf8r",
+          "dtmfvbad",
+          "dtone_1",
+          "dtone_10",
+          "dtone_11",
+          "dtone_12",
+          "dtone_13",
+          "dtone_14",
+          "dtone_15",
+          "dtone_16",
+          "dtone_2",
+          "dtone_3",
+          "dtone_4",
+          "dtone_5",
+          "dtone_6",
+          "dtone_7",
+          "dtone_8",
+          "dtone_9"
+        ]
+      }
+    ]
+  },
+  "dstar-tone-exit-channel": {
+    "description": "The first D-STAR voice frame after a tone continues the tone's pulse train, as DVSI's decoder plays it: its train starts at the phase of the tone's fundamental in the oscillators the fading tail plays, at the tone's rate, after the octave step of its first interval against the mid-frame pitch, and glides to the mid-frame pitch over that interval; halving there, and doubling on the way into a tone, only with the voice's pitch under 250 Hz (docs/dvsi-parity.md, \"D-STAR tone transitions\"; issue #218). Every other frame renders as before: an exit the rule refuses (a held tone not heard, a repeat or the frame after one, aliased states, no voiced band, a b0 124 frame, a frame the error level mutes, every harmonic number even, a dual tone's components disagreeing, a last model the mid-frame rule does not recognise, a word with bit 24 set: a held history of 32 or more harmonics or a P25 tone word; the decoder's reset model and a b0 124 frame's model are recognised, the mid-frame pitch the voice's own), every tone frame but those after an exit the rule serves (their entry continues the train the exit left) and those whose entry the 250 Hz limit moves (on DVSI's vectors none: it acts on none of the 29 entries after a heard voiced frame), and P25 and rate 33 entirely. Also in the change set and expected to move no scored decode: a rate-33 frame ends a held D-STAR tone in prev_mp where D-STAR's own test takes the word for a held tone and bit 24, the flag of P25's tone words, is clear (a held prediction history and the error level's mute stay, and every other word, P25's tone words among them), the staged decodes and the encoders return models with no held tone, and every tone index starts from fixed oscillator words (equal to the float start under round-to-nearest in every build measured). Measured before these sets were declared, with a scratch build of the same rule (an environment switch, outside the repository) and the implementation against the baseline, outside the scoreboard: decoded full length, 5 of the 108 D-STAR bit files change (alltone, dtmf, dtmf180 and dtmf60 of the tones partition, and xfer, which no partition holds), every other D-STAR file, and every rate-33 and P25 file in five builds, decoding byte for byte as before, every mute decision as before; over the 40 voiced exits of DVSI's vectors the residual against DVSI's decode at lag 0 falls from 0.637 to 0.052 of DVSI's energy (31 better, none worse, 9 left as they were), and of the 1,228 tone entries four change, each the entry of a tone after an earlier exit the rule serves (the 250 Hz limit moves none of them), and each comes closer. The held-out recordings irstia and mark hold no tone; the study decoded them only to check that their decodes are unchanged, and the final set predicts no change. The baseline is origin/main (6664f37). How the sets are scored: the development, validation, tones and channel sets in one combined run of those four partitions (both runs aligning freely first, then at their joint lags), the baseline's tools and the candidate's separate builds, one build of the baseline decoding both runs' encodings; the final set on a run of its own, once, on the head the review passed. The counters count the whole run, whichever partition a set judges. Channel errors (hard and soft decisions): no channel decode of the three modes changes (dam_e10_sd's tone after a voiced frame is followed by frames DVSI's decode plays at rms 1, and the rule leaves them as they were), no mute decision changes, and the common-frame distance stays as it was on every vector.",
+    "partition": "channel",
+    "checks": [
+      {
+        "mode": [
+          "dstar",
+          "p25",
+          "r33"
+        ],
+        "metric": "channel.pcm_changed_vectors",
+        "rule": "changed_names",
+        "value": []
+      },
+      {
+        "mode": [
+          "dstar",
+          "p25",
+          "r33"
+        ],
+        "metric": "channel.mute_changed_vectors",
+        "rule": "changed_names",
+        "value": []
+      },
+      {
+        "mode": [
+          "dstar",
+          "p25",
+          "r33"
+        ],
+        "metric": "channel.hd.lsd_common_db",
+        "rule": "abs_delta_max",
+        "value": 0.0,
+        "worst": 0.0,
+        "require_vectors": [
+          "dam_e10_hd",
+          "dam_e1_hd",
+          "dam_e2_hd",
+          "dam_e5_hd"
+        ]
+      },
+      {
+        "mode": [
+          "dstar",
+          "p25",
+          "r33"
+        ],
+        "metric": "channel.sd.lsd_common_db",
+        "rule": "abs_delta_max",
+        "value": 0.0,
+        "worst": 0.0,
+        "require_vectors": [
+          "dam_e10_sd",
+          "dam_e1_sd",
+          "dam_e2_sd",
+          "dam_e5_sd"
+        ]
+      }
+    ]
+  },
+  "dstar-tone-exit-final": {
+    "description": "The first D-STAR voice frame after a tone continues the tone's pulse train, as DVSI's decoder plays it: its train starts at the phase of the tone's fundamental in the oscillators the fading tail plays, at the tone's rate, after the octave step of its first interval against the mid-frame pitch, and glides to the mid-frame pitch over that interval; halving there, and doubling on the way into a tone, only with the voice's pitch under 250 Hz (docs/dvsi-parity.md, \"D-STAR tone transitions\"; issue #218). Every other frame renders as before: an exit the rule refuses (a held tone not heard, a repeat or the frame after one, aliased states, no voiced band, a b0 124 frame, a frame the error level mutes, every harmonic number even, a dual tone's components disagreeing, a last model the mid-frame rule does not recognise, a word with bit 24 set: a held history of 32 or more harmonics or a P25 tone word; the decoder's reset model and a b0 124 frame's model are recognised, the mid-frame pitch the voice's own), every tone frame but those after an exit the rule serves (their entry continues the train the exit left) and those whose entry the 250 Hz limit moves (on DVSI's vectors none: it acts on none of the 29 entries after a heard voiced frame), and P25 and rate 33 entirely. Also in the change set and expected to move no scored decode: a rate-33 frame ends a held D-STAR tone in prev_mp where D-STAR's own test takes the word for a held tone and bit 24, the flag of P25's tone words, is clear (a held prediction history and the error level's mute stay, and every other word, P25's tone words among them), the staged decodes and the encoders return models with no held tone, and every tone index starts from fixed oscillator words (equal to the float start under round-to-nearest in every build measured). Measured before these sets were declared, with a scratch build of the same rule (an environment switch, outside the repository) and the implementation against the baseline, outside the scoreboard: decoded full length, 5 of the 108 D-STAR bit files change (alltone, dtmf, dtmf180 and dtmf60 of the tones partition, and xfer, which no partition holds), every other D-STAR file, and every rate-33 and P25 file in five builds, decoding byte for byte as before, every mute decision as before; over the 40 voiced exits of DVSI's vectors the residual against DVSI's decode at lag 0 falls from 0.637 to 0.052 of DVSI's energy (31 better, none worse, 9 left as they were), and of the 1,228 tone entries four change, each the entry of a tone after an earlier exit the rule serves (the 250 Hz limit moves none of them), and each comes closer. The held-out recordings irstia and mark hold no tone; the study decoded them only to check that their decodes are unchanged, and the final set predicts no change. The baseline is origin/main (6664f37). How the sets are scored: the development, validation, tones and channel sets in one combined run of those four partitions (both runs aligning freely first, then at their joint lags), the baseline's tools and the candidate's separate builds, one build of the baseline decoding both runs' encodings; the final set on a run of its own, once, on the head the review passed. The counters count the whole run, whichever partition a set judges. Final (irstia and mark), scored once on a run of its own: a prediction of no change, which asks no gain and can show none: every decode and every encoder row of the three modes the baseline's, every encoding hashed.",
+    "partition": "final",
+    "checks": [
+      {
+        "mode": [
+          "dstar",
+          "p25",
+          "r33"
+        ],
+        "metric": "speech.pcm_changed_vectors",
+        "rule": "max",
+        "value": 0
+      },
+      {
+        "mode": [
+          "dstar",
+          "p25",
+          "r33"
+        ],
+        "metric": "encoder.rows_changed_vectors",
+        "rule": "max",
+        "value": 0
+      },
+      {
+        "mode": [
+          "dstar",
+          "p25",
+          "r33"
+        ],
+        "metric": "encoder.rows_unhashed_vectors",
+        "rule": "max",
+        "value": 0
+      }
+    ]
   }
 }

@@ -29,12 +29,15 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "ambe3600x2450_internal.h"
 #include "ambe_common.h"
 #include "mbe_adaptive.h"
+#include "mbe_pcm_convert.h"
 #include "mbe_subframe.h"
 #include "mbe_tone.h"
 #include "mbe_unvoiced_fft.h"
 #include "mbelib-neo/mbelib.h"
+#include "running_extrema.h"
 
 /* Bit positions of quantizer values b0..b8 in the 49-bit parameter vector. */
 static const int k_b0_bits[] = {0, 1, 2, 3, 37, 38, 39};
@@ -156,9 +159,8 @@ float_bits_equal(float a, float b) {
  * close_mix()). Under fast-math, state against a reference allows 1e-5 of
  * the magnitudes involved; samples allow a few units in the last place of
  * the frame's largest magnitude (K_FAST_MATH_ULPS) beyond their IEEE
- * tolerance, and a mute's noise-only half is compared at the noise's own
- * scale (noise_span_matches()): far below what a wrong fade, a missing tail,
- * noise in the wrong place or the parts limited before the mix change.
+ * tolerance: far below what a wrong fade, a missing tail, noise in the wrong
+ * place or the parts limited before the mix change.
  * Comparisons between two streams the library runs the same way stay exact.
  */
 #if defined(MBELIB_TEST_LIBRARY_FAST_MATH) || defined(__FAST_MATH__) || defined(_M_FP_FAST)
@@ -173,7 +175,7 @@ static double
 peak_of(const float* x, int n) {
     double m = 0.0;
     for (int i = 0; i < n; ++i) {
-        m = fmax(m, fabs((double)x[i]));
+        m = running_max(m, fabs((double)x[i]));
     }
     return m;
 }
@@ -215,7 +217,9 @@ matches_reference(const float* out, const float* want, int n) {
  * (MBE_SUBFRAME_STATE_SLOT) are discrete values stored as floats, compared
  * bit for bit in every build; the pulse times (elements 1 to
  * MBE_PULSE_HISTORY) and the pulse phase after them as matches_reference()
- * compares them. The elements between are zero and compared bit for bit.
+ * compares them. The elements between are compared bit for bit, but for the
+ * rate-33 filter's delays (MBE_HIGHPASS_SLOT), which the processor stores
+ * after the frame and its own tests check.
  */
 static int
 pulse_state_matches(const float* out, const float* want) {
@@ -229,7 +233,8 @@ pulse_state_matches(const float* out, const float* want) {
         return 0;
     }
     for (int i = phase_slot + 1; i < MBE_SUBFRAME_STATE_SLOT; ++i) {
-        if (!float_bits_equal(out[i], want[i])) {
+        if ((i < MBE_HIGHPASS_SLOT || i >= MBE_HIGHPASS_SLOT + MBE_HIGHPASS_SLOTS)
+            && !float_bits_equal(out[i], want[i])) {
             return 0;
         }
     }
@@ -265,9 +270,22 @@ float_array_bits_equal(const float* a, const float* b, int n) {
     return 1;
 }
 
-/** Whole parameter-set equality, compared per field (float bits, no padding bytes). */
+/* Two noiseOverlap arrays bit for bit but for the rate-33 filter's delays
+ * (MBE_HIGHPASS_SLOT), for a reference that does not run the filter (the
+ * filter's own tests are in test_r33_highpass.c). */
 static int
-parms_equal(const mbe_parms* a, const mbe_parms* b) {
+overlap_bits_equal_but_filter(const float* a, const float* b) {
+    return float_array_bits_equal(a, b, MBE_HIGHPASS_SLOT)
+           && float_array_bits_equal(a + MBE_HIGHPASS_SLOT + MBE_HIGHPASS_SLOTS,
+                                     b + MBE_HIGHPASS_SLOT + MBE_HIGHPASS_SLOTS,
+                                     96 - MBE_HIGHPASS_SLOT - MBE_HIGHPASS_SLOTS);
+}
+
+/** Whole parameter-set equality, compared per field (float bits, no padding
+ * bytes); `filter` 0 leaves out the rate-33 filter's delays, for a reference
+ * that does not run the filter (parms_equal_but_filter()). */
+static int
+parms_fields_equal(const mbe_parms* a, const mbe_parms* b, int filter) {
     int ints_equal = a->L == b->L && a->K == b->K && a->swn == b->swn && a->tonePhase == b->tonePhase
                      && a->amplitudeThreshold == b->amplitudeThreshold && a->errorCountTotal == b->errorCountTotal
                      && a->errorCount4 == b->errorCount4 && a->repeatCount == b->repeatCount
@@ -279,8 +297,22 @@ parms_equal(const mbe_parms* a, const mbe_parms* b) {
     int arrays_equal = float_array_bits_equal(a->Ml, b->Ml, 57) && float_array_bits_equal(a->log2Ml, b->log2Ml, 57)
                        && float_array_bits_equal(a->PHIl, b->PHIl, 57) && float_array_bits_equal(a->PSIl, b->PSIl, 57)
                        && float_array_bits_equal(a->previousUw, b->previousUw, 256)
-                       && float_array_bits_equal(a->noiseOverlap, b->noiseOverlap, 96);
+                       && (filter ? float_array_bits_equal(a->noiseOverlap, b->noiseOverlap, 96)
+                                  : overlap_bits_equal_but_filter(a->noiseOverlap, b->noiseOverlap));
     return ints_equal && floats_equal && arrays_equal;
+}
+
+/** Whole parameter-set equality, all 96 elements of noiseOverlap included. */
+static int
+parms_equal(const mbe_parms* a, const mbe_parms* b) {
+    return parms_fields_equal(a, b, 1);
+}
+
+/** parms_equal() but for the rate-33 filter's delays: against a reference
+ * state the test builds without running the filter. */
+static int
+parms_equal_but_filter(const mbe_parms* a, const mbe_parms* b) {
+    return parms_fields_equal(a, b, 0);
 }
 
 /* What the last frame left, in the otherwise unused Vl[0] of the last
@@ -296,13 +328,15 @@ tone_word(int tone_id) {
 }
 
 /** After a tone, the last synthesized frame keeps its model and state: only
- * its unvoiced overlap is cleared, and element 0 of Vl holds the word. */
+ * its unvoiced overlap is cleared, element 0 of Vl holds the word, and the
+ * filter's delays are those the tone frame left (the reference runs no
+ * filter). */
 static int
 kept_through_tone(const mbe_parms* after, const mbe_parms* before, int word) {
     mbe_parms expected = *before;
     memset(expected.previousUw, 0, sizeof(expected.previousUw));
     expected.Vl[0] = word;
-    return parms_equal(after, &expected);
+    return parms_equal_but_filter(after, &expected);
 }
 
 /** Gain of the incoming signal at sample n of a tone transition (80 samples, linear). */
@@ -371,7 +405,7 @@ static float
 peak_abs(const float* x) {
     float m = 0.0f;
     for (int i = 0; i < 160; ++i) {
-        m = fmaxf(m, fabsf(x[i]));
+        m = running_maxf(m, fabsf(x[i]));
     }
     return m;
 }
@@ -394,24 +428,17 @@ mute_noise_reference(float noise[160]) {
     mbe_synthesizeUniformNoisef(noise, MBE_AMBE_MUTE_NOISE_AMPLITUDE * MBE_SPEECH_OUTPUT_GAIN);
 }
 
-/** Muted output that is the noise alone: bounded by the mute level, at its rms
- * (a uniform noise's is the amplitude over sqrt(3)). */
-static void
-assert_mute_noise(const float* x) {
-    assert(peak_abs(x) * 7.0f <= MBE_AMBE_MUTE_NOISE_AMPLITUDE + 1e-4f);
-    double r = rms(x) * 7.0 / MBE_AMBE_MUTE_NOISE_AMPLITUDE;
-    assert(r > 0.4 && r < 0.733);
-    (void)r;
-}
-
 /* The rate-33 path's float output limit, int16 full scale on the float scale
  * (32767 / 7, and the float nearest -32768 / 7, whose product with 7 rounds to
  * -32768), where DVSI's decoders clip. */
 #define K_OUTPUT_UPPER 4681.0f
 #define K_OUTPUT_LOWER (-4681.14306640625f)
 /* The library's headroom (95% of full scale), which the public tone
- * synthesizer mbe_synthesizeTonef() keeps. */
-#define K_HEADROOM     ((32767.0f * 0.95f) / 7.0f)
+ * synthesizer mbe_synthesizeTonef() keeps: (32767 * 0.95) / 7 with each step
+ * rounded to float, as the float it is (0x458af79a, test_output_clip derives
+ * it), not the expression, which a build that evaluates float constants
+ * wider leaves a wider value. */
+#define K_HEADROOM     4446.9501953125f
 
 /** The rate-33 path's float output limit, applied to a sum. */
 static void
@@ -427,32 +454,6 @@ limit_headroom(float* x, int n) {
     for (int i = 0; i < n; ++i) {
         x[i] = (x[i] > K_HEADROOM) ? K_HEADROOM : ((x[i] < -K_HEADROOM) ? -K_HEADROOM : x[i]);
     }
-}
-
-/** A muted frame's second half is the mute noise alone: nothing of the last
- * frame reaches past its first 80 samples (16-bit scale, float times 7). */
-static int
-second_half_is_noise(const float* out) {
-    for (int n = 80; n < 160; ++n) {
-        if (!(fabsf(out[n]) * 7.0f <= MBE_AMBE_MUTE_NOISE_AMPLITUDE + 1e-4f)) {
-            return 0;
-        }
-    }
-    return 1;
-}
-
-/** A muted frame's samples 80-159 against the mute noise reference, where
- * nothing is mixed in: bit for bit in an IEEE build, under fast-math within a
- * few units in the last place of the noise's amplitude. */
-static int
-noise_span_matches(const float* out, const float* noise) {
-    const double bound = K_FAST_MATH_ULPS * (double)(MBE_AMBE_MUTE_NOISE_AMPLITUDE * MBE_SPEECH_OUTPUT_GAIN);
-    for (int n = 80; n < 160; ++n) {
-        if (!floats_agree(out[n], noise[n], bound, K_LIBRARY_FAST_MATH)) {
-            return 0;
-        }
-    }
-    return 1;
 }
 
 /* Whether `out` is `want` within 1e-5 of each sample's magnitude; under
@@ -479,9 +480,9 @@ close_to(const float* out, const float* want, int from, int to) {
  * (below 30000) the tolerance stays under 0.31. Under fast-math the library's
  * rendering of a part may also round apart from the reference's by a few
  * units in the last place of the part's largest magnitude over the frame
- * (see K_LIBRARY_FAST_MATH): under 0.03 for these parts. Where a mute's noise
- * or the order of the limit must be told apart under loud parts, the tests
- * check those samples on their own (noise_span_matches(), limited_once_at()).
+ * (see K_LIBRARY_FAST_MATH): under 0.03 for these parts. Where the order of
+ * the limit must be told apart under loud parts, the tests check those
+ * samples on their own (limited_once_at()).
  */
 static int
 close_mix(const float* out, const float* want, const float* a, const float* b, int from, int to) {
@@ -548,6 +549,54 @@ tone_ad_of(const char tone[49]) {
     return (ad << 1) | tone[44];
 }
 
+/*
+ * What the rate-33 processor does last, as the library does it
+ * (mbe_ambe2450_highpass_read(), mbe_ambe2450_highpass_run(); docs/dvsi-parity.md,
+ * "Rate 33: the high-pass over time"): the frame's speech part (synthesized
+ * speech, fades, mute noise; NULL for none) through DVSI's filter over time
+ * from the state the last synthesized frame stored (`enh_before`, the stream's
+ * prev_mp_enhanced before the frame), the tone part (NULL for none) added
+ * after it, and the sum limited once. Tests of the filter itself are in
+ * test_r33_highpass.c, against an oracle of their own.
+ */
+static void
+r33_output(float out[160], const float* speech, const float* tone, const mbe_parms* enh_before) {
+    struct mbe_ambe2450_highpass state;
+    mbe_ambe2450_highpass_read(enh_before, &state);
+    for (int n = 0; n < 160; ++n) {
+        out[n] = (speech != NULL) ? speech[n] : 0.0f;
+    }
+    mbe_ambe2450_highpass_run(out, 160, &state);
+    for (int n = 0; tone != NULL && n < 160; ++n) {
+        out[n] += tone[n];
+    }
+    limit_sum(out, 160);
+}
+
+/* A part through the filter over time alone, unlimited: from the state
+ * `enh_before` stored, or from rest (NULL). */
+static void
+r33_filtered(float out[160], const float* x, const mbe_parms* enh_before) {
+    struct mbe_ambe2450_highpass state = {0.0, 0.0, 0.0};
+    if (enh_before != NULL) {
+        mbe_ambe2450_highpass_read(enh_before, &state);
+    }
+    if (out != x) {
+        memcpy(out, x, 160 * sizeof(float));
+    }
+    mbe_ambe2450_highpass_run(out, 160, &state);
+}
+
+/* r33_output() of a mix of two speech parts, a + b. */
+static void
+r33_output_sum(float out[160], const float* a, const float* b, const mbe_parms* enh_before) {
+    float sum[160];
+    for (int n = 0; n < 160; ++n) {
+        sum[n] = a[n] + b[n];
+    }
+    r33_output(out, sum, NULL, enh_before);
+}
+
 /* The tone of a tone frame's bits as the rate-33 path plays it once it sounds
  * on its own: the library's renderer unlimited, from the phases `phases`
  * holds (updated), then the path's limit, applied here (limit_sum()). The
@@ -556,6 +605,31 @@ static void
 r33_tone(float out[160], const char tone[49], mbe_parms* phases) {
     mbe_renderToneAmbe2450f(out, phases, tone_id_of(tone), tone_ad_of(tone), MBE_OUTPUT_UNLIMITED);
     limit_sum(out, 160);
+}
+
+/* A tone frame that plays the tone alone as the rate-33 path plays it: the
+ * tone (unlimited, from `phases`, updated) added after the filter, which runs
+ * on through zeros from the state `enh_before` stored, the sum limited
+ * (r33_output()). */
+static void
+r33_tone_after(float out[160], const char tone[49], mbe_parms* phases, const mbe_parms* enh_before) {
+    float unlimited[160];
+    mbe_renderToneAmbe2450f(unlimited, phases, tone_id_of(tone), tone_ad_of(tone), MBE_OUTPUT_UNLIMITED);
+    r33_output(out, NULL, unlimited, enh_before);
+}
+
+/* A tone's first frame as the rate-33 path plays it: the `outgoing` speech
+ * fading out over the first 80 samples through the filter, the `tone`
+ * (unlimited) fading in after it, the sum limited, into `want`. */
+static void
+r33_tone_onset(float want[160], const float* tone, const float* outgoing, const mbe_parms* enh_before) {
+    float fading[160], rising[160];
+    for (int n = 0; n < 160; ++n) {
+        const float gain = fade_in_gain(n);
+        fading[n] = (n < 80) ? (1.0f - gain) * outgoing[n] : 0.0f;
+        rising[n] = (n < 80) ? gain * tone[n] : tone[n];
+    }
+    r33_output(want, fading, rising, enh_before);
 }
 
 /*
@@ -687,25 +761,22 @@ test_erasure_run_repeats_then_mutes(void) {
         assert(s.cur.Vl[0] == 0);
         if (i == 4) {
             float want[160];
-            for (int n = 0; n < 160; ++n) {
-                want[n] = fade[n] + noise[n];
-            }
-            limit_sum(want, 160);
+            r33_output_sum(want, fade, noise, &enh_before);
             assert(peak_abs(fade) > 5.0f);
             assert(close_to(s.out, want, 0, 160));
-            assert(second_half_is_noise(s.out));
-            assert(noise_span_matches(s.out, noise));
             /* The repeated model is kept, with the pulses and phases the fade left. */
             assert_muted_state(&s, &enh_before, enh_before.noiseSeed);
             assert(pulse_state_matches(s.prev_enh.noiseOverlap, faded.noiseOverlap));
             assert(matches_reference(s.prev_enh.PSIl + 1, faded.PSIl + 1, 56));
             assert(matches_reference(s.prev_enh.PHIl + 1, faded.PHIl + 1, 56));
         } else if (i == 5) {
-            /* A mute right after a mute is the noise alone. */
-            assert(matches_reference(s.out, noise, 160));
-            assert_mute_noise(s.out);
+            /* A mute right after a mute is the noise alone (through the
+             * filter, which rings out what the fade left). */
+            float want[160];
+            r33_output(want, noise, NULL, &enh_before);
+            assert(matches_reference(s.out, want, 160));
             assert_muted_state(&s, &enh_before, enh_before.noiseSeed);
-            assert(float_array_bits_equal(s.prev_enh.noiseOverlap, enh_before.noiseOverlap, 96));
+            assert(overlap_bits_equal_but_filter(s.prev_enh.noiseOverlap, enh_before.noiseOverlap));
         } else {
             /* A repeat replays the loud voice model, not comfort noise. */
             assert(peak_abs(s.out) > 5.0f);
@@ -777,11 +848,15 @@ frame_reference_out(float out[160], mbe_parms* model, const struct stream* befor
                                             output);
 }
 
-/** frame_reference_out() with the output limited, as a frame that mixes nothing plays. */
+/** frame_reference_out() as the processor plays a frame that mixes nothing:
+ * rendered unlimited, then through the filter over time from the stream's
+ * state and limited (r33_output()). */
 static void
 frame_reference(float out[160], mbe_parms* model, const struct stream* before, const char d[49],
                 const struct stream* after, enum mbe_synthesis_start start) {
-    frame_reference_out(out, model, before, d, after, start, MBE_OUTPUT_LIMITED);
+    float speech[160];
+    frame_reference_out(speech, model, before, d, after, start, MBE_OUTPUT_UNLIMITED);
+    r33_output(out, speech, NULL, &before->prev_enh);
 }
 
 /* How the decoder starts the next frame it synthesizes from this state. */
@@ -810,9 +885,12 @@ repeat_reference_out(float out[160], const struct stream* before, enum mbe_synth
     mbe_synthesizeRepeatedSpeechStartf(out, &repeated, &last, MBE_VOICED_SYNTHESIS_DVSI_AMBE2450, start, output);
 }
 
+/* repeat_reference_out() as the processor plays it (r33_output()). */
 static void
 repeat_reference(float out[160], const struct stream* before, enum mbe_synthesis_start start) {
-    repeat_reference_out(out, before, start, MBE_OUTPUT_LIMITED);
+    float speech[160];
+    repeat_reference_out(speech, before, start, MBE_OUTPUT_UNLIMITED);
+    r33_output(out, speech, NULL, &before->prev_enh);
 }
 
 /*
@@ -848,13 +926,8 @@ test_error_rate_mute_boundary(void) {
             float fade[160], want[160];
             mbe_parms faded, own;
             fade_reference(fade, &before.prev_enh, &faded);
-            for (int i = 0; i < 160; ++i) {
-                want[i] = fade[i] + noise[i];
-            }
-            limit_sum(want, 160);
+            r33_output_sum(want, fade, noise, &before.prev_enh);
             assert(close_to(s.out, want, 0, 160));
-            assert(second_half_is_noise(s.out));
-            assert(noise_span_matches(s.out, noise));
             own_model_reference(&own, &before, voice, &s);
             assert_muted_state(&s, &own, before.prev_enh.noiseSeed);
             assert(s.cur.repeatCount == 0);
@@ -897,27 +970,26 @@ test_valid_tone_keeps_state(void) {
      * limited once. */
     repeat_reference_out(speech, &s, MBE_SYNTHESIS_CONTINUES, MBE_OUTPUT_UNLIMITED);
     assert(peak_abs(speech) > 0.0f);
-    for (int n = 0; n < 160; ++n) {
-        const float gain = fade_in_gain(n);
-        want[n] = (n < 80) ? (gain * unlimited[n]) + ((1.0f - gain) * speech[n]) : unlimited[n];
-    }
-    limit_sum(want, 160);
+    r33_tone_onset(want, unlimited, speech, &enh_before);
+    (void)expected;
     stream_frame(&s, tone, 0, 0);
     assert(has_flag(&s, MBE_PROCESS_FLAG_TONE));
     assert(!has_flag(&s, MBE_PROCESS_FLAG_REPEAT));
     assert(close_mix(s.out, want, unlimited, speech, 0, 160));
-    assert(matches_reference(s.out + 80, expected + 80, 80));
     assert(history_equal(&s.prev, &history));
     assert(kept_through_tone(&s.prev_enh, &enh_before, tone_word(7)));
     assert(s.cur.Vl[0] == 0);
 
-    /* The tone goes on at once: its second frame is the tone alone. */
-    r33_tone(expected, tone, &tone_state);
+    /* The tone goes on at once: its second frame is the tone alone, over
+     * which the filter rings out the speech before it. */
+    mbe_parms enh_tone = s.prev_enh;
+    r33_tone_after(expected, tone, &tone_state, &enh_tone);
     stream_frame(&s, tone, 0, 0);
     assert(matches_reference(s.out, expected, 160));
 
     /* The zero-amplitude ID 255 is a lost frame: the tone repeats, at once. */
-    r33_tone(expected, tone, &tone_state);
+    enh_tone = s.prev_enh;
+    r33_tone_after(expected, tone, &tone_state, &enh_tone);
     pack_tone(tone, 255);
     stream_frame(&s, tone, 0, 0);
     assert(has_flag(&s, MBE_PROCESS_FLAG_TONE));
@@ -960,13 +1032,8 @@ test_invalid_tone_is_erasure(void) {
     assert(has_flag(&s, MBE_PROCESS_FLAG_MUTE));
     assert(s.cur.repeatCount == MBE_MAX_FRAME_REPEATS);
     /* The repeat it would have played fades out under the mute noise. */
-    for (int n = 0; n < 160; ++n) {
-        want[n] = fade[n] + noise[n];
-    }
-    limit_sum(want, 160);
+    r33_output_sum(want, fade, noise, &enh_before);
     assert(close_to(s.out, want, 0, 160));
-    assert(second_half_is_noise(s.out));
-    assert(noise_span_matches(s.out, noise));
     assert_muted_state(&s, &enh_before, enh_before.noiseSeed);
     assert(history_equal(&s.prev, &history));
 }
@@ -1065,13 +1132,8 @@ test_tone_repeat_and_mute_order(void) {
     stream_frame(&s, tone, 0, 0);
     assert(has_flag(&s, MBE_PROCESS_FLAG_TONE));
     assert(has_flag(&s, MBE_PROCESS_FLAG_MUTE));
-    for (int n = 0; n < 160; ++n) {
-        want[n] = fade[n] + noise[n];
-    }
-    limit_sum(want, 160);
+    r33_output_sum(want, fade, noise, &before.prev_enh);
     assert(close_to(s.out, want, 0, 160));
-    assert(second_half_is_noise(s.out));
-    assert(noise_span_matches(s.out, noise));
     assert_muted_state(&s, &before.prev_enh, before.prev_enh.noiseSeed);
     assert(s.cur.repeatCount == 0);
     assert(s.cur.swn == before.cur.swn && s.cur.tonePhase == before.cur.tonePhase);
@@ -1253,6 +1315,406 @@ test_silence_model_both_codes(void) {
     }
 }
 
+/** Quantizer value b<q> of a 49-bit parameter vector, as pack_b() places it. */
+static int
+read_field(const char d[49], int q) {
+    int value = 0;
+    for (int i = 0; i < k_fields[q].count; ++i) {
+        value = (value << 1) | (d[k_fields[q].bits[i]] & 1);
+    }
+    return value;
+}
+
+/* The six process functions (data, hard frame, soft frame; float and 16-bit). */
+enum r33_path { R33_DATAF, R33_DATA, R33_FRAMEF, R33_FRAME, R33_SOFTF, R33_SOFT, R33_PATHS };
+
+/*
+ * One frame of `bits` through a path (the frame paths encode it first, with no
+ * bit error); the output as float (16-bit samples converted). Returns the
+ * result's flags. The thread's comfort-noise generator is seeded once per
+ * stream (run_path()), so that a mute that draws more or fewer values than
+ * another shows in the mutes after it.
+ */
+static unsigned
+path_frame(enum r33_path p, const char bits[49], mbe_parms s[3], float out[160]) {
+    mbe_process_result r;
+    char fr[4][24], ad[49];
+    mbe_soft_bit soft[4][24];
+    short pcm[160];
+    mbe_initProcessResult(&r);
+    memset(fr, 0, sizeof(fr));
+    const int enc = mbe_encodeAmbe3600x2450Frame(bits, fr);
+    assert(enc == 0);
+    (void)enc;
+    for (int i = 0; i < 4; ++i) {
+        for (int j = 0; j < 24; ++j) {
+            soft[i][j].bit = (uint8_t)(fr[i][j] & 1);
+            soft[i][j].reliability = 200;
+        }
+    }
+    int rc = -1;
+    switch (p) {
+        case R33_DATAF: rc = mbe_processAmbe2450Dataf(out, &r, bits, &s[0], &s[1], &s[2]); break;
+        case R33_DATA: rc = mbe_processAmbe2450Data(pcm, &r, bits, &s[0], &s[1], &s[2]); break;
+        case R33_FRAMEF:
+            rc = mbe_processAmbe3600x2450Framef(out, &r, (const char (*)[24])fr, ad, &s[0], &s[1], &s[2]);
+            break;
+        case R33_FRAME:
+            rc = mbe_processAmbe3600x2450Frame(pcm, &r, (const char (*)[24])fr, ad, &s[0], &s[1], &s[2]);
+            break;
+        case R33_SOFTF:
+            rc = mbe_processAmbe3600x2450SoftFramef(out, &r, (const mbe_soft_bit(*)[24])soft, ad, &s[0], &s[1], &s[2]);
+            break;
+        case R33_SOFT:
+            rc = mbe_processAmbe3600x2450SoftFrame(pcm, &r, (const mbe_soft_bit(*)[24])soft, ad, &s[0], &s[1], &s[2]);
+            break;
+        default: break;
+    }
+    assert(rc >= 0);
+    (void)rc;
+    if (p == R33_DATA || p == R33_FRAME || p == R33_SOFT) {
+        for (int i = 0; i < 160; ++i) {
+            out[i] = (float)pcm[i];
+        }
+    }
+    return r.flags;
+}
+
+/* A stream through one path: constructed speech, then `n` frames of `bits`,
+ * then a voice frame. Per frame its flags, output and three states. */
+#define K_ROW_FRAMES 7
+
+struct path_run {
+    unsigned flags[K_ROW_FRAMES];
+    float out[K_ROW_FRAMES][160];
+    mbe_parms s[K_ROW_FRAMES][3];
+};
+
+static void
+run_path(enum r33_path p, const char bits[49], int n, struct path_run* run) {
+    static const int* const lead[4] = {k_voice_next, k_voice_loud, k_voice_reach, k_voice_next};
+    mbe_parms s[3];
+    float out[160];
+    char d[49];
+    mbe_setThreadRngSeed(K_NOISE_SEED);
+    mbe_initMbeParms(&s[0], &s[1], &s[2]);
+    for (int i = 0; i < 4; ++i) {
+        pack_b(d, lead[i]);
+        (void)path_frame(p, d, s, out);
+    }
+    const int last = (n < K_ROW_FRAMES - 1) ? n : K_ROW_FRAMES - 1;
+    assert(last == n);
+    for (int f = 0; f <= last; ++f) {
+        if (f < last) {
+            memcpy(d, bits, sizeof(d));
+        } else {
+            pack_b(d, k_voice_next);
+        }
+        run->flags[f] = path_frame(p, d, s, run->out[f]);
+        memcpy(run->s[f], s, sizeof(s));
+    }
+}
+
+/* Two runs of `frames` frames play alike: flags, samples and states, exactly. */
+static int
+runs_alike(const struct path_run* a, const struct path_run* b, int frames) {
+    for (int f = 0; f < frames; ++f) {
+        if (a->flags[f] != b->flags[f]) {
+            return 0;
+        }
+        for (int n = 0; n < 160; ++n) {
+            if (!float_bits_equal(a->out[f][n], b->out[f][n])) {
+                return 0;
+            }
+        }
+        for (int i = 0; i < 3; ++i) {
+            if (!parms_equal(&a->s[f][i], &b->s[f][i])) {
+                return 0;
+            }
+        }
+    }
+    return 1;
+}
+
+/* Whether two frames' samples differ anywhere, by bits. */
+static int
+samples_differ(const float* a, const float* b) {
+    for (int n = 0; n < 160; ++n) {
+        if (!float_bits_equal(a[n], b[n])) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* A 16-bit sample against the reference's: equal, or, where `tolerant`
+ * (fast-math), one unit apart (the float reference a few ulps off can round
+ * to the next integer). */
+static int
+pcm_agrees(float out, short want, int tolerant) {
+    return float_bits_equal(out, (float)want) || (tolerant && fabs((double)out - (double)want) <= 1.0);
+}
+
+/* A path's output of a tone frame that goes on (no crossfade) against the
+ * library's tone renderer from the phases the test gives: float paths as
+ * matches_reference() compares, 16-bit paths through the rounding the 16-bit
+ * entry points apply. */
+static int
+tone_frame_matches(enum r33_path p, const float* out, const float want[160], int tolerant) {
+    if (p == R33_DATAF || p == R33_FRAMEF || p == R33_SOFTF) {
+        return matches_reference(out, want, 160);
+    }
+    short pcm[160];
+    mbe_floattoshort_nearest(want, pcm);
+    for (int n = 0; n < 160; ++n) {
+        if (!pcm_agrees(out[n], pcm[n], tolerant)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/*
+ * Rate 33's b0 124 and 125 by V/UV row b1, every one of the 64 pairs
+ * (docs/dvsi-parity.md, "Rate 33 silence frames"). TIA-102.BABA-1 Table 4
+ * types the frame by b0 alone and 4.2 sends b1 = 0 with a silence frame;
+ * DVSI's decoder plays b0 124 as silence only with b1 16 to 23 and as a lost
+ * frame otherwise, and the library takes b0 125 to play as 124 does:
+ *  - b1 0..15: an erasure. The classifier and the parameter decode say so and
+ *    the decode writes neither state; the staged hard and soft frame decodes
+ *    still return the parameter bits (written over a sentinel) and no error,
+ *    with their result flags (C0 valid; soft input on the soft one); each
+ *    stream seeds the comfort-noise generator once; on each of the six process
+ *    paths five such frames and a voice frame play exactly as five lost frames
+ *    (b0 121) and the voice frame do: three repeats, the repeat limit's fade,
+ *    a mute, and the history the voice frame reads, flags and states included.
+ *  - b1 16..23: a silence frame, the silence model (15 bands at 2 pi / 32,
+ *    unvoiced, marked), the history untouched; each path plays two of them and
+ *    a voice frame exactly as with b1 16, flagged silence, its first frame's
+ *    samples other than a lost frame's.
+ *  - b1 24..31: the first six bits of u0 are the tone identifier (7), read
+ *    before b0: a tone frame whose b0 and b1 read as the pair (IDs 64, 65, 80
+ *    and 81, AD's top two bits setting b1) plays the tone (flagged tone alone,
+ *    the history untouched, the held tone's word in the last synthesized
+ *    frame, its first frame's samples other than a lost frame's and its second
+ *    frame the library's tone renderer from a fresh start, in ordinary and
+ *    NOTONES builds alike); the same frame with its redundant fields disagreeing is a
+ *    rejected tone, played exactly as lost frames are but for the tone flag.
+ */
+static void
+test_silence_codes_by_row(void) {
+    static struct path_run run, lost, ref;
+    char erasure[49];
+    pack_b(erasure, k_erasure);
+    for (int b0 = 124; b0 <= 125; ++b0) {
+        for (int b1 = 0; b1 < 32; ++b1) {
+            for (int rejected = 0; rejected <= (b1 >= 24); ++rejected) {
+                char d[49], row16[49];
+                const int fields[9] = {b0, b1, 10, 100, 40, 9, 5, 7, 2};
+                const int fields16[9] = {b0, 16, 10, 100, 40, 9, 5, 7, 2};
+                const int tone_id = ((b0 - 120) << 4) | (b1 & 1);
+                const int ad = (((b1 >> 2) & 1) << 6) | (((b1 >> 1) & 1) << 5) | 0x1F;
+                if (b1 < 24) {
+                    pack_b(d, fields);
+                } else {
+                    pack_tone_ad(d, tone_id, ad);
+                    if (rejected) {
+                        d[20] ^= 1; /* u1's copy of ID(7..4) disagrees */
+                        d[48] = 1;  /* and the last four bits of u3 are not 0 */
+                    }
+                }
+                pack_b(row16, fields16);
+                assert(read_field(d, 0) == b0 && read_field(d, 1) == b1);
+                const int erased = b1 < 16 || rejected;
+                const int silent = b1 >= 16 && b1 < 24;
+                const int kind = mbe_classifyAmbe2450Frame(d);
+                assert(kind
+                       == (erased ? MBE_AMBE2450_FRAME_ERASURE
+                                  : (silent ? MBE_AMBE2450_FRAME_SILENCE : MBE_AMBE2450_FRAME_TONE)));
+                (void)kind;
+
+                /* The parameter decode, after a voice frame. */
+                mbe_parms cur, prev, enh;
+                char voice[49];
+                mbe_initMbeParms(&cur, &prev, &enh);
+                pack_b(voice, k_voice_loud);
+                const int voice_kind = mbe_decodeAmbe2450Parms(voice, &cur, &prev);
+                assert(voice_kind == MBE_AMBE2450_FRAME_VOICE);
+                (void)voice_kind;
+                prev = cur;
+                /* A current model other than the history (another voice
+                 * frame decoded from a copy of it), so that a decode that
+                 * wrote one over the other shows. */
+                {
+                    char next[49];
+                    mbe_parms scratch = prev;
+                    pack_b(next, k_voice_next);
+                    const int next_kind = mbe_decodeAmbe2450Parms(next, &cur, &scratch);
+                    assert(next_kind == MBE_AMBE2450_FRAME_VOICE && cur.L != prev.L);
+                    (void)next_kind;
+                }
+                const mbe_parms cur_before = cur, prev_before = prev;
+                const int decoded = mbe_decodeAmbe2450Parms(d, &cur, &prev);
+                assert(decoded
+                       == (erased ? MBE_AMBE2450_FRAME_ERASURE
+                                  : (silent ? MBE_AMBE2450_FRAME_VOICE : MBE_AMBE2450_FRAME_TONE)));
+                (void)decoded;
+                if (silent) {
+                    assert(cur.L == 15 && float_bits_equal(cur.w0, (float)(2.0 * M_PI / 32.0)));
+                    assert(silence_amplitudes_ok(&cur));
+                    assert(float_bits_equal(cur.PHIl[0], k_mark_previous_held));
+                    assert(history_equal(&prev, &prev_before));
+                } else {
+                    assert(parms_equal(&cur, &cur_before) && parms_equal(&prev, &prev_before));
+                }
+
+                /* The staged frame decodes return the bits, with no error. */
+                char fr[4][24] = {{0}}, got[49];
+                mbe_soft_bit soft[4][24];
+                mbe_process_result r;
+                const int enc = mbe_encodeAmbe3600x2450Frame(d, fr);
+                assert(enc == 0);
+                (void)enc;
+                for (int i = 0; i < 4; ++i) {
+                    for (int j = 0; j < 24; ++j) {
+                        soft[i][j].bit = (uint8_t)fr[i][j];
+                        soft[i][j].reliability = 200;
+                    }
+                }
+                mbe_initProcessResult(&r);
+                memset(got, 0x5A, sizeof(got));
+                const int hard_errors = mbe_decodeAmbe3600x2450Frame((const char (*)[24])fr, got, &r);
+                assert(hard_errors == 0 && memcmp(got, d, sizeof(got)) == 0);
+                assert(r.flags == MBE_PROCESS_FLAG_C0_VALID);
+                mbe_initProcessResult(&r);
+                memset(got, 0x5A, sizeof(got));
+                const int soft_errors = mbe_decodeAmbe3600x2450SoftFrame((const mbe_soft_bit(*)[24])soft, got, &r);
+                assert(soft_errors == 0 && memcmp(got, d, sizeof(got)) == 0);
+                assert(r.flags == (MBE_PROCESS_FLAG_C0_VALID | MBE_PROCESS_FLAG_SOFT_INPUT));
+                (void)hard_errors;
+                (void)soft_errors;
+
+                for (int p = 0; p < R33_PATHS; ++p) {
+                    const int frames = erased ? 5 : 2;
+                    run_path((enum r33_path)p, d, frames, &run);
+                    run_path((enum r33_path)p, erasure, frames, &lost);
+                    if (erased) {
+                        const unsigned tone_flag = rejected ? MBE_PROCESS_FLAG_TONE : 0u;
+                        for (int f = 0; f < frames; ++f) {
+                            assert((run.flags[f] & MBE_PROCESS_FLAG_ERASURE) != 0u);
+                            assert((run.flags[f] & MBE_PROCESS_FLAG_SILENCE) == 0u);
+                            assert(run.flags[f] == (lost.flags[f] | tone_flag));
+                            lost.flags[f] = run.flags[f];
+                        }
+                        assert((run.flags[0] & MBE_PROCESS_FLAG_REPEAT) != 0u);
+                        assert((run.flags[3] & MBE_PROCESS_FLAG_MUTE) != 0u);
+                        assert(runs_alike(&run, &lost, frames + 1));
+                    } else if (silent) {
+                        run_path((enum r33_path)p, row16, frames, &ref);
+                        assert((run.flags[0] & MBE_PROCESS_FLAG_SILENCE) != 0u);
+                        assert((run.flags[0] & (MBE_PROCESS_FLAG_ERASURE | MBE_PROCESS_FLAG_TONE)) == 0u);
+                        assert(runs_alike(&run, &ref, frames + 1));
+                        assert(samples_differ(run.out[0], lost.out[0]));
+                    } else {
+                        assert((run.flags[0] & MBE_PROCESS_FLAG_TONE) != 0u);
+                        assert((run.flags[0]
+                                & (MBE_PROCESS_FLAG_ERASURE | MBE_PROCESS_FLAG_SILENCE | MBE_PROCESS_FLAG_REPEAT))
+                               == 0u);
+                        assert(run.s[0][2].Vl[0] == (W_TONE_HELD | W_AFRESH | (ad << 8) | tone_id));
+                        assert(history_equal(&run.s[0][1], &lost.s[0][1]));
+                        assert(samples_differ(run.out[0], lost.out[0]));
+                        /* The tone's second frame is the tone alone, from the
+                         * phases a fresh start and one frame give it, over the
+                         * filter ringing out what the first frame left. */
+                        mbe_parms phases;
+                        float want[160];
+                        mbe_initMbeParms(&phases, &cur, &enh);
+                        mbe_startToneAmbe2450(&phases, tone_id);
+                        r33_tone(want, d, &phases);
+                        r33_tone_after(want, d, &phases, &run.s[0][2]);
+                        assert(tone_frame_matches((enum r33_path)p, run.out[1], want, K_LIBRARY_FAST_MATH));
+                    }
+                }
+            }
+        }
+    }
+    puts("rate 33 b0 124/125: rows 0-15 erasures, 16-23 silence, 24-31 tone frames (valid or rejected), every path");
+}
+
+/* A Dataf stream from reset: the comfort-noise generator seeded once, then the
+ * frames given, each frame's flags, samples and three states kept. */
+static void
+dataf_stream(const char frames[][49], int n, const float* error_rates, struct path_run* run) {
+    mbe_parms s[3];
+    mbe_setThreadRngSeed(K_NOISE_SEED);
+    mbe_initMbeParms(&s[0], &s[1], &s[2]);
+    const int last = (n < K_ROW_FRAMES) ? n : K_ROW_FRAMES;
+    assert(last == n);
+    for (int f = 0; f < last; ++f) {
+        mbe_process_result r;
+        mbe_initProcessResult(&r);
+        if (error_rates[f] > 0.0f) {
+            s[1].errorRate = error_rates[f];
+        }
+        const int rc = mbe_processAmbe2450Dataf(run->out[f], &r, frames[f], &s[0], &s[1], &s[2]);
+        assert(rc >= 0);
+        (void)rc;
+        run->flags[f] = r.flags;
+        memcpy(run->s[f], s, sizeof(s));
+    }
+}
+
+/*
+ * b0 124 and 125 under row 16 arriving where a lost frame does something other
+ * than repeat speech: while a tone is held (a lost frame repeats the tone) and
+ * while the error rate already mutes (the frame is muted, the decoder's model
+ * going on). In each case, after three voice frames, the frame and the voice
+ * frame after it play exactly as with b0 121 in its place: flags, samples and
+ * the three states, frame by frame (b1 0, 7 and 15 at both codes).
+ */
+static void
+test_silence_rows_after_tone_and_mute(void) {
+    static struct path_run run, lost;
+    static const int rows[3] = {0, 7, 15};
+    for (int b0 = 124; b0 <= 125; ++b0) {
+        for (int k = 0; k < 3; ++k) {
+            const int fields[9] = {b0, rows[k], 10, 100, 40, 9, 5, 7, 2};
+            for (int held_tone = 0; held_tone <= 1; ++held_tone) {
+                char a[6][49], b[6][49];
+                float rates[6] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+                pack_b(a[0], k_voice_next);
+                pack_b(a[1], k_voice_loud);
+                pack_b(a[2], k_voice_reach);
+                if (held_tone) {
+                    pack_tone(a[3], 7);
+                } else {
+                    pack_b(a[3], k_voice_next);
+                    rates[4] = 0.2f; /* above 0.096 by the frame under test */
+                    rates[5] = 0.2f;
+                }
+                pack_b(a[4], fields);
+                pack_b(a[5], k_voice_next);
+                memcpy(b, a, sizeof(b));
+                pack_b(b[4], k_erasure);
+                dataf_stream((const char (*)[49])a, 6, rates, &run);
+                dataf_stream((const char (*)[49])b, 6, rates, &lost);
+                if (held_tone) {
+                    /* the held tone repeats */
+                    assert((run.flags[4] & (MBE_PROCESS_FLAG_ERASURE | MBE_PROCESS_FLAG_REPEAT))
+                           == (MBE_PROCESS_FLAG_ERASURE | MBE_PROCESS_FLAG_REPEAT));
+                    assert((run.flags[3] & MBE_PROCESS_FLAG_TONE) != 0u && run.s[3][2].Vl[0] != 0);
+                } else {
+                    assert((run.flags[4] & (MBE_PROCESS_FLAG_ERASURE | MBE_PROCESS_FLAG_MUTE))
+                           == (MBE_PROCESS_FLAG_ERASURE | MBE_PROCESS_FLAG_MUTE));
+                }
+                assert((run.flags[4] & MBE_PROCESS_FLAG_SILENCE) == 0u);
+                assert(runs_alike(&run, &lost, 6));
+            }
+        }
+    }
+    puts("rate 33 b0 124/125 under row 16: as b0 121 under a held tone and under the error-rate mute");
+}
+
 static double
 span_energy(const float* x, int from, int to) {
     double acc = 0.0;
@@ -1291,6 +1753,10 @@ stream_into_silence(struct stream* s, const int before[9], int silences) {
  *  - after a fully voiced frame, which leaves no unvoiced band, samples 80-159
  *    are the repeat's faded out linearly, plus the silence model's own noise
  *    rising, far below them.
+ * Both before the filter over time, which both frames pass through from one
+ * state: the repeat's samples are its rendering (repeat_reference_out())
+ * through the filter, and the silence frame's those of the same rendering
+ * held, then faded, through it.
  */
 static void
 test_silence_holds_previous_model(void) {
@@ -1303,20 +1769,28 @@ test_silence_holds_previous_model(void) {
         struct stream s;
         stream_into_silence(&s, before[k], 0);
         struct stream held = s;
+        const struct stream start = s;
+        float repeat[160], want[160], faded[160];
+        repeat_reference_out(repeat, &start, MBE_SYNTHESIS_CONTINUES, MBE_OUTPUT_UNLIMITED);
         stream_frame(&s, silence, 0, 0);
         stream_frame(&held, erasure, 0, 0);
         assert(has_flag(&s, MBE_PROCESS_FLAG_SILENCE));
         assert(has_flag(&held, MBE_PROCESS_FLAG_REPEAT) && !has_flag(&held, MBE_PROCESS_FLAG_MUTE));
+        r33_output(want, repeat, NULL, &start.prev_enh);
+        assert(close_to(held.out, want, 0, 160));
 
         assert(span_energy(held.out, 0, 80) > 80.0 * 50.0 * 50.0);
         for (int n = 0; n < 80; ++n) {
             assert(fabs((double)s.out[n] - (double)held.out[n]) <= 1e-3 * (1.0 + fabs((double)held.out[n])));
         }
         if (k == 0) {
+            for (int n = 0; n < 160; ++n) {
+                faded[n] = (n < 80) ? repeat[n] : (float)(1.0 - ((double)(n - 80) / 80.0)) * repeat[n];
+            }
+            r33_output(want, faded, NULL, &start.prev_enh);
             double residual = 0.0;
             for (int n = 80; n < 160; ++n) {
-                const double gain = 1.0 - ((double)(n - 80) / 80.0);
-                const double r = (double)s.out[n] - (gain * (double)held.out[n]);
+                const double r = (double)s.out[n] - (double)want[n];
                 residual += r * r;
             }
             assert(residual < 1e-4 * span_energy(held.out, 80, 160));
@@ -1333,12 +1807,17 @@ test_silence_holds_previous_model(void) {
  * or only below 500 Hz. After TWO silence frames the train has stopped (the
  * second has no voiced band at either end of either half), and the voiced
  * frame plays exactly as the twin that starts afresh; after an unvoiced frame
- * no train ran at all.
+ * no train ran at all. The mark also makes the voiced frame the frame after a
+ * heard silence frame, whose mid-frame mean reads the silence model at a fixed
+ * gain (test_frame_after_heard_silence()); both streams are kept out of that
+ * rule by a repeat count of 1 on the last frame (which nothing else in the
+ * voiced frame reads), so that the train alone tells them apart.
  */
 static double
 voiced_after_silence(const int before[9], int silences, float* out, float* afresh) {
     struct stream s;
     stream_into_silence(&s, before, silences);
+    s.prev_enh.repeatCount = 1;
     struct stream twin = s;
     twin.prev_enh.PHIl[0] = 0.0f;
     stream_frame_b(&s, k_voice_next, 0, 0);
@@ -1373,6 +1852,692 @@ test_pulse_train_through_one_silence_frame(void) {
     assert(float_array_bits_equal(out, afresh, 160));
 }
 
+/*
+ * The voice frame after a heard silence frame (docs/dvsi-parity.md, "Rate 33:
+ * the frame after a silence frame"; issue #219): its mid-frame mean reads the
+ * silence model at a fixed gain, 3.5, in place of the model's own, in its
+ * magnitudes and its phase source. Constructed frames only: a silence frame
+ * of this test's own quantizer values at b2 1 and b2 31, after loud speech.
+ *
+ * Each case is played twice from the same incoming states before the voice
+ * frame: as the stream left them, and as a twin whose last synthesized model
+ * carries a NaN gain, which no silence model the decode leaves holds and which
+ * nothing else in a voice frame reads (the history is prev_mp's), so the
+ * twin never takes the rule. The rule fires exactly where the two differ.
+ */
+enum silence_case {
+    SILENCE_HEARD,      /* voice, silence, voice: the rule */
+    SILENCE_REPEATED,   /* voice, silence, lost frame (repeat of it), voice */
+    SILENCE_MUTED,      /* voice, silence muted on the error rate, voice */
+    SILENCE_THEN_TONE,  /* voice, silence, tone, voice */
+    SILENCE_AFTER_TONE, /* voice, tone, silence (heard, from silence), voice: the rule */
+    SILENCE_AFTER_MUTE, /* voice, four lost frames (the 4th mutes), silence (heard), voice: the rule */
+    SILENCE_CASES
+};
+
+static void
+own_silence_frame(char d[49], int b2) {
+    const int b[9] = {124, 17, b2, 40, 70, 9, 6, 5, 3};
+    pack_b(d, b);
+}
+
+/* The stream up to (not including) the voice frame of case `c`. */
+static void
+lead_to_silence_case(struct stream* s, enum silence_case c, int b2) {
+    char silence[49], tone[49];
+    own_silence_frame(silence, b2);
+    pack_tone(tone, 50);
+    stream_init(s);
+    const int errors = (c == SILENCE_MUTED) ? 4 : 0;
+    for (int i = 0; i < 12; ++i) {
+        stream_frame_b(s, k_voice_loud, 0, errors);
+        assert(!has_flag(s, MBE_PROCESS_FLAG_MUTE));
+    }
+    if (c == SILENCE_AFTER_TONE) {
+        stream_frame(s, tone, 0, 0);
+        assert(has_flag(s, MBE_PROCESS_FLAG_TONE));
+    } else if (c == SILENCE_AFTER_MUTE) {
+        for (int i = 0; i < 4; ++i) {
+            stream_frame_b(s, k_erasure, 0, 0);
+        }
+        assert(has_flag(s, MBE_PROCESS_FLAG_MUTE));
+    }
+    /* An error count that takes the rate (0.95 r + 0.001064 n) to about
+     * 0.0985 on the silence frame, over the 0.096 that mutes, from which the
+     * voice frame's own count of 0 brings it back under (0.0936). */
+    const int muting = (int)lround((0.0985 - (0.95 * (double)s->prev.errorRate)) / 0.001064);
+    stream_frame(s, silence, 0, (c == SILENCE_MUTED) ? muting : 0);
+    assert(has_flag(s, MBE_PROCESS_FLAG_SILENCE));
+    assert(has_flag(s, MBE_PROCESS_FLAG_MUTE) == (c == SILENCE_MUTED));
+    if (c == SILENCE_REPEATED) {
+        stream_frame_b(s, k_erasure, 0, 0);
+        assert(has_flag(s, MBE_PROCESS_FLAG_REPEAT) && !has_flag(s, MBE_PROCESS_FLAG_MUTE));
+    } else if (c == SILENCE_THEN_TONE) {
+        stream_frame(s, tone, 0, 0);
+        assert(has_flag(s, MBE_PROCESS_FLAG_TONE));
+    }
+}
+
+/* The voice frame from `s` and from its NaN-gain twin; returns whether the two
+ * outputs differ. */
+static int
+voice_after_silence_case(const struct stream* before, const int voice[9], struct stream* s, struct stream* twin) {
+    const float nan = nanf("");
+    *s = *before;
+    *twin = *before;
+    twin->prev_enh.gamma = nan;
+    stream_frame_b(s, voice, 0, 0);
+    stream_frame_b(twin, voice, 0, 0);
+    assert((s->result.flags & ~MBE_PROCESS_FLAG_C0_VALID) == 0u);
+    assert(s->result.flags == twin->result.flags);
+    return !float_array_bits_equal(s->out, twin->out, 160);
+}
+
+/* A voice frame of V/UV row 20, a band-grid row, whose model carries its
+ * pulsed-row word in PHIl[0] (this test's own quantizer values). */
+static const int k_voice_grid[9] = {60, 20, 20, 200, 90, 17, 11, 3, 6};
+/* A voice frame loud enough after a heard silence frame to reach the rail. */
+static const int k_voice_rail[9] = {40, 0, 31, 100, 40, 9, 5, 7, 2};
+
+/* Whether every sample is finite, by its stored bit pattern (so under
+ * fast-math too). */
+static int
+samples_finite(const float* x, int n) {
+    for (int i = 0; i < n; ++i) {
+        uint32_t bits;
+        memcpy(&bits, &x[i], sizeof(bits));
+        if ((bits & UINT32_C(0x7FFFFFFF)) >= UINT32_C(0x7F800000)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/*
+ * The voice frame `voice` rendered, unlimited and continuing, from the state
+ * `before` with `last` as the last synthesized model: decoded against the
+ * history, enhanced and smoothed with the frame's error accounting (read from
+ * `after`). With `silent_own` the frame's own magnitudes are set to 0 after the
+ * enhancement and the smoothing (its smoothed voicing kept), so its own model and the mid-frame model
+ * (the log mean with a silent frame lies under the floor) play nothing: what is
+ * left is the last frame's own model and the unvoiced overlap from before.
+ */
+static void
+render_continuing(float out[160], const struct stream* before, const mbe_parms* last, const char voice[49],
+                  const struct stream* after, int silent_own) {
+    mbe_parms prev = before->prev;
+    mbe_parms enh = *last;
+    mbe_parms model = before->cur;
+    model.mutingThreshold = MBE_MUTING_THRESHOLD_AMBE;
+    model.errorRate = after->cur.errorRate;
+    model.errorCountTotal = after->cur.errorCountTotal;
+    model.errorCount4 = 0;
+    model.repeatCount = 0;
+    model.Vl[0] = 0;
+    const int kind = mbe_decodeAmbe2450Parms(voice, &model, &prev);
+    assert(kind == MBE_AMBE2450_FRAME_VOICE);
+    (void)kind;
+    const float rm0 = mbe_spectralAmpEnhanceWithRm0(&model, MBE_HIGH_BAND_GAIN_AMBE2450);
+    /* Smoothed as the frame is (it reads the last model's energy and
+     * threshold, not its magnitudes), then rendered without smoothing again, so
+     * that the silent-own renders keep the smoothed voicing and pulse times. */
+    mbe_applyAdaptiveSmoothingKeepingVoicing(&model, &before->prev_enh, rm0, MBE_AMPLITUDE_LIMIT_NONE);
+    if (silent_own) {
+        for (int l = 1; l <= model.L; ++l) {
+            model.Ml[l] = 0.0f;
+        }
+    }
+    enh.Vl[0] = 0;
+    mbe_synthesizeRepeatedSpeechStartf(out, &model, &enh, MBE_VOICED_SYNTHESIS_DVSI_AMBE2450, MBE_SYNTHESIS_CONTINUES,
+                                       MBE_OUTPUT_UNLIMITED);
+}
+
+/*
+ * The whole frame against a render that knows nothing of the rule. The rule
+ * moves the last synthesized model's two log2 readings in the mid-frame mean
+ * alone, by s = 3.5 - gamma; the last model's own model plays as synthesized.
+ * A continuing render from that model with its magnitudes times 2^s and its
+ * log2Ml plus s over its 15 harmonics (finite ones; a band read as silent or
+ * at the phase floor stays so) has the mid-frame model the rule builds, and
+ * the last model's own model moved too, which plays only where that model has
+ * a voiced band (only a caller's state voices a silence model: rate 33's
+ * adaptive smoothing voices none). The render is
+ * linear in the last model's own magnitudes, the pulse train set by the
+ * pitches and voicing alone, so that part is taken out and put back as
+ * synthesized: the same frame with its own magnitudes silent, from the moved
+ * model and from the model as it is (unvoiced overlap and noise alike in
+ * both). The sum runs through the filter over time from the stream's state
+ * and is limited at the rate-33 path's full scale, as the frame is
+ * (r33_output()).
+ * Every sample of both must be finite (by bit pattern), and they agree within
+ * 1e-4 of the frame's peak: the moved model is rounded to float where the rule
+ * moves the readings in binary64.
+ */
+static int
+matches_hand_shifted(const float* out, const struct stream* before, const char voice[49], const struct stream* after) {
+    mbe_parms moved = before->prev_enh;
+    const double s = 3.5 - (double)before->prev_enh.gamma;
+    for (int l = 1; l <= moved.L; ++l) {
+        moved.Ml[l] = (float)((double)before->prev_enh.Ml[l] * exp2(s));
+        uint32_t bits;
+        memcpy(&bits, &before->prev_enh.log2Ml[l], sizeof(bits));
+        if ((bits & UINT32_C(0x7FFFFFFF)) < UINT32_C(0x7F800000)) {
+            moved.log2Ml[l] = (float)((double)before->prev_enh.log2Ml[l] + s);
+        }
+    }
+    float whole[160], moved_own[160], own[160], sum[160], want[160];
+    render_continuing(whole, before, &moved, voice, after, 0);
+    render_continuing(moved_own, before, &moved, voice, after, 1);
+    render_continuing(own, before, &before->prev_enh, voice, after, 1);
+    for (int n = 0; n < 160; ++n) {
+        sum[n] = (float)(((double)whole[n] - (double)moved_own[n]) + (double)own[n]);
+    }
+    r33_output(want, sum, NULL, &before->prev_enh);
+    if (!samples_finite(out, 160) || !samples_finite(want, 160)) {
+        return 0;
+    }
+    const double bound = 1e-4 * (1.0 + peak_of(want, 160));
+    for (int n = 0; n < 160; ++n) {
+        if (fabs((double)out[n] - (double)want[n]) > bound) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* A stream into a heard silence frame of fields `pause`, after twelve frames
+ * of `speech`, every frame with `errors` protected-bit errors. */
+static void
+lead_into_silence(struct stream* s, const int speech[9], const int pause[9], int errors) {
+    stream_init(s);
+    for (int i = 0; i < 12; ++i) {
+        stream_frame_b(s, speech, 0, errors);
+    }
+    stream_frame_b(s, pause, 0, errors);
+    assert(has_flag(s, MBE_PROCESS_FLAG_SILENCE) && !has_flag(s, MBE_PROCESS_FLAG_MUTE));
+}
+
+/* The rule's checks on the voice frame `voice` after the state `before`, a
+ * heard silence frame's. */
+static void
+check_after_heard_silence(const struct stream* before, const int voice_b[9]) {
+    struct stream s, twin;
+    const int fires = voice_after_silence_case(before, voice_b, &s, &twin);
+    assert(fires);
+    (void)fires;
+    char voice[49];
+    float want[160], plain[160];
+    mbe_parms model, plain_model;
+    pack_b(voice, voice_b);
+    /* The rule renders as a synthesis told the frame follows a heard silence
+     * frame, and as the render above that knows nothing of it; the twin as an
+     * ordinary continuing one, each through the filter over time as the
+     * processor plays it; and the states either leaves are the same (the
+     * mean moves no state) but for the filter's delays, which follow the
+     * output. */
+    frame_reference(want, &model, before, voice, &s, MBE_SYNTHESIS_AFTER_SILENCE_FRAME);
+    frame_reference(plain, &plain_model, before, voice, &s, MBE_SYNTHESIS_CONTINUES);
+    const int by_hand = matches_hand_shifted(s.out, before, voice, &s);
+    assert(by_hand);
+    (void)by_hand;
+    assert(matches_reference(s.out, want, 160));
+    assert(matches_reference(twin.out, plain, 160));
+    assert(parms_equal_but_filter(&s.prev_enh, &twin.prev_enh) && parms_equal(&s.cur, &twin.cur)
+           && parms_equal(&s.prev, &twin.prev));
+    /* A triplet copied right after the silence frame plays as the original. */
+    struct stream copy = *before;
+    stream_frame_b(&copy, voice_b, 0, 0);
+    assert(float_array_bits_equal(copy.out, s.out, 160));
+}
+
+/* Whether the voice frame shifts from `forged`, the state before it. */
+static int
+forged_shifts(const struct stream* forged) {
+    struct stream s, twin;
+    return voice_after_silence_case(forged, k_voice_next, &s, &twin);
+}
+
+static void
+test_frame_after_heard_silence(void) {
+    const int levels[2] = {1, 31};
+    const int* voices[3] = {k_voice_next, k_voice_grid, k_voice_rail};
+    for (int v = 0; v < 3; ++v) {
+        for (int k = 0; k < 2; ++k) {
+            for (int c = 0; c < SILENCE_CASES; ++c) {
+                struct stream before, s, twin;
+                lead_to_silence_case(&before, (enum silence_case)c, levels[k]);
+                const int expected = (c == SILENCE_HEARD) || (c == SILENCE_AFTER_TONE) || (c == SILENCE_AFTER_MUTE);
+                if (expected) {
+                    check_after_heard_silence(&before, voices[v]);
+                } else {
+                    const int fires = voice_after_silence_case(&before, voices[v], &s, &twin);
+                    assert(!fires);
+                    (void)fires;
+                }
+            }
+        }
+    }
+    /* The rail: the loud successor after the b2-31 silence frame reaches it. */
+    {
+        struct stream before, s, twin;
+        lead_to_silence_case(&before, SILENCE_HEARD, 31);
+        (void)voice_after_silence_case(&before, k_voice_rail, &s, &twin);
+        assert(peak_abs(s.out) >= K_OUTPUT_UPPER);
+    }
+    /* A quiet silence model (gamma under 3.5: the rule raises it), after
+     * ordinary speech at b2 0. */
+    {
+        struct stream before;
+        const int quiet_pause[9] = {124, 17, 0, 40, 70, 9, 6, 5, 3};
+        lead_into_silence(&before, k_voice_next, quiet_pause, 0);
+        assert(before.prev_enh.gamma < 3.5f && before.prev_enh.gamma > 0.0f);
+        for (int v = 0; v < 3; ++v) {
+            check_after_heard_silence(&before, voices[v]);
+        }
+    }
+    /* A silence model with a voiced band: its own model plays it, which the
+     * rule leaves as synthesized. Rate 33's adaptive smoothing voices no band
+     * (test_smoothing_voices_no_band()), so a silence model heard under
+     * protected-bit errors (two on every frame) keeps the decode's voicing,
+     * none; the voicing is set here, as a caller's saved state may carry it
+     * (the rule reads no voicing). */
+    {
+        struct stream before;
+        const int smoothed_pause[9] = {124, 17, 31, 399, 121, 5, 10, 5, 7};
+        lead_into_silence(&before, k_voice_loud, smoothed_pause, 2);
+        int voiced = 0;
+        for (int l = 1; l <= before.prev_enh.L; ++l) {
+            voiced += before.prev_enh.Vl[l] == 1;
+        }
+        assert(voiced == 0);
+        (void)voiced;
+        for (int l = 1; l <= 4; ++l) {
+            before.prev_enh.Vl[l] = 1;
+        }
+        for (int v = 0; v < 3; ++v) {
+            check_after_heard_silence(&before, voices[v]);
+        }
+    }
+    /* The silence model as a decode leaves it, band by band (log2Ml within
+     * [-110, 116], Ml within [2^-116, 2^120]): at each bound the rule holds by
+     * the oracle; one float past it, or any value no decode writes, there is
+     * no shift at all, the frame plays the ordinary mean (as its NaN-gain twin
+     * does). */
+    const float inside_log2[2] = {116.0f, -110.0f};
+    for (int f = 0; f < 3; ++f) {
+        struct stream before;
+        lead_to_silence_case(&before, SILENCE_HEARD, 31);
+        if (f < 2) {
+            before.prev_enh.log2Ml[3] = inside_log2[f];
+        } else {
+            before.prev_enh.Ml[5] = 0x1p-116f;
+        }
+        check_after_heard_silence(&before, k_voice_next);
+    }
+    const float inf = INFINITY;
+    const float past_log2[7] = {
+        nextafterf(116.0f, inf), nextafterf(-110.0f, -inf), 1024.0f, 1200.0f, nanf(""), inf, -inf};
+    const float past_ml[9] = {0.0f,    -0.0f,    -1.0f, FLT_MIN, nextafterf(0x1p-116f, 0.0f), nextafterf(0x1p120f, inf),
+                              FLT_MAX, nanf(""), inf};
+    for (int f = 0; f < 16; ++f) {
+        struct stream before;
+        lead_to_silence_case(&before, SILENCE_HEARD, 31);
+        if (f < 7) {
+            before.prev_enh.log2Ml[3] = past_log2[f];
+        } else {
+            before.prev_enh.Ml[5] = past_ml[f - 7];
+        }
+        const int shifts = forged_shifts(&before);
+        assert(!shifts);
+        (void)shifts;
+    }
+    /* After the smoothed-voiced silence model, a successor whose smoothing
+     * moves its voicing: the oracle keeps the successor as smoothed. */
+    {
+        struct stream before;
+        const int smoothed_pause[9] = {124, 17, 31, 399, 121, 5, 10, 5, 7};
+        const int successor[9] = {0, 16, 30, 100, 40, 9, 5, 7, 2};
+        lead_into_silence(&before, k_voice_loud, smoothed_pause, 2);
+        check_after_heard_silence(&before, successor);
+    }
+}
+
+/*
+ * What the rule reads is caller state: the last synthesized model counts as a
+ * heard silence frame only with no held tone (a valid ID) and no start-afresh
+ * bit in its word, the held mark, a repeat count of 0, 15 bands at the silence
+ * pitch by bit pattern and a gain by bit pattern within what a silence frame
+ * decodes to ([-4.0, 13.374496]). Each forgery of the state a heard silence
+ * frame leaves plays as its own NaN-gain twin (no shift); each gain within the
+ * bounds, the ends included, shifts (but 3.5 itself, a shift of zero, which
+ * plays as the twin bit for bit). The word is read as the frame's start reads
+ * it (ambe2450_take_snapshot()): a held bit with an ID rate 33 does not play
+ * (255) is no held tone, and other bits are not read, so a word of either kind
+ * without the start-afresh bit leaves the frame as it plays with no word.
+ */
+static void
+test_frame_after_forged_silence(void) {
+    struct stream before, s, twin;
+    lead_to_silence_case(&before, SILENCE_HEARD, 31);
+    const int heard = voice_after_silence_case(&before, k_voice_next, &s, &twin);
+    assert(heard);
+    (void)heard;
+    const float inf = INFINITY;
+    const float out_of_bounds[] = {nanf(""), -nanf(""), inf, -inf, nextafterf(13.374496f, inf), nextafterf(-4.0f, -inf),
+                                   1e30f,    -FLT_MAX};
+    for (size_t i = 0; i < sizeof(out_of_bounds) / sizeof(out_of_bounds[0]); ++i) {
+        struct stream forged = before;
+        forged.prev_enh.gamma = out_of_bounds[i];
+        const int shifts = forged_shifts(&forged);
+        assert(!shifts);
+        (void)shifts;
+    }
+    const float within[] = {13.374496f, -4.0f, 0.0f, -0.0f, nextafterf(3.5f, inf), FLT_MIN};
+    for (size_t i = 0; i < sizeof(within) / sizeof(within[0]); ++i) {
+        struct stream forged = before;
+        forged.prev_enh.gamma = within[i];
+        const int shifts = forged_shifts(&forged);
+        assert(shifts);
+        (void)shifts;
+    }
+    struct stream zero = before;
+    zero.prev_enh.gamma = 3.5f;
+    const int zero_shifts = forged_shifts(&zero);
+    assert(!zero_shifts);
+    (void)zero_shifts;
+    for (int f = 0; f < 8; ++f) {
+        struct stream forged = before;
+        switch (f) {
+            case 0: forged.prev_enh.L = 14; break;
+            case 1: forged.prev_enh.L = 16; break;
+            case 2: forged.prev_enh.w0 = nextafterf(forged.prev_enh.w0, inf); break;
+            case 3: forged.prev_enh.repeatCount = 1; break;
+            case 4: forged.prev_enh.repeatCount = -1; break;
+            case 5: forged.prev_enh.PHIl[0] = 0.0f; break;
+            case 6: forged.prev_enh.Vl[0] = W_AFRESH; break;
+            default: forged.prev_enh.Vl[0] = tone_word(50); break;
+        }
+        const int shifts = forged_shifts(&forged);
+        assert(!shifts);
+        (void)shifts;
+    }
+    /* Words that are no held tone and carry no start-afresh bit: the frame
+     * plays as with no word, shift included. */
+    const int ignored[2] = {W_TONE_HELD | (127 << 8) | 255, 1};
+    for (int w = 0; w < 2; ++w) {
+        struct stream forged = before, f_out, f_twin;
+        forged.prev_enh.Vl[0] = ignored[w];
+        const int shifts = voice_after_silence_case(&forged, k_voice_next, &f_out, &f_twin);
+        assert(shifts && float_array_bits_equal(f_out.out, s.out, 160));
+        (void)shifts;
+    }
+}
+
+/* Two mid-frame models alike in every field, bit for bit. */
+static int
+mid_models_equal(const struct mbe_subframe_model* a, const struct mbe_subframe_model* b) {
+    if (a->L != b->L || !float_bits_equal(a->w0, b->w0) || a->any_voiced != b->any_voiced
+        || a->any_pulsed != b->any_pulsed) {
+        return 0;
+    }
+    for (int l = 0; l < 57; ++l) {
+        if (a->voiced[l] != b->voiced[l] || !float_bits_equal(a->magnitude[l], b->magnitude[l])
+            || !float_bits_equal(a->phase[l], b->phase[l])) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/*
+ * The rule's mid-frame model against an oracle, through the private
+ * interface: the previous model (a heard silence frame's, b2 31, after loud
+ * speech) shifted by hand, its magnitudes times 2^s and its log2Ml plus s over
+ * its 15 harmonics, s = 3.5 - gamma, and read as an ordinary previous model,
+ * gives the same mid-frame model as the rule within rounding (the hand-shifted
+ * model is rounded to float where the rule shifts in binary64). Only the
+ * rate-33 rendering honours the start: under D-STAR's, P25's and ProVoice's
+ * selectors the model and a whole rendered frame (samples and state; the
+ * renderer adds to its buffer, zeroed first) are those of
+ * MBE_SYNTHESIS_CONTINUES, bit for bit.
+ */
+static void
+test_silence_mean_oracle(void) {
+    struct stream before;
+    lead_to_silence_case(&before, SILENCE_HEARD, 31);
+    mbe_parms prev = before.prev_enh;
+    mbe_parms cur = before.cur;
+    mbe_parms history = before.prev;
+    char voice[49];
+    pack_b(voice, k_voice_next);
+    prev.Vl[0] = 0;
+    const int kind = mbe_decodeAmbe2450Parms(voice, &cur, &history);
+    assert(kind == MBE_AMBE2450_FRAME_VOICE);
+    (void)kind;
+    (void)mbe_spectralAmpEnhanceWithRm0(&cur, MBE_HIGH_BAND_GAIN_AMBE2450);
+
+    double shift = 0.0;
+    const int counts = mbe_ambe2450_silence_mean_shift(&prev, &shift);
+    assert(counts);
+    (void)counts;
+    const double expected = 3.5 - (double)prev.gamma;
+    uint64_t shift_bits, expected_bits;
+    memcpy(&shift_bits, &shift, sizeof(shift_bits));
+    memcpy(&expected_bits, &expected, sizeof(expected_bits));
+    assert(shift_bits == expected_bits && shift < -5.0);
+    (void)shift_bits;
+    (void)expected_bits;
+
+    struct mbe_subframe_model rule, plain, oracle;
+    mbe_subframe_mid_model(&prev, &cur, 0, MBE_SYNTHESIS_AFTER_SILENCE_FRAME, MBE_VOICED_SYNTHESIS_DVSI_AMBE2450,
+                           &rule);
+    mbe_subframe_mid_model(&prev, &cur, 0, MBE_SYNTHESIS_CONTINUES, MBE_VOICED_SYNTHESIS_DVSI_AMBE2450, &plain);
+    mbe_parms shifted = prev;
+    for (int l = 1; l <= prev.L; ++l) {
+        shifted.Ml[l] = (float)((double)prev.Ml[l] * exp2(shift));
+        shifted.log2Ml[l] = (float)((double)prev.log2Ml[l] + shift);
+    }
+    mbe_subframe_mid_model(&shifted, &cur, 0, MBE_SYNTHESIS_CONTINUES, MBE_VOICED_SYNTHESIS_DVSI_AMBE2450, &oracle);
+    assert(rule.L == oracle.L && float_bits_equal(rule.w0, oracle.w0) && rule.L == plain.L);
+    int moved = 0;
+    for (int l = 1; l <= rule.L; ++l) {
+        assert(rule.voiced[l] == oracle.voiced[l]);
+        assert(fabs((double)rule.magnitude[l] - (double)oracle.magnitude[l])
+               <= 1e-5 * (1.0 + fabs((double)oracle.magnitude[l])));
+        const double turn = remainder((double)rule.phase[l] - (double)oracle.phase[l], 2.0 * M_PI);
+        assert(fabs(turn) <= 1e-4);
+        (void)turn;
+        moved += !float_bits_equal(rule.magnitude[l], plain.magnitude[l]);
+    }
+    assert(moved == rule.L);
+    (void)moved;
+
+    const enum mbe_voiced_synthesis others[3] = {MBE_VOICED_SYNTHESIS_DVSI, MBE_VOICED_SYNTHESIS_DVSI_IMBE,
+                                                 MBE_VOICED_SYNTHESIS_DVSI_PROVOICE};
+
+    for (int r = 0; r < 3; ++r) {
+        struct mbe_subframe_model a, b;
+        mbe_subframe_mid_model(&prev, &cur, 0, MBE_SYNTHESIS_AFTER_SILENCE_FRAME, others[r], &a);
+        mbe_subframe_mid_model(&prev, &cur, 0, MBE_SYNTHESIS_CONTINUES, others[r], &b);
+        assert(mid_models_equal(&a, &b));
+        float out_a[160] = {0}, out_b[160] = {0};
+        mbe_parms cur_a = cur, cur_b = cur;
+        mbe_synthesize_subframes(out_a, &cur_a, &prev, NULL, 1.0f, MBE_SYNTHESIS_AFTER_SILENCE_FRAME, others[r]);
+        mbe_synthesize_subframes(out_b, &cur_b, &prev, NULL, 1.0f, MBE_SYNTHESIS_CONTINUES, others[r]);
+        assert(float_array_bits_equal(out_a, out_b, 160) && parms_equal(&cur_a, &cur_b));
+    }
+    /* In the rate-33 rendering the frame plays otherwise and leaves the same state. */
+    float out_a[160] = {0}, out_b[160] = {0};
+    mbe_parms cur_a = cur, cur_b = cur;
+    mbe_synthesize_subframes(out_a, &cur_a, &prev, NULL, 1.0f, MBE_SYNTHESIS_AFTER_SILENCE_FRAME,
+                             MBE_VOICED_SYNTHESIS_DVSI_AMBE2450);
+    mbe_synthesize_subframes(out_b, &cur_b, &prev, NULL, 1.0f, MBE_SYNTHESIS_CONTINUES,
+                             MBE_VOICED_SYNTHESIS_DVSI_AMBE2450);
+    assert(!float_array_bits_equal(out_a, out_b, 160) && parms_equal(&cur_a, &cur_b));
+    mbe_parms adv_a = cur, adv_b = cur;
+    mbe_advance_subframes(&adv_a, &prev, MBE_SYNTHESIS_AFTER_SILENCE_FRAME, MBE_VOICED_SYNTHESIS_DVSI_AMBE2450);
+    mbe_advance_subframes(&adv_b, &prev, MBE_SYNTHESIS_CONTINUES, MBE_VOICED_SYNTHESIS_DVSI_AMBE2450);
+    assert(parms_equal(&adv_a, &adv_b));
+
+    /* A silence frame after a heard silence frame holds the previous model at mid-frame
+     * (MBE_FRAME_MARK_PREVIOUS_HELD), so the start cannot move it: the processor's test that the frame is a
+     * voice frame changes no output, and the mid-frame model is the same either way. */
+    {
+        struct mbe_subframe_model a, b;
+        mbe_subframe_mid_model(&prev, &prev, 0, MBE_SYNTHESIS_AFTER_SILENCE_FRAME, MBE_VOICED_SYNTHESIS_DVSI_AMBE2450,
+                               &a);
+        mbe_subframe_mid_model(&prev, &prev, 0, MBE_SYNTHESIS_CONTINUES, MBE_VOICED_SYNTHESIS_DVSI_AMBE2450, &b);
+        assert(mid_models_equal(&a, &b));
+    }
+
+    /* The silence model as the decode leaves it, and nothing else. */
+    const float inf = INFINITY;
+    for (int f = 0; f < 6; ++f) {
+        mbe_parms forged = prev;
+        switch (f) {
+            case 0: forged.L = MBE_AMBE_SILENCE_L; break;
+            case 1: forged.w0 = nextafterf(prev.w0, 0.0f); break;
+            case 2: forged.gamma = nanf(""); break;
+            case 3: forged.gamma = inf; break;
+            case 4: forged.gamma = nextafterf(13.374496f, inf); break;
+            default: forged.gamma = nextafterf(-4.0f, -inf); break;
+        }
+        double unused = 0.0;
+        const int forged_counts = mbe_ambe2450_silence_mean_shift(&forged, &unused);
+        assert(!forged_counts);
+        (void)forged_counts;
+        struct mbe_subframe_model a, b;
+        mbe_subframe_mid_model(&forged, &cur, 0, MBE_SYNTHESIS_AFTER_SILENCE_FRAME, MBE_VOICED_SYNTHESIS_DVSI_AMBE2450,
+                               &a);
+        mbe_subframe_mid_model(&forged, &cur, 0, MBE_SYNTHESIS_CONTINUES, MBE_VOICED_SYNTHESIS_DVSI_AMBE2450, &b);
+        assert(mid_models_equal(&a, &b));
+    }
+}
+
+/*
+ * The rule's mid-frame model at the bounds of what a decode writes into a
+ * silence model's band, read where it counts most: the current frame has the
+ * lowest pitch (b0 119, 56 harmonics), so that the mid-frame model has more
+ * bands than the silence model's 15 and reads its bands between two of them.
+ * At a bound (log2Ml 116 or -110, Ml 2^-116 or 2^120) the rule's model equals
+ * the hand-shifted one (magnitudes relatively, 1e-5 of the oracle's, phases
+ * within 1e-4); one float past a bound, and at any value no decode writes, the
+ * rule takes no shift and its model is the ordinary one, bit for bit.
+ */
+static void
+test_silence_mean_oracle_silent_bands(void) {
+    const int low[9] = {119, 5, 20, 200, 90, 17, 11, 3, 6};
+    const float inf = INFINITY;
+    const float log2_cases[11] = {
+        116.0f, -110.0f, nextafterf(116.0f, inf), nextafterf(-110.0f, -inf), 1024.0f, 1200.0f, nanf(""), -inf, 0.0f,
+        0.0f,   0.0f};
+    const float ml_cases[11] = {0, 0, 0, 0, 0, 0, 0, 0, 0x1p-116f, 0x1p120f, FLT_MIN};
+    for (int f = 0; f < 19; ++f) {
+        struct stream before;
+        lead_to_silence_case(&before, SILENCE_HEARD, 31);
+        mbe_parms prev = before.prev_enh;
+        mbe_parms cur = before.cur;
+        mbe_parms history = before.prev;
+        char voice[49];
+        pack_b(voice, low);
+        prev.Vl[0] = 0;
+        int inside;
+        if (f < 8) {
+            prev.log2Ml[3] = log2_cases[f];
+            inside = f < 2;
+        } else if (f < 11) {
+            prev.Ml[5] = ml_cases[f];
+            inside = f < 10;
+        } else {
+            const float past_ml[8] = {0.0f,    -0.0f,    -1.0f, nextafterf(0x1p-116f, 0.0f), nextafterf(0x1p120f, inf),
+                                      FLT_MAX, nanf(""), inf};
+            prev.Ml[5] = past_ml[f - 11];
+            inside = 0;
+        }
+        const int kind = mbe_decodeAmbe2450Parms(voice, &cur, &history);
+        assert(kind == MBE_AMBE2450_FRAME_VOICE);
+        (void)kind;
+        (void)mbe_spectralAmpEnhanceWithRm0(&cur, MBE_HIGH_BAND_GAIN_AMBE2450);
+        double shift = 0.0;
+        const int counts = mbe_ambe2450_silence_mean_shift(&prev, &shift);
+        assert(counts == inside);
+        (void)counts;
+        struct mbe_subframe_model rule, oracle;
+        mbe_subframe_mid_model(&prev, &cur, 0, MBE_SYNTHESIS_AFTER_SILENCE_FRAME, MBE_VOICED_SYNTHESIS_DVSI_AMBE2450,
+                               &rule);
+        if (!inside) {
+            mbe_subframe_mid_model(&prev, &cur, 0, MBE_SYNTHESIS_CONTINUES, MBE_VOICED_SYNTHESIS_DVSI_AMBE2450,
+                                   &oracle);
+            assert(mid_models_equal(&rule, &oracle));
+            continue;
+        }
+        mbe_parms shifted = prev;
+        for (int l = 1; l <= prev.L; ++l) {
+            shifted.Ml[l] = (float)((double)prev.Ml[l] * exp2(shift));
+            shifted.log2Ml[l] = (float)((double)prev.log2Ml[l] + shift);
+        }
+        mbe_subframe_mid_model(&shifted, &cur, 0, MBE_SYNTHESIS_CONTINUES, MBE_VOICED_SYNTHESIS_DVSI_AMBE2450, &oracle);
+        assert(rule.L == oracle.L && rule.L > prev.L);
+        for (int l = 1; l <= rule.L; ++l) {
+            assert(rule.voiced[l] == oracle.voiced[l]);
+            assert(fabs((double)rule.magnitude[l] - (double)oracle.magnitude[l])
+                   <= 1e-5 * fabs((double)oracle.magnitude[l]) + 1e-35);
+            const double turn = remainder((double)rule.phase[l] - (double)oracle.phase[l], 2.0 * M_PI);
+            assert(fabs(turn) <= 1e-4);
+            (void)turn;
+        }
+    }
+}
+
+/*
+ * The bounds of the gain mbe_ambe2450_silence_mean_shift() accepts are the
+ * ends of what the decoder gives a silence frame: b2 31 over the capped
+ * history of 13 (13.374496f) and b2 0 over a history of b2-0 frames at their
+ * floor, -4 (from which a silence frame at b2 0 decodes -4.0f itself).
+ */
+static void
+test_silence_gain_bounds_are_the_decoders(void) {
+    char loud[49], quiet[49], top[49], bottom[49];
+    const int b_loud[9] = {40, 3, 31, 100, 40, 9, 5, 7, 2};
+    const int b_quiet[9] = {40, 3, 0, 100, 40, 9, 5, 7, 2};
+    pack_b(loud, b_loud);
+    pack_b(quiet, b_quiet);
+    own_silence_frame(top, 31);
+    own_silence_frame(bottom, 0);
+    mbe_parms cur, prev, enh;
+    mbe_initMbeParms(&cur, &prev, &enh);
+    for (int i = 0; i < 40; ++i) {
+        const int kind = mbe_decodeAmbe2450Parms(loud, &cur, &prev);
+        assert(kind == MBE_AMBE2450_FRAME_VOICE);
+        (void)kind;
+        prev = cur;
+    }
+    assert(float_bits_equal(prev.gamma, 13.0f));
+    const int top_kind = mbe_decodeAmbe2450Parms(top, &cur, &prev);
+    assert(top_kind == MBE_AMBE2450_FRAME_VOICE);
+    (void)top_kind;
+    assert(float_bits_equal(cur.gamma, 13.374496f));
+    double shift = 0.0;
+    const int top_counts = mbe_ambe2450_silence_mean_shift(&cur, &shift);
+    assert(top_counts);
+    (void)top_counts;
+    for (int i = 0; i < 200; ++i) {
+        const int kind = mbe_decodeAmbe2450Parms(quiet, &cur, &prev);
+        assert(kind == MBE_AMBE2450_FRAME_VOICE);
+        (void)kind;
+        prev = cur;
+    }
+    assert(float_bits_equal(prev.gamma, -4.0f));
+    const int bottom_kind = mbe_decodeAmbe2450Parms(bottom, &cur, &prev);
+    assert(bottom_kind == MBE_AMBE2450_FRAME_VOICE);
+    (void)bottom_kind;
+    assert(float_bits_equal(cur.gamma, -4.0f));
+    const int bottom_counts = mbe_ambe2450_silence_mean_shift(&cur, &shift);
+    assert(bottom_counts);
+    (void)bottom_counts;
+    (void)shift;
+}
+
 /* Consecutive silence frames: each plays the 15-band model at its level and
  * the history stays the last voice frame's. */
 static void
@@ -1389,7 +2554,9 @@ test_consecutive_silence_frames(void) {
         assert(s.prev_enh.L == 15);
         assert(float_bits_equal(s.prev_enh.PHIl[0], k_mark_previous_held));
         assert(history_equal(&s.prev, &history));
-        level[i] = rms(s.out);
+        /* From the second on, its second half: the filter over time has rung
+         * out the fade of the first by then. */
+        level[i] = (i == 0) ? rms(s.out) : sqrt(span_energy(s.out, 80, 160) / 80.0);
         /* From the second on, nothing voiced is left to run on. */
         assert(i == 0 || float_bits_equal(s.prev_enh.noiseOverlap[0], 0.0f));
     }
@@ -1555,10 +2722,7 @@ test_frame_after_tone(void) {
         stream_frame(&s, voice, 0, 0);
         assert(s.result.flags == MBE_PROCESS_FLAG_C0_VALID);
         frame_reference_out(speech, &model, &before, voice, &s, MBE_SYNTHESIS_FROM_SILENCE, MBE_OUTPUT_UNLIMITED);
-        for (int n = 0; n < 160; ++n) {
-            want[n] = speech[n] + tail[n];
-        }
-        limit_sum(want, 160);
+        r33_output(want, speech, tail, &before.prev_enh);
         assert(close_mix(s.out, want, speech, tail, 0, 160));
         assert(!tones_sound() || peak_abs(tail) > 1000.0f);
         assert(model_equal(&s.prev_enh, &model));
@@ -1566,7 +2730,8 @@ test_frame_after_tone(void) {
         assert(s.cur.repeatCount == 0);
         released = s;
         stream_frame(&s, voice, 0, 0);
-        frame_reference(want, &model, &released, voice, &s, MBE_SYNTHESIS_CONTINUES);
+        frame_reference_out(speech, &model, &released, voice, &s, MBE_SYNTHESIS_CONTINUES, MBE_OUTPUT_UNLIMITED);
+        r33_output(want, speech, NULL, &released.prev_enh);
         assert(close_to(s.out, want, 0, 160));
     }
 }
@@ -1645,8 +2810,8 @@ test_rows_13_15_17_mid_voicing(void) {
                 assert(cur.Vl[l] == own);
             }
             struct mbe_subframe_model mid;
-            mbe_subframe_mid_model(&prev, &cur, mbe_voicing_onset_delay(&cur) != 0, MBE_VOICED_SYNTHESIS_DVSI_AMBE2450,
-                                   &mid);
+            mbe_subframe_mid_model(&prev, &cur, mbe_voicing_onset_delay(&cur) != 0, MBE_SYNTHESIS_CONTINUES,
+                                   MBE_VOICED_SYNTHESIS_DVSI_AMBE2450, &mid);
             const double mid_f0 = (double)mid.w0 * 8000.0 / (2.0 * M_PI);
             const double top = (rows[r] == 13) ? 1000.0 : ((rows[r] == 17) ? 500.0 : 0.0);
             for (int l = 1; l <= mid.L; ++l) {
@@ -1706,7 +2871,7 @@ test_repeat_of_rows_13_15_17(void) {
         stream_frame_b(&s, rows[r], 0, 0);
         assert(mbe_frame_mark(&s.prev_enh) != MBE_FRAME_MARK_NONE);
         struct stream before = s;
-        repeat_reference_out(marked, &before, MBE_SYNTHESIS_CONTINUES, MBE_OUTPUT_LIMITED);
+        repeat_reference(marked, &before, MBE_SYNTHESIS_CONTINUES);
         mbe_set_frame_mark(&before.prev_enh, MBE_FRAME_MARK_NONE);
         repeat_reference(want, &before, MBE_SYNTHESIS_CONTINUES);
         stream_frame(&s, erasure, 0, 0);
@@ -1803,16 +2968,14 @@ test_p25_mark_in_state(void) {
 }
 
 /* The output a first muted frame plays over the last synthesized frame
- * `last`: its fade plus the mute noise. */
+ * `last`: its fade plus the mute noise, through the filter over time from the
+ * state `last` stored, limited (r33_output()). */
 static void
 faded_mute_reference(float want[160], const mbe_parms* last, mbe_parms* faded) {
-    float noise[160];
-    fade_reference(want, last, faded);
+    float noise[160], fade[160];
+    fade_reference(fade, last, faded);
     mute_noise_reference(noise);
-    for (int n = 0; n < 160; ++n) {
-        want[n] += noise[n];
-    }
-    limit_sum(want, 160);
+    r33_output_sum(want, fade, noise, last);
 }
 
 /*
@@ -1820,7 +2983,9 @@ faded_mute_reference(float want[160], const mbe_parms* last, mbe_parms* faded) {
  * last frame here is voiced in every band and leaves no unvoiced overlap, so
  * its repeat is its harmonics held, and the first muted frame is that repeat
  * times (1 - n / 80) over the first 80 samples, plus the noise, and the noise
- * alone after them; at the repeat limit and at an error-rate mute.
+ * alone after them, both through the filter over time from the same state (the
+ * twin's repeat is its rendering, repeat_reference_out(), through it); at the
+ * repeat limit and at an error-rate mute.
  */
 static void
 test_mute_fades_the_last_frame(void) {
@@ -1838,23 +3003,31 @@ test_mute_fades_the_last_frame(void) {
             s.prev.repeatCount = MBE_MAX_FRAME_REPEATS - 1;
         }
         struct stream twin = s;
+        const struct stream start = s;
         twin.prev.errorRate = 0.0f;
         twin.prev.repeatCount = 0;
+        float repeat[160], want[160];
+        repeat_reference_out(repeat, &start, MBE_SYNTHESIS_CONTINUES, MBE_OUTPUT_UNLIMITED);
         stream_frame(&twin, erasure, 0, 0);
         assert(!has_flag(&twin, MBE_PROCESS_FLAG_MUTE));
+        r33_output(want, repeat, NULL, &start.prev_enh);
+        assert(close_to(twin.out, want, 0, 160));
         stream_frame(&s, erasure, 0, 0);
         assert(has_flag(&s, MBE_PROCESS_FLAG_MUTE));
 
+        for (int n = 0; n < 160; ++n) {
+            const float gain = (n < 80) ? 1.0f - ((float)n / 80.0f) : 0.0f;
+            repeat[n] = noise[n] + (gain * repeat[n]);
+        }
+        r33_output(want, repeat, NULL, &start.prev_enh);
         double residual = 0.0, energy = 0.0;
         for (int n = 0; n < 160; ++n) {
-            const double gain = (n < 80) ? 1.0 - ((double)n / 80.0) : 0.0;
-            const double r = (double)s.out[n] - (double)noise[n] - (gain * (double)twin.out[n]);
+            const double r = (double)s.out[n] - (double)want[n];
             residual += r * r;
             energy += (n < 80) ? (double)twin.out[n] * (double)twin.out[n] : 0.0;
         }
         assert(energy > 80.0 * 50.0 * 50.0);
         assert(residual < 1e-4 * energy);
-        assert(noise_span_matches(s.out, noise));
         (void)residual;
         (void)energy;
     }
@@ -1897,8 +3070,7 @@ test_mute_onsets(void) {
         mute_noise_reference(noise);
         stream_frame(&s, frame, 0, 0);
         assert(close_to(s.out, want, 0, 160));
-        assert(second_half_is_noise(s.out));
-        assert(noise_span_matches(s.out, noise));
+        (void)noise;
         assert(peak_abs(want) > 5.0f);
         assert(has_flag(&s, MBE_PROCESS_FLAG_SILENCE) == (kind == 1));
         assert(has_flag(&s, MBE_PROCESS_FLAG_REPEAT) == (kind >= 2));
@@ -1924,9 +3096,10 @@ test_mute_onsets(void) {
  * repeating it, then the 4th; and voice, a silence frame, then a voice frame
  * the error rate mutes. The faded copy carries no frame mark, so the silence
  * frame's mark (hold the model before to mid-frame) cannot carry the model at
- * full level into the second half: that half is the mute noise alone, and
- * the first is the fade against the reference plus the noise, never above the
- * repeats' peak plus the noise. The same after a V/UV row-15 frame, whose
+ * full level into the second half: there the filter over time rings the fade
+ * out under the mute noise, under a hundredth of the first half's energy, and
+ * the frame is the fade against the reference plus the noise, through the
+ * filter. The same after a V/UV row-15 frame, whose
  * late-onset mark the fade does not depend on either. The kept model keeps a
  * silence frame's mark; a row-15 frame's goes with no repeat of it (a repeat
  * plays the repeated model's own voicing through), so after the erasures the
@@ -1971,9 +3144,9 @@ test_mute_after_silence_frame(void) {
         stream_frame(&s, by_rate ? voice : erasure, 0, 0);
         assert(has_flag(&s, MBE_PROCESS_FLAG_MUTE));
         assert(close_to(s.out, want, 0, 160));
-        assert(second_half_is_noise(s.out));
-        assert(noise_span_matches(s.out, noise));
-        assert(peak_abs(s.out) * 7.0f <= (repeat_peak * 7.0f) + MBE_AMBE_MUTE_NOISE_AMPLITUDE + 1e-3f);
+        (void)noise;
+        assert(span_energy(s.out, 80, 160) < 0.01 * span_energy(s.out, 0, 80));
+        assert(peak_abs(s.out) <= 1.5f * repeat_peak);
         assert(peak_abs(s.out) * 7.0f > 2.0f * MBE_AMBE_MUTE_NOISE_AMPLITUDE);
         /* The kept model keeps a silence frame's mark, not a row's. */
         if (!by_rate) {
@@ -2006,12 +3179,8 @@ test_mute_fades_a_held_tone(void) {
     stream_frame(&s, voice, 0, 0);
     assert(has_flag(&s, MBE_PROCESS_FLAG_MUTE) && !has_flag(&s, MBE_PROCESS_FLAG_TONE));
     float want[160];
-    for (int n = 0; n < 160; ++n) {
-        want[n] = tail[n] + noise[n];
-    }
-    limit_sum(want, 160);
+    r33_output(want, noise, tail, &before.prev_enh);
     assert(close_mix(s.out, want, tail, noise, 0, 160));
-    assert(noise_span_matches(s.out, noise));
     assert(!tones_sound() || peak_abs(tail) > 100.0f);
     mbe_parms own;
     own_model_reference(&own, &before, voice, &s);
@@ -2038,9 +3207,11 @@ test_mute_first_frame(void) {
             s.prev.errorRate = 0.2f;
         }
         const mbe_parms enh_before = s.prev_enh;
+        float want[160];
+        r33_output(want, noise, NULL, &enh_before);
         stream_frame(&s, invalid ? erasure : voice, 0, 0);
         assert(has_flag(&s, MBE_PROCESS_FLAG_MUTE));
-        assert(matches_reference(s.out, noise, 160));
+        assert(matches_reference(s.out, want, 160));
         assert(s.prev_enh.Vl[0] == W_AFRESH && s.cur.Vl[0] == 0);
         assert(overlap_cleared(&s.prev_enh));
         assert(float_bits_equal(s.prev_enh.noiseSeed, generator_after(-1.0f, 1)));
@@ -2068,21 +3239,23 @@ span_difference(const float* a, const float* b, int from, int to) {
 /*
  * The frame `d` released after the stream's mute, and the frame after it:
  * the first is synthesized from the kept model, starting from silence (its
- * sample 0 is 0), and consumes the request; the second continues from it as
- * any frame does. Both against renderings from the same state. `released`
- * receives the stream after the first.
+ * rendering's sample 0 is 0, before the filter over time, which rings out
+ * the mute's noise over it), and consumes the request; the second continues
+ * from it as any frame does. Both against renderings from the same state.
+ * `released` receives the stream after the first.
  */
 static void
 assert_release(struct stream* s, const char d[49], struct stream* released) {
     const struct stream before = *s;
-    float want[160], next_want[160];
+    float want[160], next_want[160], rendering[160];
     mbe_parms model, next_model;
     assert(start_of(&before) == MBE_SYNTHESIS_FROM_SILENCE);
     stream_frame(s, d, 0, 0);
     assert(!has_flag(s, MBE_PROCESS_FLAG_MUTE) && !has_flag(s, MBE_PROCESS_FLAG_REPEAT));
     frame_reference(want, &model, &before, d, s, MBE_SYNTHESIS_FROM_SILENCE);
+    frame_reference_out(rendering, &next_model, &before, d, s, MBE_SYNTHESIS_FROM_SILENCE, MBE_OUTPUT_UNLIMITED);
     assert(close_to(s->out, want, 0, 160));
-    assert(fabsf(s->out[0]) < 1e-6f);
+    assert(fabsf(rendering[0]) < 1e-6f);
     assert(span_energy(want, 0, 160) > 160.0);
     assert(model_equal(&s->prev_enh, &model));
     assert(pulse_state_matches(s->prev_enh.noiseOverlap, model.noiseOverlap));
@@ -2167,6 +3340,9 @@ test_release_after_error_rate_mute(void) {
         other.prev_enh.noiseSeed = s.prev_enh.noiseSeed;
         other.prev_enh.Vl[0] = s.prev_enh.Vl[0];
         memset(other.prev_enh.previousUw, 0, sizeof(other.prev_enh.previousUw));
+        /* The filter's delays the stream carries: those of the frames heard. */
+        memcpy(&other.prev_enh.noiseOverlap[MBE_HIGHPASS_SLOT], &s.prev_enh.noiseOverlap[MBE_HIGHPASS_SLOT],
+               MBE_HIGHPASS_SLOTS * sizeof(float));
         const struct stream at_release = s;
         assert_release(&s, d, &released);
 
@@ -2230,21 +3406,25 @@ test_silence_frame_after_mute_or_tone(void) {
         const struct stream before = s;
         stream_frame(&s, silence, 0, 0);
         assert(s.result.flags == (MBE_PROCESS_FLAG_C0_VALID | MBE_PROCESS_FLAG_SILENCE));
-        /* After a tone the frame mixes the tone's tail in, and is limited after the sum. */
-        float speech[160], limited_tail[160];
-        frame_reference_out(speech, &model, &before, silence, &s, MBE_SYNTHESIS_FROM_SILENCE,
-                            (kind == 2) ? MBE_OUTPUT_UNLIMITED : MBE_OUTPUT_LIMITED);
+        /* After a tone the frame mixes the tone's tail in after the filter,
+         * and is limited after the sum. */
+        float speech[160], limited_tail[160], filtered[160];
+        frame_reference_out(speech, &model, &before, silence, &s, MBE_SYNTHESIS_FROM_SILENCE, MBE_OUTPUT_UNLIMITED);
         for (int n = 0; n < 160; ++n) {
             assert(fabsf(speech[n]) <= 3.0f * silence_peak);
-            want[n] = speech[n] + tail[n];
             limited_tail[n] = tail[n];
         }
-        limit_sum(want, 160);
+        r33_output(want, speech, tail, &before.prev_enh);
+        r33_output(filtered, speech, NULL, &before.prev_enh);
         limit_sum(limited_tail, 160);
         assert(close_mix(s.out, want, speech, tail, 0, 160));
-        /* Besides the tail (as the limit leaves it), only the quiet silence model. */
+        /* Besides the tail (as the limit leaves it), only the quiet silence
+         * model, through the filter (which also rings out what the mute or
+         * the tone frame left). */
+        const double rest = peak_of(filtered, 160);
+        assert(rest <= 6.0 * (double)silence_peak);
         for (int n = 0; n < 160; ++n) {
-            assert(fabs((double)s.out[n] - (double)limited_tail[n]) <= 3.0 * (double)silence_peak + 1e-3);
+            assert(fabs((double)s.out[n] - (double)limited_tail[n]) <= rest + 1e-3);
         }
         assert(s.prev_enh.Vl[0] == 0 && s.cur.Vl[0] == 0);
     }
@@ -2267,13 +3447,14 @@ test_repeat_after_mute_starts_from_silence(void) {
     assert(has_flag(&s, MBE_PROCESS_FLAG_MUTE));
     s.prev.errorRate = 0.0f;
     const struct stream before = s;
-    float want[160], next_want[160];
+    float want[160], next_want[160], rendering[160];
     mbe_parms model;
     repeat_reference(want, &before, MBE_SYNTHESIS_FROM_SILENCE);
+    repeat_reference_out(rendering, &before, MBE_SYNTHESIS_FROM_SILENCE, MBE_OUTPUT_UNLIMITED);
     stream_frame(&s, erasure, 0, 0);
     assert(has_flag(&s, MBE_PROCESS_FLAG_REPEAT) && !has_flag(&s, MBE_PROCESS_FLAG_MUTE));
     assert(close_to(s.out, want, 0, 160));
-    assert(fabsf(s.out[0]) < 1e-6f && span_energy(want, 0, 160) > 160.0);
+    assert(fabsf(rendering[0]) < 1e-6f && span_energy(want, 0, 160) > 160.0);
     assert(model_equal(&s.prev_enh, &before.prev_enh));
     assert(s.prev_enh.Vl[0] == 0 && s.cur.Vl[0] == 0);
     assert(s.cur.repeatCount == 1);
@@ -2437,7 +3618,8 @@ assert_advance_matches(const mbe_parms* rendered, const mbe_parms* before, int f
         advanced.PSIl[l] = 1.0e6f;
         advanced.PHIl[l] = 1.0e6f;
     }
-    mbe_advance_subframes(&advanced, before, from_silence, MBE_VOICED_SYNTHESIS_DVSI_AMBE2450);
+    mbe_advance_subframes(&advanced, before, from_silence ? MBE_SYNTHESIS_FROM_SILENCE : MBE_SYNTHESIS_CONTINUES,
+                          MBE_VOICED_SYNTHESIS_DVSI_AMBE2450);
     assert(pulse_state_matches(advanced.noiseOverlap, rendered->noiseOverlap));
     assert(matches_reference(&advanced.PSIl[1], &rendered->PSIl[1], 56));
     assert(matches_reference(&advanced.PHIl[1], &rendered->PHIl[1], 56));
@@ -2570,7 +3752,7 @@ test_train_through_row17(void) {
              * the first new pulse. */
             double before_first = 0.0;
             for (int n = 0; (double)n < want_first && n < 160; ++n) {
-                before_first = fmax(before_first, fabs((double)s.out[n] - (double)dropped.out[n]));
+                before_first = running_max(before_first, fabs((double)s.out[n] - (double)dropped.out[n]));
             }
             if (k_after_mid_voiced[t] && !muted) {
                 assert(before_first > 1.0);
@@ -2635,14 +3817,10 @@ test_lost_frames_repeat_a_tone(void) {
     float want[160], tail[160], noise[160];
     tail_reference(tail, tone, &before.cur);
     mute_noise_reference(noise);
-    for (int n = 0; n < 160; ++n) {
-        want[n] = tail[n] + noise[n];
-    }
-    limit_sum(want, 160);
+    r33_output(want, noise, tail, &before.prev_enh);
     stream_frame(&s, erasure, 0, 0);
     assert(has_flag(&s, MBE_PROCESS_FLAG_MUTE) && s.cur.repeatCount == MBE_MAX_FRAME_REPEATS);
     assert(close_mix(s.out, want, tail, noise, 0, 160));
-    assert(noise_span_matches(s.out, noise));
     assert_muted_state(&s, &kept, generator);
 
     /* The voice after it starts from silence, with no tail. */
@@ -2680,11 +3858,13 @@ test_tone_after_repeated_tone(void) {
     (void)error_rate;
     assert(s.prev_enh.Vl[0] == tone_word(7));
 
-    /* Another tone after a repeated tone. */
+    /* Another tone after a repeated tone (over what the filter over time still
+     * rings out, which only a build without tones hears). */
     stream_frame(&s, erasure, 0, 0);
     mbe_parms phases = s.cur;
+    const mbe_parms enh_before = s.prev_enh;
     float want[160];
-    r33_tone(want, other, &phases);
+    r33_tone_after(want, other, &phases, &enh_before);
     stream_frame(&s, other, 0, 0);
     assert(matches_reference(s.out, want, 160));
     assert(s.prev_enh.Vl[0] == tone_word(32) && s.cur.repeatCount == 0);
@@ -2770,9 +3950,10 @@ stream_overloaded(struct stream* s) {
 }
 
 /*
- * The frame after a tone over loud speech: the speech, unlimited, runs past
- * the limit where the tone's fading tail has the opposite sign, and the frame
- * is limit(speech + tail) at every sample, not limit(limit(speech) + tail).
+ * The frame after a tone over loud speech: the speech, unlimited through the
+ * filter over time, runs past the limit where the tone's fading tail has the
+ * opposite sign, and the frame is limit(filter(speech) + tail) at every
+ * sample, not limit(filter(limit(speech)) + tail).
  */
 static void
 test_limit_after_tone_tail(void) {
@@ -2789,24 +3970,23 @@ test_limit_after_tone_tail(void) {
     stream_frame(&s, voice, 0, 0);
     frame_reference_out(speech, &model, &before, voice, &s, MBE_SYNTHESIS_FROM_SILENCE, MBE_OUTPUT_UNLIMITED);
     frame_reference_out(limited, &model, &before, voice, &s, MBE_SYNTHESIS_FROM_SILENCE, MBE_OUTPUT_LIMITED);
-    for (int n = 0; n < 160; ++n) {
-        want[n] = speech[n] + tail[n];
-        twice[n] = limited[n] + tail[n];
-    }
-    limit_sum(want, 160);
-    limit_sum(twice, 160);
+    float filtered[160];
+    r33_filtered(filtered, speech, &before.prev_enh);
+    r33_output(want, speech, tail, &before.prev_enh);
+    r33_output(twice, limited, tail, &before.prev_enh);
     assert(close_mix(s.out, want, speech, tail, 0, 160));
     if (tones_sound()) {
-        assert(overloads_against(speech, tail, 0, 80));
+        assert(overloads_against(filtered, tail, 0, 80));
         assert(differs_by(s.out, twice, K_LIMIT_TWICE_MARGIN));
-        assert(limited_once_at(s.out, speech, tail, 1.0) > 0);
+        assert(limited_once_at(s.out, filtered, tail, 1.0) > 0);
     }
 }
 
 /*
  * A tone's first frame over loud speech: the repeat of the last frame under
  * the tone, unlimited, runs past the limit while it fades out, and the frame
- * is limit(crossfade(tone, repeat)), not the crossfade of the limited repeat.
+ * is limit(filter(fading repeat) + rising tone), not the same with the
+ * repeat limited first.
  */
 static void
 test_limit_tone_over_speech(void) {
@@ -2818,18 +3998,13 @@ test_limit_tone_over_speech(void) {
     const struct stream before = s;
     mbe_parms phases = before.cur;
     mbe_startToneAmbe2450(&phases, 7);
-    r33_tone(tone_out, tone, &phases);
+    mbe_renderToneAmbe2450f(tone_out, &phases, 7, 100, MBE_OUTPUT_UNLIMITED);
     repeat_reference_out(speech, &before, MBE_SYNTHESIS_CONTINUES, MBE_OUTPUT_UNLIMITED);
     repeat_reference_out(limited, &before, MBE_SYNTHESIS_CONTINUES, MBE_OUTPUT_LIMITED);
     stream_frame(&s, tone, 0, 0);
     assert(has_flag(&s, MBE_PROCESS_FLAG_TONE));
-    for (int n = 0; n < 160; ++n) {
-        const float gain = (n < 80) ? (float)n / 80.0f : 1.0f;
-        want[n] = (n < 80) ? (gain * tone_out[n]) + ((1.0f - gain) * speech[n]) : tone_out[n];
-        twice[n] = (n < 80) ? (gain * tone_out[n]) + ((1.0f - gain) * limited[n]) : tone_out[n];
-    }
-    limit_sum(want, 160);
-    limit_sum(twice, 160);
+    r33_tone_onset(want, tone_out, speech, &before.prev_enh);
+    r33_tone_onset(twice, tone_out, limited, &before.prev_enh);
     int overload = 0;
     for (int n = 0; n < 40; ++n) {
         overload |= fabsf(speech[n]) > 1.2f * K_OUTPUT_UPPER;
@@ -2840,15 +4015,18 @@ test_limit_tone_over_speech(void) {
     float fading_speech[160], rising_tone[160];
     for (int n = 0; n < 160; ++n) {
         const float gain = (n < 80) ? (float)n / 80.0f : 1.0f;
-        fading_speech[n] = (1.0f - gain) * speech[n];
+        fading_speech[n] = (n < 80) ? (1.0f - gain) * speech[n] : 0.0f;
         rising_tone[n] = gain * tone_out[n];
     }
+    r33_filtered(fading_speech, fading_speech, &before.prev_enh);
     assert(!tones_sound() || limited_once_at(s.out, fading_speech, rising_tone, 1.0) > 0);
 }
 
 /*
  * A mute's first frame over loud speech: the fade of the last frame,
- * unlimited, runs past the limit, and the frame is limit(fade + noise).
+ * unlimited, runs past the limit, and the frame is limit(filter(fade +
+ * noise)), the filter from the stream's state (its response to the noise from
+ * rest added to its response to the fade from that state).
  */
 static void
 test_limit_mute_over_speech(void) {
@@ -2864,18 +4042,19 @@ test_limit_mute_over_speech(void) {
     mute_noise_reference(noise);
     stream_frame(&s, voice, 0, 0);
     assert(has_flag(&s, MBE_PROCESS_FLAG_MUTE));
+    float filtered_fade[160], filtered_noise[160];
+    r33_filtered(filtered_fade, fade, &before.prev_enh);
+    r33_filtered(filtered_noise, noise, NULL);
     int overload = 0;
     for (int n = 0; n < 160; ++n) {
-        overload |= past_limit(fade[n]);
-        want[n] = fade[n] + noise[n];
+        overload |= past_limit(filtered_fade[n]);
     }
-    limit_sum(want, 160);
+    r33_output_sum(want, fade, noise, &before.prev_enh);
     assert(overload);
     assert(close_mix(s.out, want, fade, noise, 0, 160));
-    assert(noise_span_matches(s.out, noise));
     /* Where the fade passes the limit against the noise, the frame is the
      * limit, not the limited fade plus the noise. */
-    assert(limited_once_at(s.out, fade, noise, 0.03) > 0);
+    assert(limited_once_at(s.out, filtered_fade, filtered_noise, 0.03) > 0);
 }
 
 /* ---- A tone is limited after its fade or mix ---- */
@@ -2950,10 +4129,11 @@ tone_tails(const char tone[49], const mbe_parms* phases, float unlimited[160], f
 /*
  * Loud tones (a single tone, ID 32, and a DTMF tone, ID 129, at AD 127, past
  * the output limit): three lost frames repeat the tone as the limited
- * renderer plays it, bit for bit; the 4th is the unlimited tone's fading tail
- * plus the mute noise, limited, not the limited tone faded. The voice frame
- * right after the tone is the unlimited speech plus the unlimited tail,
- * limited.
+ * renderer plays it (the unlimited tone over the filter's ringing, limited:
+ * r33_tone_after()), bit for bit; the 4th is the unlimited tone's fading tail
+ * plus the mute noise through the filter, limited, not the limited tone
+ * faded. The voice frame right after the tone is the unlimited speech through
+ * the filter plus the unlimited tail, limited.
  */
 static void
 test_loud_tone_tail(void) {
@@ -2969,23 +4149,19 @@ test_loud_tone_tail(void) {
         stream_frame(&s, tone, 0, 0);
         for (int r = 0; r < 3; ++r) {
             mbe_parms phases = s.cur;
-            r33_tone(expected, tone, &phases);
+            const mbe_parms enh_before = s.prev_enh;
+            r33_tone_after(expected, tone, &phases, &enh_before);
             stream_frame(&s, erasure, 0, 0);
             assert(has_flag(&s, MBE_PROCESS_FLAG_REPEAT) && !has_flag(&s, MBE_PROCESS_FLAG_MUTE));
             assert(matches_reference(s.out, expected, 160));
         }
         tone_tails(tone, &s.cur, tail, old_tail);
         mute_noise_reference(noise);
-        for (int n = 0; n < 160; ++n) {
-            want[n] = tail[n] + noise[n];
-            before_fix[n] = old_tail[n] + noise[n];
-        }
-        limit_sum(want, 160);
-        limit_sum(before_fix, 160);
+        r33_output(want, noise, tail, &s.prev_enh);
+        r33_output(before_fix, noise, old_tail, &s.prev_enh);
         stream_frame(&s, erasure, 0, 0);
         assert(has_flag(&s, MBE_PROCESS_FLAG_MUTE));
         assert(close_mix(s.out, want, tail, noise, 0, 160));
-        assert(noise_span_matches(s.out, noise));
         assert(!tones_sound() || differs_by(s.out, before_fix, K_LIMIT_TWICE_MARGIN));
 
         /* Voice right after the tone. */
@@ -2998,12 +4174,8 @@ test_loud_tone_tail(void) {
         const struct stream before = v;
         stream_frame(&v, voice, 0, 0);
         frame_reference_out(speech, &model, &before, voice, &v, MBE_SYNTHESIS_FROM_SILENCE, MBE_OUTPUT_UNLIMITED);
-        for (int n = 0; n < 160; ++n) {
-            want[n] = speech[n] + tail[n];
-            before_fix[n] = speech[n] + old_tail[n];
-        }
-        limit_sum(want, 160);
-        limit_sum(before_fix, 160);
+        r33_output(want, speech, tail, &before.prev_enh);
+        r33_output(before_fix, speech, old_tail, &before.prev_enh);
         assert(close_mix(v.out, want, speech, tail, 0, 160));
         assert(!tones_sound() || differs_by(v.out, before_fix, K_LIMIT_TWICE_MARGIN));
     }
@@ -3012,9 +4184,9 @@ test_loud_tone_tail(void) {
 /*
  * A loud tone's first frame, over speech and after a mute: the unlimited tone
  * fades in over the unlimited repeat of the last frame (over silence after a
- * mute) and the crossfade is limited, not the limited tone's crossfade; past
- * the fade the frame is the limited renderer's tone bit for bit. The tone's
- * second frame is the limited renderer's bit for bit too.
+ * mute) through the filter and the sum is limited, not the limited tone's
+ * crossfade. The tone's second frame is the unlimited tone over the filter's
+ * ringing, limited (r33_tone_after()), bit for bit.
  */
 static void
 test_loud_tone_first_frame(void) {
@@ -3041,20 +4213,15 @@ test_loud_tone_first_frame(void) {
         } else {
             repeat_reference_out(speech, &s, MBE_SYNTHESIS_CONTINUES, MBE_OUTPUT_UNLIMITED);
         }
-        for (int n = 0; n < 160; ++n) {
-            const float gain = (n < 80) ? (float)n / 80.0f : 1.0f;
-            want[n] = (n < 80) ? (gain * unlimited[n]) + ((1.0f - gain) * speech[n]) : unlimited[n];
-            before_fix[n] = (n < 80) ? (gain * limited[n]) + ((1.0f - gain) * speech[n]) : limited[n];
-        }
-        limit_sum(want, 160);
-        limit_sum(before_fix, 160);
+        r33_tone_onset(want, unlimited, speech, &s.prev_enh);
+        r33_tone_onset(before_fix, limited, speech, &s.prev_enh);
         stream_frame(&s, tone, 0, 0);
         assert(has_flag(&s, MBE_PROCESS_FLAG_TONE));
         assert(close_mix(s.out, want, unlimited, speech, 0, 160));
-        assert(matches_reference(s.out + 80, limited + 80, 80));
         assert(!tones_sound() || differs_by(s.out, before_fix, K_LIMIT_TWICE_MARGIN));
-        /* The steady tone: the limited renderer, bit for bit. */
-        r33_tone(limited, tone, &l);
+        /* The steady tone, over the filter ringing out the speech before it. */
+        const mbe_parms enh_before = s.prev_enh;
+        r33_tone_after(limited, tone, &l, &enh_before);
         stream_frame(&s, tone, 0, 0);
         assert(matches_reference(s.out, limited, 160));
     }
@@ -3169,7 +4336,10 @@ fresh_tone_reference(double out[160], int first_sample, unsigned upper, unsigned
  * crossfade with the speech) is fresh_tone_reference() within 3e-4 of the
  * amplitude, for a dual tone (DTMF 129) and a single
  * tone (46); its second frame continues the phases (the same reference from
- * sample 160), and so does a tone that changes to another (ID 32).
+ * sample 160), and so does a tone that changes to another (ID 32). The tone is
+ * added after the filter over time: what the filter plays (the outgoing
+ * speech and its ringing, rendered here through the library's filter from the
+ * stream's state) is taken out before the tone is compared.
  */
 static void
 test_tone_start_phase(void) {
@@ -3193,18 +4363,27 @@ test_tone_start_phase(void) {
         s.cur.swn = 0x5A5A5A5A;
         s.cur.tonePhase = 0xA5A5A5A5u;
         for (int f = 0; f < 2; ++f) {
+            float filtered[160] = {0.0f};
+            if (f == 0) {
+                repeat_reference_out(filtered, &s, MBE_SYNTHESIS_CONTINUES, MBE_OUTPUT_UNLIMITED);
+                for (int n = 0; n < 160; ++n) {
+                    filtered[n] = (n < 80) ? (1.0f - fade_in_gain(n)) * filtered[n] : 0.0f;
+                }
+            }
+            r33_filtered(filtered, filtered, &s.prev_enh);
             stream_frame(&s, tone, 0, 0);
             assert(has_flag(&s, MBE_PROCESS_FLAG_TONE));
             fresh_tone_reference(want, 160 * f, upper, lower, amplitude);
             for (int n = (f == 0) ? 80 : 0; n < 160; ++n) {
-                assert(fabs((double)s.out[n] - want[n]) < 3e-4 * amplitude);
+                assert(fabs((double)s.out[n] - (double)filtered[n] - want[n]) < 3e-4 * amplitude);
             }
         }
         /* Another tone goes on from the phases the last left. */
         mbe_parms phases = s.cur;
         float expected[160];
+        const mbe_parms enh_before = s.prev_enh;
         pack_tone_ad(other, 32, ad);
-        r33_tone(expected, other, &phases);
+        r33_tone_after(expected, other, &phases, &enh_before);
         stream_frame(&s, other, 0, 0);
         assert(matches_reference(s.out, expected, 160));
     }
@@ -3296,7 +4475,7 @@ noise_state_after(int frames) {
  */
 static void
 test_noise_generator_through_frame_kinds(void) {
-    static const int k_silence[9] = {124, 0, 0, 0, 0, 0, 0, 0, 0};
+    static const int k_silence[9] = {124, 16, 0, 0, 0, 0, 0, 0, 0};
     struct stream s;
     char d[49];
     int frames = 0;
@@ -3454,6 +4633,172 @@ test_invalid_held_tone(void) {
     puts("held tones: a word counts only with a tone rate 33 plays");
 }
 
+/* ---- Adaptive smoothing voices no band ---- */
+
+/* Voiced bands 1..L of a model. */
+static int
+voiced_count(const mbe_parms* mp) {
+    int n = 0;
+    for (int l = 1; l <= mp->L; ++l) {
+        n += mp->Vl[l] == 1;
+    }
+    return n;
+}
+
+/* A stream settled on voice, its prediction history then forced loud (gain
+ * and log2 amplitudes `level`) and the smoothing's energy at 10,000, the
+ * error rate it enters the next frame with set to `rate`. */
+static void
+stream_loud_history(struct stream* s, float level, float rate) {
+    stream_settled(s, k_voice_loud);
+    s->prev.gamma = level;
+    for (int l = 1; l <= 56; ++l) {
+        s->prev.log2Ml[l] = level;
+    }
+    s->prev.errorRate = rate;
+    s->prev_enh.localEnergy = 10000.0f;
+}
+
+/* Two streams' states alike but for the error fields the error rate writes. */
+static int
+alike_but_error_fields(const mbe_parms* a, const mbe_parms* b) {
+    mbe_parms x = *a;
+    x.errorRate = b->errorRate;
+    x.amplitudeThreshold = b->amplitudeThreshold;
+    return parms_equal(&x, b);
+}
+
+/*
+ * Rate 33's adaptive smoothing voices no band (docs/dvsi-parity.md, "Rate 33:
+ * adaptive smoothing voices no band"; a measured departure from TIA-102.BABA
+ * eqs 111-113). Each case enters a frame with a loud prediction history and
+ * the smoothing's energy low, at an error rate of 0.08: on the frame's decoded,
+ * enhanced model the smoothing as TIA-102.BABA specifies it
+ * (mbe_applyAdaptiveSmoothingWithRm0Limit(), the error rate the path computes)
+ * voices bands the decode left unvoiced, and the case says so first. The
+ * stream then plays that frame and the next exactly as the same stream at an
+ * error rate of 0, under which the threshold is never passed: the samples bit
+ * for bit and all three states alike but for the error rate and the amplitude
+ * threshold the error counts move; the model it synthesized keeps the decoded
+ * voicing, band for band, and carries the smoothed energy, the amplitude
+ * threshold and the magnitudes TIA-102.BABA's smoothing gives, by bits. The frames: a voice frame of V/UV row 16 (no voiced band), one of
+ * row 8 (voiced in its lower bands), one of row 18 (a pulsed row) and a silence
+ * frame (b0 124, b1 16). At 0.2 the frame is muted and synthesized unheard,
+ * its model keeping the decoded voicing too.
+ */
+static void
+test_smoothing_voices_no_band(void) {
+    static const int frames[4][9] = {
+        {40, 16, 20, 200, 90, 17, 11, 3, 6},
+        {40, 8, 20, 200, 90, 17, 11, 3, 6},
+        {37, 18, 20, 200, 90, 17, 11, 3, 6},
+        {124, 16, 20, 76, 0, 10, 5, 5, 3},
+    };
+    for (int f = 0; f < 4; ++f) {
+        const float level = (f == 2) ? 17.0f : 21.0f;
+        char bits[49], next[49];
+        pack_b(bits, frames[f]);
+        pack_b(next, k_voice_next);
+        struct stream a, b;
+        stream_loud_history(&a, level, 0.08f);
+        stream_loud_history(&b, level, 0.0f);
+
+        /* The decoded model, and what TIA-102.BABA's smoothing makes of it. */
+        mbe_parms dcur = a.cur, dprev = a.prev;
+        const int kind = mbe_decodeAmbe2450Parms(bits, &dcur, &dprev);
+        assert(kind >= 0);
+        (void)kind;
+        mbe_parms smoothed = dcur;
+        smoothed.errorRate = (0.95f * a.prev.errorRate);
+        smoothed.errorCountTotal = 0;
+        smoothed.errorCount4 = 0;
+        const float rm0 = mbe_spectralAmpEnhanceWithRm0(&smoothed, MBE_HIGH_BAND_GAIN_AMBE2450);
+        mbe_applyAdaptiveSmoothingWithRm0Limit(&smoothed, &a.prev_enh, rm0, MBE_AMPLITUDE_LIMIT_NONE);
+        assert(voiced_count(&smoothed) > voiced_count(&dcur));
+
+        stream_frame(&a, bits, 0, 0);
+        stream_frame(&b, bits, 0, 0);
+        assert(!has_flag(&a, MBE_PROCESS_FLAG_MUTE) && !has_flag(&b, MBE_PROCESS_FLAG_MUTE));
+        assert(has_flag(&a, MBE_PROCESS_FLAG_SILENCE) == (f == 3));
+        assert(float_array_bits_equal(a.out, b.out, 160));
+        const int states_alike = alike_but_error_fields(&a.cur, &b.cur) && alike_but_error_fields(&a.prev, &b.prev)
+                                 && alike_but_error_fields(&a.prev_enh, &b.prev_enh);
+        assert(states_alike);
+        (void)states_alike;
+        if (f < 3) {
+            assert(a.prev_enh.L == dcur.L && voiced_count(&a.prev_enh) == voiced_count(&dcur));
+            assert(memcmp(&a.prev_enh.Vl[1], &dcur.Vl[1], sizeof(int) * (size_t)dcur.L) == 0);
+        } else {
+            assert(voiced_count(&a.prev_enh) == 0);
+        }
+        /* The rest of the smoothing as TIA-102.BABA's: the smoothed energy,
+         * the amplitude threshold and the magnitudes it leaves, by bits. */
+        assert(float_bits_equal(a.prev_enh.localEnergy, smoothed.localEnergy));
+        assert(a.prev_enh.amplitudeThreshold == smoothed.amplitudeThreshold);
+        assert(a.prev_enh.L == smoothed.L && float_array_bits_equal(&a.prev_enh.Ml[1], &smoothed.Ml[1], smoothed.L));
+        stream_frame(&a, next, 0, 0);
+        stream_frame(&b, next, 0, 0);
+        assert(float_array_bits_equal(a.out, b.out, 160));
+        const int next_alike = alike_but_error_fields(&a.prev_enh, &b.prev_enh);
+        assert(next_alike);
+        (void)next_alike;
+
+        struct stream m;
+        stream_loud_history(&m, level, 0.2f);
+        stream_frame(&m, bits, 0, 0);
+        assert(has_flag(&m, MBE_PROCESS_FLAG_MUTE));
+        assert(voiced_count(&m.prev_enh) == ((f < 3) ? voiced_count(&dcur) : 0));
+    }
+}
+
+/*
+ * mbe_applyAdaptiveSmoothingKeepingVoicing() is TIA-102.BABA's smoothing
+ * (mbe_applyAdaptiveSmoothingWithRm0Limit()) but for the voicing: on a model
+ * of 20 bands with every third voiced, sentinels in Vl[0] and in Vl[56] (a
+ * slot above L, which a restore of Vl[0..L] alone would lose) and magnitudes
+ * that pass the threshold an error rate of 0.08 sets, the smoothed energy, the
+ * amplitude threshold and every magnitude equal the ordinary smoothing's by
+ * bits, which voices bands, while Vl[0..56] stay as they were. Three cases:
+ * no scaling (the rate-33 limit, MBE_AMPLITUDE_LIMIT_NONE), eq 116's scaling
+ * (MBE_AMPLITUDE_LIMIT_SPEC, amplitudes summing past 20480) and the rate-33
+ * limit's numeric guard (amplitudes summing past 10^9), the last two scaling
+ * every magnitude.
+ */
+static void
+test_keeping_voicing_smoothing(void) {
+    static const float levels[3] = {300.0f, 3000.0f, 1.0e8f};
+
+    static const enum mbe_amplitude_limit limits[3] = {MBE_AMPLITUDE_LIMIT_NONE, MBE_AMPLITUDE_LIMIT_SPEC,
+                                                       MBE_AMPLITUDE_LIMIT_NONE};
+
+    for (int c = 0; c < 3; ++c) {
+        mbe_parms model, prev, unused;
+        mbe_initMbeParms(&model, &prev, &unused);
+        model.L = 20;
+        model.w0 = 0.15f;
+        model.errorRate = 0.08f;
+        model.errorCountTotal = 6;
+        model.Vl[0] = 0x5A5A5A;
+        model.Vl[56] = 0x0F0F0F; /* an inactive slot above L */
+        for (int l = 1; l <= model.L; ++l) {
+            model.Vl[l] = (l % 3) == 0;
+            model.Ml[l] = levels[c] * (1.0f + (0.05f * (float)l));
+        }
+        prev.localEnergy = 10000.0f;
+        const float rm0 = 1.0e6f;
+        mbe_parms ordinary = model, keeping = model;
+        mbe_applyAdaptiveSmoothingWithRm0Limit(&ordinary, &prev, rm0, limits[c]);
+        mbe_applyAdaptiveSmoothingKeepingVoicing(&keeping, &prev, rm0, limits[c]);
+        assert(voiced_count(&ordinary) > voiced_count(&model));
+        assert(float_bits_equal(keeping.localEnergy, ordinary.localEnergy)
+               && !float_bits_equal(keeping.localEnergy, model.localEnergy));
+        assert(keeping.amplitudeThreshold == ordinary.amplitudeThreshold);
+        assert(float_array_bits_equal(keeping.Ml, ordinary.Ml, 57));
+        assert(memcmp(keeping.Vl, model.Vl, sizeof(model.Vl)) == 0);
+        assert((c == 0) == float_bits_equal(keeping.Ml[1], model.Ml[1]));
+    }
+}
+
 int
 main(void) {
     test_repeat_preserves_model();
@@ -3465,6 +4810,8 @@ main(void) {
     test_dvsi_silence_vector();
     test_silence_freezes_history();
     test_silence_model_both_codes();
+    test_silence_codes_by_row();
+    test_silence_rows_after_tone_and_mute();
     test_silence_holds_previous_model();
     test_pulse_train_through_one_silence_frame();
     test_consecutive_silence_frames();
@@ -3510,6 +4857,13 @@ main(void) {
     test_loud_tone_first_frame();
     test_invalid_held_tone();
     test_played_tone_table_pinned();
+    test_frame_after_heard_silence();
+    test_frame_after_forged_silence();
+    test_silence_mean_oracle();
+    test_silence_mean_oracle_silent_bands();
+    test_silence_gain_bounds_are_the_decoders();
+    test_smoothing_voices_no_band();
+    test_keeping_voicing_smoothing();
     printf("test_ambe2450_frame_types: OK\n");
     return 0;
 }

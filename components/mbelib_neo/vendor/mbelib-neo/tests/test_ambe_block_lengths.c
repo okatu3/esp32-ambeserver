@@ -16,8 +16,9 @@
  * - The decoders against a block transform formed here in double: two frames
  *   built from chosen codes, at 19, 20 and 21 harmonics (every code of 20
  *   harmonics), at several V/UV rows (D-STAR's b1; rate 33's rows 0 to 31,
- *   the band-grid rows 18 to 31 among them, which only the decoder meets: the
- *   encoder never sends them), through the public parameter decoders; the
+ *   the band-grid rows 18 to 31 among them, which decode on 56 bands whatever
+ *   the code and which only the decoder meets: the encoder never sends them),
+ *   through the public parameter decoders; the
  *   second frame is predicted from the first. The chosen codes keep every
  *   other division of the frame's harmonics into blocks that moves one
  *   harmonic between two neighbouring blocks (and 5, 5, 5, 5 at L = 20) more
@@ -25,7 +26,8 @@
  * - The decoders against an exact result: the same frames formed here in
  *   float by the decoder's arithmetic written out (exact_frame()), compared by
  *   bit pattern where the build allows it and within EXACT_BOUND otherwise.
- * - The encoders: decoder and encoder state parity on a 20-harmonic signal;
+ * - The encoders: decoder and encoder state parity on a 20-harmonic signal
+ *   (rate 33's encoder sending V/UV rows 0..16 alone);
  *   the joint refinement in effect at L = 20 (the shared quantizer and rate
  *   33's codec path); and a 20-harmonic residual that blocks of 4, 5, 5, 6
  *   represent exactly round-trips through the quantizer with the encoders'
@@ -50,6 +52,7 @@
 #include "ambe3600x2450_internal.h"
 #include "ambe_encoder.h"
 #include "mbelib-neo/mbelib.h"
+#include "running_extrema.h"
 
 /* TIA-102.BABA-1 v1.0.5 Annex C, J1..J4 for L = 9..56, as printed. The one
  * row the library departs from is L = 20 (4, 4, 6, 6 here). */
@@ -184,7 +187,7 @@ reference_frame(int dstar, const int b[9], int L, const int J[4], const struct h
     }
     int l = 1;
     for (int i = 1; i <= 4; ++i) {
-        double C[18] = {0};
+        double C[57] = {0}; /* a block of up to 56 harmonics: 56-band grid frames and their alternatives */
         const int Ji = J[i - 1];
         const int odd = i + i - 1; /* R[2i - 1] and R[2i] */
         C[1] = 0.5 * (R[odd] + R[odd + 1]);
@@ -253,7 +256,7 @@ max_difference(const struct history* a, const struct history* b) {
         if (!finite_double(d)) {
             return -1.0;
         }
-        worst = fmax(worst, d);
+        worst = running_max(worst, d);
     }
     return worst;
 }
@@ -323,7 +326,7 @@ check_frame(int dstar, const int b[9], int L, mbe_parms* cur, mbe_parms* prev, s
         reference_frame(dstar, b, L, alt[a], ref_history, &other);
         const double margin = max_difference(&expected, &other);
         if (margin >= 0.0) {
-            *least_margin = fmin(*least_margin, margin);
+            *least_margin = running_min(*least_margin, margin);
         }
         if (!(margin > MARGIN)) {
             printf("%s L %d: rows %d %d %d %d lie only %.3g from the expected decode\n", dstar ? "D-STAR" : "rate 33",
@@ -347,9 +350,17 @@ code_of(int dstar, int L, int k) {
 }
 
 /* The V/UV fields the frames are built at: D-STAR's b1 (four 1 kHz bands), rate 33's rows, the band-grid rows 18
- * to 31 (w0 = 2.81 / L at the code's L) among them. */
+ * to 31 among them: those decode on 56 bands whatever the code (w0 2.81f / 56.0f), so a frame of such a row is a
+ * frame of 56 harmonics here (before the 56-band grid it took the code's 19, 20 or 21), and the frame after it
+ * predicts from 56 bands. */
 static const int dstar_vuv[4] = {15, 0, 9, 3};
 static const int r33_vuv[12] = {0, 18, 24, 31, 5, 16, 17, 13, 21, 26, 29, 3};
+
+/* The harmonic count a frame of the code's count L decodes with: 56 for rate 33's band-grid rows 18 to 31. */
+static int
+grid_count(int dstar, int vuv, int L) {
+    return (!dstar && vuv >= 18) ? 56 : L;
+}
 
 /* A history with a shape, so the prediction weighs: float in the decoder's state, its value in the reference. */
 static void
@@ -384,16 +395,17 @@ test_decoder(int dstar) {
                 memcpy(b, dstar ? dstar_rows[0] : r33_rows[0], sizeof(b));
                 b[0] = code_of(dstar, first, v);
                 b[1] = vuv[v];
-                fails += check_frame(dstar, b, first, &cur, &prev, &h, &least);
+                fails += check_frame(dstar, b, grid_count(dstar, b[1], first), &cur, &prev, &h, &least);
                 memcpy(b, dstar ? dstar_rows[1] : r33_rows[1], sizeof(b));
                 b[0] = code_of(dstar, second, v + 1);
                 b[1] = vuv[(v + 5) % nvuv];
-                fails += check_frame(dstar, b, second, &cur, &prev, &h, &least);
+                fails += check_frame(dstar, b, grid_count(dstar, b[1], second), &cur, &prev, &h, &least);
                 cases++;
             }
         }
     }
-    printf("%s decoder: %d pairs of frames at 19, 20 and 21 harmonics and %d V/UV fields follow the block lengths "
+    printf("%s decoder: %d pairs of frames at codes of 19, 20 and 21 harmonics and %d V/UV fields follow the block "
+           "lengths "
            "(least margin to another row %.3f)\n",
            dstar ? "D-STAR" : "rate-33", cases, nvuv, least);
     return fails;
@@ -444,7 +456,7 @@ exact_frame(int dstar, const int b[9], int L, const int J[4], const struct fhist
     const float (*hoc[4])[4] = {dstar ? AmbePlusHOCb5 : AmbeHOCb5, dstar ? AmbePlusHOCb6 : AmbeHOCb6,
                                 dstar ? AmbePlusHOCb7 : AmbeHOCb7, dstar ? AmbePlusHOCb8 : AmbeHOCb8};
     const float rho = dstar ? MBE_AMBE2400_PREDICTION_RHO : (float)0.65;
-    float G[9], R[9], C[5][18], T[57] = {0}, p[57];
+    float G[9], R[9], C[5][57], T[57] = {0}, p[57];
     memset(C, 0, sizeof(C));
     out->gamma = dstar ? (MBE_AMBE2400_GAIN_SCALE * AmbePlusDg[b[2]]) + MBE_AMBE2400_GAIN_OFFSET
                        : AmbeDg[b[2]] + ((float)0.5 * h->gamma);
@@ -573,7 +585,7 @@ check_exact(int dstar, int exact, const int b[9], int L, mbe_parms* cur, mbe_par
             continue;
         }
         const double diff = fabs((double)got - (double)ref);
-        *worst = fmax(*worst, diff);
+        *worst = running_max(*worst, diff);
         if (exact ? !float_bits_equal(got, ref) : !(diff <= EXACT_BOUND)) {
             fails++;
         }
@@ -612,11 +624,11 @@ test_exact(int dstar, int exact) {
                 memcpy(b, dstar ? dstar_rows[0] : r33_rows[0], sizeof(b));
                 b[0] = code_of(dstar, first, v);
                 b[1] = vuv[v];
-                fails += check_exact(dstar, exact, b, first, &cur, &prev, &h, &worst);
+                fails += check_exact(dstar, exact, b, grid_count(dstar, b[1], first), &cur, &prev, &h, &worst);
                 memcpy(b, dstar ? dstar_rows[1] : r33_rows[1], sizeof(b));
                 b[0] = code_of(dstar, second, v + 1);
                 b[1] = vuv[(v + 5) % nvuv];
-                fails += check_exact(dstar, exact, b, second, &cur, &prev, &h, &worst);
+                fails += check_exact(dstar, exact, b, grid_count(dstar, b[1], second), &cur, &prev, &h, &worst);
                 frames += 2;
             }
         }
@@ -716,6 +728,15 @@ test_encoder_parity(int dstar) {
         }
         frames20 += (d_cur.L == 20);
         mismatches += !states_equal(&e_cur, &d_cur);
+        if (!dstar) {
+            /* The encoder sends rows 0..16 alone (4.2), never a band-grid row 18..31, whose 56-band decode its
+             * state would then follow. */
+            const int b1 = (bits[4] << 4) | (bits[5] << 3) | (bits[6] << 2) | (bits[7] << 1) | bits[35];
+            if (b1 > 16) {
+                printf("rate-33 parity: frame %d sent V/UV row %d\n", f, b1);
+                errors++;
+            }
+        }
         mbe_moveMbeParms(&d_cur, &d_prev);
         mbe_moveMbeParms(&e_cur, &e_prev);
     }
@@ -827,7 +848,7 @@ test_round_trip(int dstar) {
             bad++;
             continue;
         }
-        worst_own = fmax(worst_own, e_own);
+        worst_own = running_max(worst_own, e_own);
         sum_annex += e_annex;
     }
     const double mean_annex = sum_annex / frames;
