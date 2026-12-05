@@ -38,8 +38,12 @@ rustup target add x86_64-pc-windows-gnu      （w64devkit のとき。MSVC な�
 版は `mbe_rs\Cargo.toml` の rev と `Cargo.lock` で固定）。ログの最初に「dstar_pc: with mbe-rs, decoder and encoder」と出れば入っている。
 わざと外すなら `cmake ... -DDSTAR_PC_MBE_RS=OFF`。
 
-### 復号器の選択（mbelib-neo ／ mbe-rs）
-設定の「復号（受信の音）」の「復号器」で選ぶ（`dstar_pc.ini` の `decoder=0` が mbelib-neo（従来・既定）、`decoder=1` が mbe-rs）。
+### 復号器の選択（mbelib ／ ESP32 ／ mbe-rs ／ dmr-vocoder）
+設定の「復号（受信の音）」の「復号器」で選ぶ。並びと名前は「符号化」と同じ：内蔵 mbelib（標準）、ESP32 など（外部取付）、
+内蔵 mbe-rs（聴き比べ）、内蔵 dmr-vocoder（聴き比べ）（`dstar_pc.ini` の `decoder=` は 0 mbelib-neo・1 mbe-rs・2 dmr-vocoder・3 ESP32）。
+**ESP32 など**は「符号化」の「アドレス」の DV3000（ESP32 の AMBE サーバー、Wi-Fi か USB）で復号する（2026-12-06）：フレームごとに
+AMBE を送って 160 サンプルを待つ（60 ms まで、遅れたら無音）。通話の始めに DV3000 をリセットする。`_tx_ab.wav` だけは一度に
+全部を復号するので、ESP32 のときもこの PC の mbelib-neo で作る（ESP32 も同じ mbelib-neo）。`dstar_cli --dv3000 192.168.0.100 --decoder esp32`。
 次の「接続」から使い、ログに `decoder: mbe-rs` のように出る。リフレクターからの受信、無線機（ID-31）の PTT の音、
 `recordings\` の WAV（`_tx_ab.wav` の左も）が、選んだ復号器の音になる。
 送信（符号化）は下の「符号化器の選択」で別に選ぶ。

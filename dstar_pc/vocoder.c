@@ -19,6 +19,10 @@ static ambe_encoder s_dv_enc;
 static ambe_decoder s_dv_dec;
 #endif
 
+static bool connected(void);
+static bool remote_decode(const uint8_t ambe[9], int16_t pcm[160]);
+static void remote_dec_reset(void);
+
 /* ---------------------------------------------------------------- decoder choice */
 static vocoder_decoder_t s_decoder = VOCODER_DEC_MBELIB;
 #ifdef DSTAR_PC_HAVE_MBE_RS
@@ -43,12 +47,16 @@ bool vocoder_encoder_available(vocoder_encoder_t e)
         return true;
     }
 #endif
+    if (e == VOCODER_ENC_REMOTE) {
+        return connected();
+    }
     return e == VOCODER_ENC_MBELIB;
 }
 
 const char *vocoder_encoder_name(vocoder_encoder_t e)
 {
-    return e == VOCODER_ENC_MBERS ? "mbe-rs" : (e == VOCODER_ENC_DMRVOC ? "dmr-vocoder" : "mbelib-neo");
+    return e == VOCODER_ENC_MBERS ? "mbe-rs" : (e == VOCODER_ENC_DMRVOC ? "dmr-vocoder" :
+                                                 (e == VOCODER_ENC_REMOTE ? "DV3000 (ESP32)" : "mbelib-neo"));
 }
 
 bool vocoder_set_encoder(vocoder_encoder_t e)
@@ -104,12 +112,16 @@ bool vocoder_decoder_available(vocoder_decoder_t d)
         return true;
     }
 #endif
+    if (d == VOCODER_DEC_REMOTE) {
+        return connected();
+    }
     return d == VOCODER_DEC_MBELIB;
 }
 
 const char *vocoder_decoder_name(vocoder_decoder_t d)
 {
-    return d == VOCODER_DEC_MBERS ? "mbe-rs" : (d == VOCODER_DEC_DMRVOC ? "dmr-vocoder" : "mbelib-neo");
+    return d == VOCODER_DEC_MBERS ? "mbe-rs" : (d == VOCODER_DEC_DMRVOC ? "dmr-vocoder" :
+                                                 (d == VOCODER_DEC_REMOTE ? "DV3000 (ESP32)" : "mbelib-neo"));
 }
 
 bool vocoder_set_decoder(vocoder_decoder_t d)
@@ -170,10 +182,22 @@ static void vlogf(const char *fmt, const char *a)
     }
 }
 
-static bool remote(void)
+static bool connected(void)
 {
     return s_udp != INVALID_SOCKET || s_ser;
 }
+
+/* encoding runs on the DV3000 */
+static bool remote(void)
+{
+    return connected() && s_encoder == VOCODER_ENC_REMOTE;
+}
+
+/* Decoded speech from the DV3000: 61 01 42 02 00 A0 <160 samples, big endian> */
+static int16_t s_pcm_ans[160];
+static bool s_pcm_have;
+static int s_pcm_skip;                   /* late answers of frames already played as silence */
+#define DEC_WAIT_MS 60
 
 static void udp_tx(const uint8_t *pkt, int len)
 {
@@ -272,6 +296,15 @@ static bool udp_rx(int wait_ms)
                 s_qn = 7;
             }
             memcpy(s_q[s_qn++], b + 6, 9);
+        } else if (b[3] == 0x02 && n == 6 + 320 && b[4] == 0x00 && b[5] == 0xA0) {
+            if (s_pcm_skip > 0) {
+                s_pcm_skip--;
+                continue;
+            }
+            for (int i = 0; i < 160; ++i) {
+                s_pcm_ans[i] = (int16_t)((uint16_t)b[6 + 2 * i] << 8 | b[7 + 2 * i]);
+            }
+            s_pcm_have = true;
         } else if (b[3] == 0x00 && n >= 5) {
             s_ctl_cmd = b[4];
         }
@@ -308,16 +341,16 @@ bool vocoder_connect(const char *server, void (*log)(const char *line))
     if (!_strnicmp(host, "COM", 3)) {           /* DV3000 over USB (the ESP32-S3 in USB mode) */
         s_ser = serial_open_baud(host, 460800);
         if (!s_ser) {
-            vlogf("[E] encoder: cannot open %s (in use, or not there?)", host);
+            vlogf("[E] DV3000: cannot open %s (in use, or not there?)", host);
             return false;
         }
         s_sn = 0;
         if (!udp_control(prodid, sizeof(prodid), 0x30)) {
-            vlogf("[E] encoder: no DV3000 answer on %s - is the S3 in USB mode (GPIO4 to GND at boot)?", host);
+            vlogf("[E] DV3000: no answer on %s - is the S3 in USB mode (GPIO4 to GND at boot)?", host);
             vocoder_disconnect();
             return false;
         }
-        vlogf("encoder: %s answers (DV3000 over USB); it encodes, this PC decodes", host);
+        vlogf("DV3000: %s answers (over USB)", host);
         return true;
     }
     if (!strncmp(host, "udp:", 4)) {
@@ -336,7 +369,7 @@ bool vocoder_connect(const char *server, void (*log)(const char *line))
     memset(&hints, 0, sizeof(hints));
     hints.ai_family = AF_INET;
     if (getaddrinfo(host, NULL, &hints, &ai) != 0 || !ai) {
-        vlogf("[E] encoder: cannot resolve \"%s\"", host);
+        vlogf("[E] DV3000: cannot resolve \"%s\"", host);
         return false;
     }
     s_srv.sin_addr = ((struct sockaddr_in *)ai->ai_addr)->sin_addr;
@@ -349,11 +382,11 @@ bool vocoder_connect(const char *server, void (*log)(const char *line))
     DWORD ret;
     WSAIoctl(s_udp, _WSAIOW(IOC_VENDOR, 12), &off, sizeof(off), NULL, 0, &ret, NULL, NULL);   /* SIO_UDP_CONNRESET */
     if (!udp_control(prodid, sizeof(prodid), 0x30)) {
-        vlogf("[E] encoder: no answer from %s (UDP 2460) - is the ESP32 on and reachable?", server);
+        vlogf("[E] DV3000: no answer from %s (UDP 2460) - is the ESP32 on and reachable?", server);
         vocoder_disconnect();
         return false;
     }
-    vlogf("encoder: %s answers (DV3000 over UDP); it encodes, this PC decodes", server);
+    vlogf("DV3000: %s answers (over UDP)", server);
     return true;
 }
 
@@ -369,6 +402,46 @@ void vocoder_disconnect(void)
     }
     s_qn = s_skip = 0;
     s_sent = s_given = 0;
+    s_pcm_have = false;
+    s_pcm_skip = 0;
+    if (s_encoder == VOCODER_ENC_REMOTE) {
+        s_encoder = VOCODER_ENC_MBELIB;
+    }
+    if (s_decoder == VOCODER_DEC_REMOTE) {
+        s_decoder = VOCODER_DEC_MBELIB;
+    }
+}
+
+/* Resets the DV3000 before a received call (PKT_RESET: its encoder too, idle while receiving). */
+static void remote_dec_reset(void)
+{
+    static const uint8_t reset[] = { 0x61, 0x00, 0x01, 0x00, 0x33 };
+    if (!udp_control(reset, sizeof(reset), 0x39)) {
+        vlogf("[W] decoder: no READY after reset from %s", "the DV3000");
+    }
+    s_pcm_have = false;
+    s_pcm_skip = 0;
+}
+
+/* One frame through the DV3000's decoder: send, wait for the speech (DEC_WAIT_MS). */
+static bool remote_decode(const uint8_t ambe[9], int16_t pcm[160])
+{
+    uint8_t pkt[6 + 9] = { 0x61, 0x00, 0x0B, 0x01, 0x01, 0x48 };
+    memcpy(pkt + 6, ambe, 9);
+    s_pcm_have = false;
+    udp_tx(pkt, sizeof(pkt));
+    DWORD t0 = GetTickCount();
+    while (!s_pcm_have && GetTickCount() - t0 < DEC_WAIT_MS) {
+        udp_rx(10);
+    }
+    if (!s_pcm_have) {
+        memset(pcm, 0, 160 * sizeof(int16_t));
+        s_pcm_skip++;                            /* its answer, if it still comes, is not the next frame's */
+        return false;
+    }
+    memcpy(pcm, s_pcm_ans, sizeof(s_pcm_ans));
+    s_pcm_have = false;
+    return true;
 }
 
 int vocoder_latency_frames(void)
@@ -487,6 +560,10 @@ unsigned vocoder_lost(void)
 
 void vocoder_rx_start(void)
 {
+    if (s_decoder == VOCODER_DEC_REMOTE && connected()) {
+        remote_dec_reset();
+        return;
+    }
     ambe_codec_reset();
 #ifdef DSTAR_PC_HAVE_MBE_RS
     if (s_mbers) {
@@ -500,6 +577,9 @@ void vocoder_rx_start(void)
 
 bool vocoder_decode(const uint8_t ambe[9], int16_t pcm[160])
 {
+    if (s_decoder == VOCODER_DEC_REMOTE && connected()) {
+        return remote_decode(ambe, pcm);
+    }
 #ifdef DSTAR_PC_HAVE_MBE_RS
     if (s_decoder == VOCODER_DEC_MBERS && s_mbers) {
         return mbers_dstar_decode(s_mbers, ambe, pcm) > 0;   /* a repeated / muted frame is still played */

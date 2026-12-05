@@ -27,7 +27,9 @@ void vocoder_encode(const int16_t pcm[160], uint8_t ambe[9]);
  * Set it between calls (it resets the decoder). */
 /* VOCODER_DEC_DMRVOC: va3bpf/dmr-vocoder's fixed-point C, only in a build with DMR_VOCODER_DIR (DSTAR_PC_HAVE_DMRVOC;
  * for one's own listening tests, README). */
-typedef enum { VOCODER_DEC_MBELIB = 0, VOCODER_DEC_MBERS = 1, VOCODER_DEC_DMRVOC = 2 } vocoder_decoder_t;
+/* VOCODER_DEC_REMOTE: the DV3000 given to vocoder_connect (the ESP32 AMBE server) decodes: each frame is sent and
+ * its 160 samples awaited (up to 60 ms; silence when late). Needs a connection, else falls back to mbelib-neo. */
+typedef enum { VOCODER_DEC_MBELIB = 0, VOCODER_DEC_MBERS = 1, VOCODER_DEC_DMRVOC = 2, VOCODER_DEC_REMOTE = 3 } vocoder_decoder_t;
 bool vocoder_decoder_available(vocoder_decoder_t d);
 bool vocoder_set_decoder(vocoder_decoder_t d);
 vocoder_decoder_t vocoder_decoder(void);
@@ -37,7 +39,9 @@ const char *vocoder_decoder_name(vocoder_decoder_t d);
  * (audio_pre). A remote encoder (ESP32) is not affected. VOCODER_ENC_MBERS needs a build with Rust, as the decoder;
  * otherwise vocoder_set_encoder() falls back to mbelib-neo and returns false. Set it between transmissions. */
 /* VOCODER_ENC_DMRVOC: dmr-vocoder (one frame of look-ahead), as VOCODER_DEC_DMRVOC. */
-typedef enum { VOCODER_ENC_MBELIB = 0, VOCODER_ENC_MBERS = 1, VOCODER_ENC_DMRVOC = 2 } vocoder_encoder_t;
+/* VOCODER_ENC_REMOTE: the DV3000 given to vocoder_connect encodes (needs a connection). A connection alone (for
+ * remote decoding) leaves encoding here unless VOCODER_ENC_REMOTE is set. */
+typedef enum { VOCODER_ENC_MBELIB = 0, VOCODER_ENC_MBERS = 1, VOCODER_ENC_DMRVOC = 2, VOCODER_ENC_REMOTE = 3 } vocoder_encoder_t;
 bool vocoder_encoder_available(vocoder_encoder_t e);
 bool vocoder_set_encoder(vocoder_encoder_t e);
 vocoder_encoder_t vocoder_encoder(void);

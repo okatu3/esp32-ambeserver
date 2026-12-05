@@ -34,9 +34,10 @@ typedef struct {
     bool radio_play_rx;            /* calls heard from the network are also played by the radio */
     bool radio_monitor_tx;         /* our own (software-encoded) transmissions are also sent to the radio */
     bool radio_to_net;             /* the radio's own transmissions (its PTT) go out on the reflector */
-    char vocoder[80];              /* where encoding runs: "" = built in, "192.168.0.100[:2460]" = ESP32 over UDP */
-    int decoder;                   /* which decoder plays received AMBE: 0 = mbelib-neo, 1 = mbe-rs, 2 = dmr-vocoder */
-    int encoder;                   /* the built-in encoder (vocoder ""): 0 = mbelib-neo, 1 = mbe-rs, 2 = dmr-vocoder */
+    char vocoder[80];              /* a DV3000 (ESP32 AMBE server): "" = none, "192.168.0.100[:2460]" = UDP, "COM5" = USB;
+                                    * used by encoder / decoder VOCODER_*_REMOTE */
+    int decoder;                   /* which decoder plays received AMBE: vocoder_decoder_t (3 = the DV3000) */
+    int encoder;                   /* which encoder: vocoder_encoder_t (3 = the DV3000) */
 } engine_cfg_t;
 
 typedef enum { LINK_OFF, LINK_CONNECTING, LINK_UP, LINK_REFUSED } link_state_t;
