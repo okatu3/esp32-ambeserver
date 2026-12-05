@@ -731,6 +731,11 @@ static DWORD WINAPI run(LPVOID arg)
     EnterCriticalSection(&s_cs);
     s_ur_new[0] = 0;                             /* (and s_cfg.ur the destination) */
     LeaveCriticalSection(&s_cs);
+    if (!vocoder_set_engines(s_cfg.enc_engine, s_cfg.dec_engine)) {
+        logf_("[W] dmr-vocoder is not built in (DMR_VOCODER_DIR): mbelib-neo is used");
+    }
+    logf_("codec here: encoder %s, decoder %s", s_cfg.vocoder[0] ? s_cfg.vocoder : vocoder_engine_name(s_cfg.enc_engine),
+          vocoder_engine_name(vocoder_have_dmr_vocoder() ? s_cfg.dec_engine : 0));
     bool coder_ok = vocoder_connect(s_cfg.vocoder, s_log);   /* (logs the error itself) */
     bool ok = coder_ok &&
               (s_cfg.mode == MODE_RSMS3W ? open_rsms3w() : (s_cfg.mode == MODE_REFLECTOR ? open_reflector() : true));

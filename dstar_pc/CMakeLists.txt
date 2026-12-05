@@ -16,6 +16,25 @@ target_include_directories(dstar_core PUBLIC "${CMAKE_CURRENT_LIST_DIR}" "${ROOT
 target_compile_definitions(dstar_core PRIVATE _USE_MATH_DEFINES _CRT_SECURE_NO_WARNINGS)
 target_link_libraries(dstar_core PUBLIC mbelib_neo ws2_32 winmm)
 
+# Listening tests only: va3bpf/dmr-vocoder's fixed-point C (D-STAR mode) as a second built-in codec, when its
+# checkout is given (-DDMR_VOCODER_DIR=..., build.bat: the folder dmr-vocoder next to this repository). It is not
+# vendored: its licence forbids commercial use and does not mix with mbelib-neo's GPL for distribution, so a
+# binary built with it is for your own use only (README).
+set(DMR_VOCODER_DIR "" CACHE PATH "checkout of https://github.com/va3bpf/dmr-vocoder (optional)")
+if(DMR_VOCODER_DIR)
+    if(NOT EXISTS "${DMR_VOCODER_DIR}/c/ambe/ambe.h")
+        message(FATAL_ERROR "DMR_VOCODER_DIR: no c/ambe/ambe.h in ${DMR_VOCODER_DIR}")
+    endif()
+    set(_dv "${DMR_VOCODER_DIR}/c/ambe")
+    target_sources(dstar_core PRIVATE "${_dv}/ambe_frame.c" "${_dv}/ambe_parms.c" "${_dv}/ambe_dec.c"
+                                      "${_dv}/ambe_enc.c" "${_dv}/ambe_tables.c")
+    set_source_files_properties("${_dv}/ambe_frame.c" "${_dv}/ambe_parms.c" "${_dv}/ambe_dec.c" "${_dv}/ambe_enc.c"
+                                "${_dv}/ambe_tables.c" PROPERTIES COMPILE_OPTIONS "-w")
+    target_include_directories(dstar_core PRIVATE "${_dv}")
+    target_compile_definitions(dstar_core PUBLIC HAVE_DMR_VOCODER)
+    message(STATUS "dstar_pc: dmr-vocoder built in from ${DMR_VOCODER_DIR} (for your own listening tests only)")
+endif()
+
 add_executable(dstar_cli cli_main.c dstar_cli.rc)   # version information
 target_link_libraries(dstar_cli PRIVATE dstar_core)
 

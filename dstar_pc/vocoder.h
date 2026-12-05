@@ -7,6 +7,14 @@
 #include <stdint.h>
 
 bool vocoder_init(void);
+/* Which software codec runs here, for listening tests: 0 = mbelib-neo (main/ambe_codec.c, the default), 1 =
+ * dmr-vocoder (va3bpf/dmr-vocoder's fixed-point C, D-STAR mode; only in a build made with DMR_VOCODER_DIR, see
+ * README). The encoder choice is for "built in" only: a remote DV3000 encodes itself. Set before a transmission
+ * or a call; false = dmr-vocoder asked for but not built in (mbelib-neo is used). */
+enum { VOCODER_MBELIB_NEO = 0, VOCODER_DMR_VOCODER = 1 };
+bool vocoder_set_engines(int encoder, int decoder);
+bool vocoder_have_dmr_vocoder(void);
+const char *vocoder_engine_name(int engine);
 /* Where encoding runs: "" = here (built in), "192.168.0.100" / "udp:HOST[:PORT]" = a DV3000 over UDP (the ESP32
  * AMBE server, pc_server; port 2460), "COM5" = a DV3000 over USB (the ESP32-S3 in USB mode). The reset then goes
  * there too, and the AMBE of a frame comes back vocoder_latency_frames() frames later. Decoding always runs here. false = no answer (logged). */

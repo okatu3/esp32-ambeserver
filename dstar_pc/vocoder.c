@@ -10,11 +10,43 @@
 #include "ambe_codec.h"
 #include "audio_pre.h"
 #include "serial_win.h"
+#ifdef HAVE_DMR_VOCODER
+#include "ambe.h"                                /* va3bpf/dmr-vocoder c/ambe (fixed point) */
+static ambe_encoder s_dv_enc;
+static ambe_decoder s_dv_dec;
+#endif
+static int s_enc_engine, s_dec_engine;          /* VOCODER_MBELIB_NEO / VOCODER_DMR_VOCODER */
 
 bool vocoder_init(void)
 {
     audio_pre_init();
     return ambe_codec_init();
+}
+
+bool vocoder_have_dmr_vocoder(void)
+{
+#ifdef HAVE_DMR_VOCODER
+    return true;
+#else
+    return false;
+#endif
+}
+
+const char *vocoder_engine_name(int engine)
+{
+    return engine == VOCODER_DMR_VOCODER ? "dmr-vocoder" : "mbelib-neo";
+}
+
+bool vocoder_set_engines(int encoder, int decoder)
+{
+    bool ok = true;
+    if (!vocoder_have_dmr_vocoder()) {
+        ok = encoder != VOCODER_DMR_VOCODER && decoder != VOCODER_DMR_VOCODER;
+        encoder = decoder = VOCODER_MBELIB_NEO;
+    }
+    s_enc_engine = encoder == VOCODER_DMR_VOCODER ? VOCODER_DMR_VOCODER : VOCODER_MBELIB_NEO;
+    s_dec_engine = decoder == VOCODER_DMR_VOCODER ? VOCODER_DMR_VOCODER : VOCODER_MBELIB_NEO;
+    return ok;
 }
 
 /* ---------------------------------------------------------------- remote encoder (ESP32 / pc_server over UDP) */
@@ -252,7 +284,12 @@ void vocoder_disconnect(void)
 
 int vocoder_latency_frames(void)
 {
-    return remote() ? UDP_DEPTH : 0;
+    if (remote()) {
+        return UDP_DEPTH;
+    }
+    /* dmr-vocoder: its look-ahead (AMBE_ENC_DELAY) + about one frame more of analysis delay than mbelib-neo
+     * (measured by cross-correlation on speech, 2026-12-05) */
+    return s_enc_engine == VOCODER_DMR_VOCODER ? 2 : 0;
 }
 
 void vocoder_tx_start(void)
@@ -269,6 +306,9 @@ void vocoder_tx_start(void)
     }
     audio_pre_reset();
     ambe_codec_reset();
+#ifdef HAVE_DMR_VOCODER
+    ambe_enc_init_dstar(&s_dv_enc);
+#endif
 }
 
 void vocoder_seed_noise(const int16_t *pcm, int frames)
@@ -312,6 +352,14 @@ void vocoder_encode(const int16_t pcm[160], uint8_t ambe[9])
     int16_t work[160];
     memcpy(work, pcm, sizeof(work));
     audio_pre_process(work);
+#ifdef HAVE_DMR_VOCODER
+    if (s_enc_engine == VOCODER_DMR_VOCODER) {
+        if (!ambe_enc_frame(&s_dv_enc, work, ambe)) {
+            memcpy(ambe, SILENCE, 9);            /* the look-ahead: nothing out yet */
+        }
+        return;
+    }
+#endif
     if (!ambe_encode_dstar(work, ambe)) {
         memcpy(ambe, ambe_codec_is_2450() ? ambe_codec_silence() : SILENCE, 9);
     }
@@ -325,10 +373,19 @@ unsigned vocoder_lost(void)
 void vocoder_rx_start(void)
 {
     ambe_codec_reset();
+#ifdef HAVE_DMR_VOCODER
+    ambe_dec_init(&s_dv_dec);
+#endif
 }
 
 bool vocoder_decode(const uint8_t ambe[9], int16_t pcm[160])
 {
+#ifdef HAVE_DMR_VOCODER
+    if (s_dec_engine == VOCODER_DMR_VOCODER) {
+        int kind = ambe_dec_frame_dstar(&s_dv_dec, ambe, pcm);   /* 'V' 'R' 'E' 'T' 'M' */
+        return kind == 'V' || kind == 'R' || kind == 'T';
+    }
+#endif
     if (!ambe_decode_dstar(ambe, pcm)) {
         memset(pcm, 0, 160 * sizeof(int16_t));
         return false;

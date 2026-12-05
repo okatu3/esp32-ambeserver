@@ -19,6 +19,7 @@
 
 #include "audio_win.h"
 #include "engine.h"
+#include "vocoder.h"
 #include "version.h"
 #include "mic_win.h"
 
@@ -26,7 +27,7 @@ enum {
     ID_NAME = 100, ID_HOST, ID_MODULE, ID_PROTO, ID_CONNECT, ID_MYCALL, ID_SUFFIX, ID_UR, ID_MSG, ID_MIC, ID_SPK,
     ID_TXGAIN, ID_RXGAIN, ID_JITTER, ID_PTT, ID_STATUS, ID_RXINFO, ID_HEARD, ID_LOG,
     ID_SAVEWAV, ID_MODE, ID_COMPORT, ID_RPLAY, ID_RMON, ID_RNET, ID_RADIOSTAT, ID_COMHINT, ID_CODER,
-    ID_CODERADDR, ID_SETBTN, ID_SETCLOSE, ID_COMPICK, ID_REFLPICK, ID_REFLHINT, ID_URKIND,
+    ID_DECODER, ID_CODERADDR, ID_SETBTN, ID_SETCLOSE, ID_COMPICK, ID_REFLPICK, ID_REFLHINT, ID_URKIND,
     ID_TIMER = 1
 };
 #define WM_APP_LOG (WM_APP + 1)
@@ -775,7 +776,16 @@ static void load_settings(void)
     ini_get(L"rx_gain_db", L"0", ID_RXGAIN);
     ini_get(L"jitter_ms", L"300", ID_JITTER);
     ini_get(L"encoder_addr", L"192.168.0.100", ID_CODERADDR);
-    SendMessageW(ctl(ID_CODER), CB_SETCURSEL, GetPrivateProfileIntW(L"station", L"encoder", 0, s_ini) != 0, 0);
+    {
+        int e = (int)GetPrivateProfileIntW(L"station", L"encoder", 0, s_ini);   /* 0 here, 1 DV3000, 2 dmr-vocoder */
+        int d = (int)GetPrivateProfileIntW(L"station", L"decoder", 0, s_ini);   /* 0 mbelib-neo, 1 dmr-vocoder */
+        if (!vocoder_have_dmr_vocoder()) {
+            e = e == 1;
+            d = 0;
+        }
+        SendMessageW(ctl(ID_CODER), CB_SETCURSEL, e >= 0 && e <= 2 ? e : 0, 0);
+        SendMessageW(ctl(ID_DECODER), CB_SETCURSEL, d == 1, 0);
+    }
     SendMessageW(ctl(ID_PROTO), CB_SETCURSEL, GetPrivateProfileIntW(L"station", L"protocol", 0, s_ini), 0);
     SendMessageW(ctl(ID_MODE), CB_SETCURSEL, GetPrivateProfileIntW(L"station", L"mode", 0, s_ini), 0);
     SendMessageW(ctl(ID_MIC), CB_SETCURSEL, GetPrivateProfileIntW(L"station", L"mic", -1, s_ini) + 1, 0);
@@ -803,7 +813,8 @@ static void save_settings(void)
     ini_put(L"rx_gain_db", ID_RXGAIN);
     ini_put(L"jitter_ms", ID_JITTER);
     ini_put(L"encoder_addr", ID_CODERADDR);
-    ini_put_int(L"encoder", SendMessageW(ctl(ID_CODER), CB_GETCURSEL, 0, 0) == 1);
+    ini_put_int(L"encoder", (int)SendMessageW(ctl(ID_CODER), CB_GETCURSEL, 0, 0));
+    ini_put_int(L"decoder", (int)SendMessageW(ctl(ID_DECODER), CB_GETCURSEL, 0, 0));
     ini_put_int(L"protocol", (int)SendMessageW(ctl(ID_PROTO), CB_GETCURSEL, 0, 0));
     ini_put_int(L"mode", (int)SendMessageW(ctl(ID_MODE), CB_GETCURSEL, 0, 0));
     ini_put_int(L"mic", (int)SendMessageW(ctl(ID_MIC), CB_GETCURSEL, 0, 0) - 1);
@@ -965,7 +976,16 @@ static void make_summary(summary_t *s)
     } else {
         swprintf(s->row[1], 80, L"%ls", port[0] ? port : L"使わない");
     }
-    swprintf(s->row[2], 80, L"%ls", SendMessageW(ctl(ID_CODER), CB_GETCURSEL, 0, 0) == 1 ? addr : L"内蔵（この PC）");
+    {
+        LRESULT e = SendMessageW(ctl(ID_CODER), CB_GETCURSEL, 0, 0);
+        if (vocoder_have_dmr_vocoder()) {        /* listening tests: say which codec is which */
+            bool dv_dec = SendMessageW(ctl(ID_DECODER), CB_GETCURSEL, 0, 0) == 1;
+            swprintf(s->row[2], 80, L"%ls / 復号 %ls", e == 1 ? addr : (e == 2 ? L"dmr-vocoder" : L"mbelib-neo"),
+                     dv_dec ? L"dmr-vocoder" : L"mbelib-neo");
+        } else {
+            swprintf(s->row[2], 80, L"%ls", e == 1 ? addr : L"内蔵（この PC）");
+        }
+    }
 
     if (msg[0]) {
         swprintf(s->detail[0], 220, L"メッセージ  %ls", msg);
@@ -1247,6 +1267,8 @@ static void do_connect(void)
     if (mi != 1) {
         get_port(ID_COMPORT, c.radio_port, sizeof(c.radio_port));     /* the radio (ID-31 ...) */
     }
+    c.enc_engine = SendMessageW(ctl(ID_CODER), CB_GETCURSEL, 0, 0) == 2 ? VOCODER_DMR_VOCODER : VOCODER_MBELIB_NEO;
+    c.dec_engine = SendMessageW(ctl(ID_DECODER), CB_GETCURSEL, 0, 0) == 1 ? VOCODER_DMR_VOCODER : VOCODER_MBELIB_NEO;
     if (SendMessageW(ctl(ID_CODER), CB_GETCURSEL, 0, 0) == 1) {     /* encoding on the ESP32 */
         get_a(ID_CODERADDR, c.vocoder, sizeof(c.vocoder));
         if (!c.vocoder[0]) {
@@ -2140,11 +2162,21 @@ static void create_settings(void)
     label(L"メッセージ", 28, y, 90);
     field(ID_MSG, 122, y, 354, 20, false, false);
 
-    y = card(12, 144, 120, L"符号化");
+    bool dv = vocoder_have_dmr_vocoder();
+    y = card(12, 144, dv ? 160 : 120, L"符号化");
     label(L"方式", 28, y, 90);
     HWND cd = combo(ID_CODER, 122, y, 220, CBS_DROPDOWNLIST);
-    SendMessageW(cd, CB_ADDSTRING, 0, (LPARAM)L"内蔵（この PC）");
+    SendMessageW(cd, CB_ADDSTRING, 0, (LPARAM)(dv ? L"内蔵 mbelib-neo（この PC）" : L"内蔵（この PC）"));
     SendMessageW(cd, CB_ADDSTRING, 0, (LPARAM)L"ESP32 など（DV3000）");
+    HWND dc = combo(ID_DECODER, 122, y + 80, 220, CBS_DROPDOWNLIST);
+    SendMessageW(dc, CB_ADDSTRING, 0, (LPARAM)L"mbelib-neo");
+    if (dv) {                                    /* a build with DMR_VOCODER_DIR: listening tests */
+        SendMessageW(cd, CB_ADDSTRING, 0, (LPARAM)L"内蔵 dmr-vocoder（この PC）");
+        SendMessageW(dc, CB_ADDSTRING, 0, (LPARAM)L"dmr-vocoder");
+        label(L"復号", 28, y + 80, 90);
+    } else {
+        ShowWindow(dc, SW_HIDE);
+    }
     y += 40;
     label(L"アドレス", 28, y, 90);
     field(ID_CODERADDR, 122, y, 170, 60, false, false);
