@@ -975,7 +975,7 @@ static void make_summary(summary_t *s)
     LRESULT ci = SendMessageW(ctl(ID_CODER), CB_GETCURSEL, 0, 0);
     LRESULT di = SendMessageW(ctl(ID_DECODER), CB_GETCURSEL, 0, 0);
     swprintf(s->row[2], 80, L"%ls%ls",
-             ci == 1 ? addr : (ci == 2 ? L"内蔵 mbe-rs" : (ci == 3 ? L"内蔵 dmr-vocoder" : L"内蔵（この PC）")),
+             ci == 1 ? addr : (ci == 2 ? L"内蔵 mbe-rs" : (ci == 3 ? L"内蔵 dmr-vocoder" : L"内蔵 mbelib（標準）")),
              di == 1 ? L"  ·  復号 mbe-rs" : (di == 2 ? L"  ·  復号 dmr-vocoder" : L""));
 
     if (msg[0]) {
@@ -2159,10 +2159,10 @@ static void create_settings(void)
     y = card(12, 144, 120, L"符号化");
     label(L"方式", 28, y, 90);
     HWND cd = combo(ID_CODER, 122, y, 220, CBS_DROPDOWNLIST);
-    SendMessageW(cd, CB_ADDSTRING, 0, (LPARAM)L"内蔵（この PC）");
-    SendMessageW(cd, CB_ADDSTRING, 0, (LPARAM)L"ESP32 など（DV3000）");
+    SendMessageW(cd, CB_ADDSTRING, 0, (LPARAM)L"内蔵 mbelib（標準）");
+    SendMessageW(cd, CB_ADDSTRING, 0, (LPARAM)L"ESP32 など（外部取付）");
     SendMessageW(cd, CB_ADDSTRING, 0, (LPARAM)(vocoder_encoder_available(VOCODER_ENC_MBERS)
-                                                ? L"内蔵 mbe-rs（試験中）" : L"内蔵 mbe-rs（このビルドには無し）"));
+                                                ? L"内蔵 mbe-rs（聴き比べ）" : L"内蔵 mbe-rs（このビルドには無し）"));
     SendMessageW(cd, CB_ADDSTRING, 0, (LPARAM)(vocoder_encoder_available(VOCODER_ENC_DMRVOC)
                                                 ? L"内蔵 dmr-vocoder（聴き比べ）" : L"内蔵 dmr-vocoder（このビルドには無し）"));
     y += 40;
