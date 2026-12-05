@@ -516,9 +516,16 @@ static void tx_save_ab(void)
     wav_t w = { 0 };
     snprintf(path, sizeof(path), "%s_ab.wav", T.base);
     if (out && lr && wav_open_stereo(&w, path) == 0) {
+        vocoder_decoder_t dec = vocoder_decoder();
+        if (dec == VOCODER_DEC_REMOTE) {
+            vocoder_set_decoder(VOCODER_DEC_MBELIB);   /* the whole transmission at once: here (the ESP32 runs the same) */
+        }
         vocoder_rx_start();
         for (uint32_t i = 0; i < n; ++i) {
             vocoder_decode(s_tx_ambe[i], out + i * 160);
+        }
+        if (dec == VOCODER_DEC_REMOTE) {
+            vocoder_set_decoder(dec);
         }
         const int16_t *in = &s_tx_pcm[0][0];
         uint32_t delay = TX_AB_DELAY + (uint32_t)vocoder_latency_frames() * 160;   /* + frames in flight (UDP) */
@@ -732,18 +739,17 @@ static DWORD WINAPI run(LPVOID arg)
     s_ur_new[0] = 0;                             /* (and s_cfg.ur the destination) */
     LeaveCriticalSection(&s_cs);
     bool coder_ok = vocoder_connect(s_cfg.vocoder, s_log);   /* (logs the error itself) */
-    if (!s_cfg.vocoder[0]) {
-        if (vocoder_set_encoder((vocoder_encoder_t)s_cfg.encoder)) {
-            logf_("encoder: built in, %s", vocoder_encoder_name(vocoder_encoder()));
-        } else {
-            logf_("[W] encoder: %s is not in this build (built without Rust), using %s",
-                  vocoder_encoder_name((vocoder_encoder_t)s_cfg.encoder), vocoder_encoder_name(vocoder_encoder()));
-        }
+    if (vocoder_set_encoder((vocoder_encoder_t)s_cfg.encoder)) {
+        logf_("encoder: %s%s", s_cfg.encoder == VOCODER_ENC_REMOTE ? "" : "built in, ",
+              vocoder_encoder_name(vocoder_encoder()));
+    } else {
+        logf_("[W] encoder: %s is not available (not in this build, or no DV3000), using %s",
+              vocoder_encoder_name((vocoder_encoder_t)s_cfg.encoder), vocoder_encoder_name(vocoder_encoder()));
     }
     if (vocoder_set_decoder((vocoder_decoder_t)s_cfg.decoder)) {
         logf_("decoder: %s", vocoder_decoder_name(vocoder_decoder()));
     } else {
-        logf_("[W] decoder: %s is not in this build (built without Rust), using %s",
+        logf_("[W] decoder: %s is not available (not in this build, or no DV3000), using %s",
               vocoder_decoder_name((vocoder_decoder_t)s_cfg.decoder), vocoder_decoder_name(vocoder_decoder()));
     }
     bool ok = coder_ok &&

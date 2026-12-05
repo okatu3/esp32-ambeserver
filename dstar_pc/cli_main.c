@@ -10,6 +10,8 @@
  *                        of here. Decoding stays here. COMx = a DV3000 over USB (S3).
  *     --encoder mbe-rs   encode here with the mbe-rs encoder instead of mbelib-neo (only in a build with Rust; 3 frames
  *                        more delay). --encoder mbelib is the default built-in encoder.
+ *     --encoder dmr-vocoder / --decoder dmr-vocoder   va3bpf/dmr-vocoder (only in a build with DMR_VOCODER_DIR)
+ *     --dv3000 HOST|COMx  the ESP32 (DV3000) for --encoder esp32 / --decoder esp32 (--encoder HOST sets it too)
  *     --decoder NAME     the decoder for received AMBE: mbelib (default, mbelib-neo) or mbe-rs (only in a build
  *                        with Rust; otherwise mbelib-neo is used and a warning is logged). Encoding is unchanged.
  *     --tx-noise S       its first S seconds stand for the room noise heard before PTT (seeds the noise gate,
@@ -87,8 +89,8 @@ int main(int argc, char **argv)
                         "       [--mic N] [--spk N] [--jitter MS] [--tx-gain dB] [--rx-gain dB]\n"
                         "   or: dstar_cli --rsms3w COM21 MYCALL [--ur /JP4YEFA] [same options]\n"
                         "   or: dstar_cli --local MYCALL --radio COM15 [same options]\n"
-                        "   radio: [--radio COMx] [--radio-monitor] [--radio-no-play] [--radio-no-net]  encoder: [--encoder 192.168.0.100 | mbe-rs]\n"
-                        "   decoder: [--decoder mbelib | --decoder mbe-rs]\n"
+                        "   radio: [--radio COMx] [--radio-monitor] [--radio-no-play] [--radio-no-net]  encoder: [--encoder 192.168.0.100 | mbe-rs | dmr-vocoder | esp32]\n"
+                        "   decoder: [--decoder mbelib | mbe-rs | dmr-vocoder | esp32]  [--dv3000 192.168.0.100 | COM5]\n"
                         "   or: dstar_cli -l\n"
                         "   or: dstar_cli --version\n");
         return 2;
@@ -106,15 +108,20 @@ int main(int argc, char **argv)
         else if (!strcmp(a, "--tx-wav")) { snprintf(c.tx_wav, sizeof(c.tx_wav), "%s", v); ++i; }
         else if (!strcmp(a, "--tx-at")) { tx_at = atof(v); ++i; }
         else if (!strcmp(a, "--encoder")) {
-            if (!_stricmp(v, "mbe-rs") || !_stricmp(v, "mbers")) { c.encoder = 1; c.vocoder[0] = 0; }
-            else if (!_stricmp(v, "mbelib") || !_stricmp(v, "mbelib-neo")) { c.encoder = 0; c.vocoder[0] = 0; }
-            else { snprintf(c.vocoder, sizeof(c.vocoder), "%s", v); }
+            if (!_stricmp(v, "mbe-rs") || !_stricmp(v, "mbers")) { c.encoder = 1; }
+            else if (!_stricmp(v, "dmr-vocoder") || !_stricmp(v, "dv")) { c.encoder = 2; }
+            else if (!_stricmp(v, "mbelib") || !_stricmp(v, "mbelib-neo")) { c.encoder = 0; }
+            else if (!_stricmp(v, "esp32") || !_stricmp(v, "dv3000")) { c.encoder = 3; }      /* at --dv3000 */
+            else { snprintf(c.vocoder, sizeof(c.vocoder), "%s", v); c.encoder = 3; }
             ++i;
         }
+        else if (!strcmp(a, "--dv3000")) { snprintf(c.vocoder, sizeof(c.vocoder), "%s", v); ++i; }
         else if (!strcmp(a, "--decoder")) {
             if (!_stricmp(v, "mbe-rs") || !_stricmp(v, "mbers") || !strcmp(v, "1")) { c.decoder = 1; }
+            else if (!_stricmp(v, "dmr-vocoder") || !_stricmp(v, "dv") || !strcmp(v, "2")) { c.decoder = 2; }
+            else if (!_stricmp(v, "esp32") || !_stricmp(v, "dv3000") || !strcmp(v, "3")) { c.decoder = 3; }
             else if (!_stricmp(v, "mbelib") || !_stricmp(v, "mbelib-neo") || !strcmp(v, "0")) { c.decoder = 0; }
-            else { fprintf(stderr, "--decoder: mbelib or mbe-rs, not \"%s\"\n", v); return 2; }
+            else { fprintf(stderr, "--decoder: mbelib, mbe-rs, dmr-vocoder or esp32, not \"%s\"\n", v); return 2; }
             ++i;
         }
         else if (!strcmp(a, "--tx-noise")) { c.tx_wav_noise_ms = (int)(atof(v) * 1000); ++i; }

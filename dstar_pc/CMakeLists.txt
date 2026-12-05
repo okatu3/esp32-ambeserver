@@ -52,6 +52,24 @@ else()
     message(STATUS "dstar_pc: without mbe-rs (no cargo found, or DSTAR_PC_MBE_RS=OFF) - mbelib-neo only")
 endif()
 
+# Listening tests only: va3bpf/dmr-vocoder's fixed-point C (D-STAR mode) as a third built-in encoder and decoder,
+# when its checkout is given (-DDMR_VOCODER_DIR=..., build.bat: the folder dmr-vocoder next to this repository).
+# Not vendored: its licence forbids commercial use and does not mix with mbelib-neo's GPL for distribution, so a
+# binary built with it is for your own use only (README).
+set(DMR_VOCODER_DIR "" CACHE PATH "checkout of https://github.com/va3bpf/dmr-vocoder (optional)")
+if(DMR_VOCODER_DIR)
+    if(NOT EXISTS "${DMR_VOCODER_DIR}/c/ambe/ambe.h")
+        message(FATAL_ERROR "DMR_VOCODER_DIR: no c/ambe/ambe.h in ${DMR_VOCODER_DIR}")
+    endif()
+    set(_dv "${DMR_VOCODER_DIR}/c/ambe")
+    set(_dv_src "${_dv}/ambe_frame.c" "${_dv}/ambe_parms.c" "${_dv}/ambe_dec.c" "${_dv}/ambe_enc.c" "${_dv}/ambe_tables.c")
+    target_sources(dstar_core PRIVATE ${_dv_src})
+    set_source_files_properties(${_dv_src} PROPERTIES COMPILE_OPTIONS "-w")
+    target_include_directories(dstar_core PRIVATE "${_dv}")
+    target_compile_definitions(dstar_core PUBLIC DSTAR_PC_HAVE_DMRVOC)
+    message(STATUS "dstar_pc: with dmr-vocoder from ${DMR_VOCODER_DIR} (for your own listening tests only)")
+endif()
+
 add_executable(dstar_cli cli_main.c dstar_cli.rc)   # version information
 target_link_libraries(dstar_cli PRIVATE dstar_core)
 

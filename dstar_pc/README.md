@@ -38,8 +38,12 @@ rustup target add x86_64-pc-windows-gnu      （w64devkit のとき。MSVC な�
 版は `mbe_rs\Cargo.toml` の rev と `Cargo.lock` で固定）。ログの最初に「dstar_pc: with mbe-rs, decoder and encoder」と出れば入っている。
 わざと外すなら `cmake ... -DDSTAR_PC_MBE_RS=OFF`。
 
-### 復号器の選択（mbelib-neo ／ mbe-rs）
-設定の「復号（受信の音）」の「復号器」で選ぶ（`dstar_pc.ini` の `decoder=0` が mbelib-neo（従来・既定）、`decoder=1` が mbe-rs）。
+### 復号器の選択（mbelib ／ ESP32 ／ mbe-rs ／ dmr-vocoder）
+設定の「復号（受信の音）」の「復号器」で選ぶ。並びと名前は「符号化」と同じ：内蔵 mbelib（標準）、ESP32 など（外部取付）、
+内蔵 mbe-rs（聴き比べ）、内蔵 dmr-vocoder（聴き比べ）（`dstar_pc.ini` の `decoder=` は 0 mbelib-neo・1 mbe-rs・2 dmr-vocoder・3 ESP32）。
+**ESP32 など**は「符号化」の「アドレス」の DV3000（ESP32 の AMBE サーバー、Wi-Fi か USB）で復号する（2026-12-06）：フレームごとに
+AMBE を送って 160 サンプルを待つ（60 ms まで、遅れたら無音）。通話の始めに DV3000 をリセットする。`_tx_ab.wav` だけは一度に
+全部を復号するので、ESP32 のときもこの PC の mbelib-neo で作る（ESP32 も同じ mbelib-neo）。`dstar_cli --dv3000 192.168.0.100 --decoder esp32`。
 次の「接続」から使い、ログに `decoder: mbe-rs` のように出る。リフレクターからの受信、無線機（ID-31）の PTT の音、
 `recordings\` の WAV（`_tx_ab.wav` の左も）が、選んだ復号器の音になる。
 送信（符号化）は下の「符号化器の選択」で別に選ぶ。
@@ -200,6 +204,36 @@ RS-MS3W が JARL の管理サーバーとゲートウェイを受け持つので
 （音質には改良の余地あり、という評価）。ID-31 の PTT で送った本物の AMBE も PC に届き、記録された
 （例：505 フレーム 10.1 秒、mbelib で復号して声 -19.7 dBFS、ピーク -0.4 dBFS）。マイクの音（`_tx_mic.wav`）も保存された。
 無線機の送信は、PC のスピーカーでも鳴らし、記録もする（無線機の本物のチップで符号化された AMBE を PC の復号で聞いて、受信側の品質を判断するため。無線機の近くでは、自分の声が少し遅れて聞こえる）。
+
+## 聴き比べ：dmr-vocoder（va3bpf）を 2 つ目の内蔵コーデックに（2026-12-05、自分用）
+[va3bpf/dmr-vocoder](https://github.com/va3bpf/dmr-vocoder) は、mbelib 系とは別に一から書かれた AMBE+2 の
+エンコーダー・デコーダー（固定小数点の C）で、D-STAR（AMBE 3600x2400）の符号化と復号もある。これを mbelib-neo と
+切り替えて聴けるようにした。
+
+* **ビルド**：このリポジトリの隣に clone する（`git clone https://github.com/va3bpf/dmr-vocoder`、つまり
+  `..\dmr-vocoder`。別の場所なら環境変数 `DMR_VOCODER_DIR`）。`dstar_pc\build.bat` がそれを見つけると組み込む。
+  ないときは今までどおりの dstar_pc になる（画面も同じ）。
+* **設定**：「符号化」の方式に「内蔵 dmr-vocoder（聴き比べ）」、「復号」の復号器に「dmr-vocoder（聴き比べ）」が使えるようになる
+  （mbe-rs と同じ並び）。符号化と復号は別々に選べるので、組み合わせを変えて聴ける。次の「接続」から使う。
+  ログに `encoder: built in, dmr-vocoder` `decoder: dmr-vocoder` と出る。前処理（`audio_pre`）はどの符号化にも同じものがかかる。
+* **聴き方**：受信は「復号」の選択で鳴る。送信は「交信を WAV で保存」の `_ab.wav`（左：送ったものを選んだ復号器で、右：入力）。
+  本物の AMBE チップで聴くなら、ID-31 を「自分の送信も無線機へ」でつなぐ（上の「音声の確認の環境」）。
+  `dstar_cli` では `--encoder dmr-vocoder` `--decoder dmr-vocoder`。
+* **ライセンス**：dmr-vocoder は BSD 風＋「商用は作者の書面の許可が要る」の条項つき。mbelib-neo の GPL とは、
+  一緒にしたバイナリを配ることができない。だから**このリポジトリには入れず（clone を指すだけ）、組み込んだ exe は自分の試験用で配らない**。
+* **PC での下調べ**（中国語 6 文、58 秒、PESQ は元の音声と比べた MOS-LQO。前処理なし）：
+
+  | 符号化 → 復号 | PESQ | 音量（RMS、入力 2240） |
+  |---|---|---|
+  | mbelib-neo → mbelib-neo | 2.89 | 1955 |
+  | dmr-vocoder → dmr-vocoder | 2.87 | 2340 |
+  | mbelib-neo → dmr-vocoder | 2.07 | 1248 |
+  | dmr-vocoder → mbelib-neo | 1.65 | 6748（割れる） |
+
+  フレームの形は互換（Golay の訂正 0）だが、**2 つの間で音量（ゲイン）が約 2.5 倍（8 dB）ずれる**。DVSI の符号化した
+  ircDDBGateway の音声（en_GB.ambe）でも、mbelib-neo の復号は dmr-vocoder の 2.2 倍の音量で割れる。どちらが DVSI の
+  復号と同じかは、ID-31 で聴いて確かめる。mbelib-neo 2.6.15 も 2.6.8 と同じ結果。
+  耳での比較（2026-12-06）：DVSI の音声の復号は、音量をそろえても mbelib-neo のほうが声に厚みがあり、かすれがない。
 
 ## dstar_cli.exe
 ```
