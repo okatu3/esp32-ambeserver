@@ -12,4 +12,4 @@ dependencies = [
 [[package]]
 name = "mbe"
 version = "0.1.0"
-source = "git+https://github.com/enactive-systems/mbe-rs?rev=d51957249d6a359bd2ca27f20cc81fd35e6142d2#d51957249d6a359bd2ca27f20cc81fd35e6142d2"
+source = "git+https://github.com/okatu3/mbe-rs?rev=69b0beb2135a9c4c8aa3c1b7ee79532f16cbd99f#69b0beb2135a9c4c8aa3c1b7ee79532f16cbd99f"

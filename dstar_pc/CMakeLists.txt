@@ -16,7 +16,7 @@ target_include_directories(dstar_core PUBLIC "${CMAKE_CURRENT_LIST_DIR}" "${ROOT
 target_compile_definitions(dstar_core PRIVATE _USE_MATH_DEFINES _CRT_SECURE_NO_WARNINGS)
 target_link_libraries(dstar_core PUBLIC mbelib_neo ws2_32 winmm)
 
-# The mbe-rs decoder (Rust, mbe_rs/): built with Cargo and linked in when cargo is found, so that the decoder can be
+# The mbe-rs decoder and encoder (Rust, mbe_rs/): built with Cargo and linked in when cargo is found, so that they can be
 # chosen in the settings (decoder= in dstar_pc.ini, dstar_cli --decoder). Without Rust, dstar_pc is built as before
 # with mbelib-neo only. -DDSTAR_PC_MBE_RS=OFF leaves it out on purpose.
 option(DSTAR_PC_MBE_RS "Link the mbe-rs D-STAR decoder (needs Rust: cargo and the target below)" ON)
@@ -38,7 +38,7 @@ if(DSTAR_PC_MBE_RS AND CARGO)
         COMMAND "${CARGO}" build --release --locked --target ${MBERS_TRIPLE}
                 --manifest-path "${MBERS_SRC}/Cargo.toml" --target-dir "${MBERS_OUT}"
         DEPENDS "${MBERS_SRC}/Cargo.toml" "${MBERS_SRC}/Cargo.lock" "${MBERS_SRC}/src/lib.rs"
-        COMMENT "Building the mbe-rs decoder with Cargo (${MBERS_TRIPLE})" USES_TERMINAL VERBATIM)
+        COMMENT "Building mbe-rs (decoder, encoder) with Cargo (${MBERS_TRIPLE})" USES_TERMINAL VERBATIM)
     add_custom_target(mbe_rs_build DEPENDS "${MBERS_LIB}")
     add_library(mbe_rs STATIC IMPORTED)
     set_target_properties(mbe_rs PROPERTIES IMPORTED_LOCATION "${MBERS_LIB}"
@@ -47,9 +47,9 @@ if(DSTAR_PC_MBE_RS AND CARGO)
     target_include_directories(dstar_core PUBLIC "${MBERS_SRC}")
     target_compile_definitions(dstar_core PUBLIC DSTAR_PC_HAVE_MBE_RS)
     target_link_libraries(dstar_core PUBLIC mbe_rs)
-    message(STATUS "dstar_pc: with the mbe-rs decoder (${CARGO}, ${MBERS_TRIPLE})")
+    message(STATUS "dstar_pc: with mbe-rs, decoder and encoder (${CARGO}, ${MBERS_TRIPLE})")
 else()
-    message(STATUS "dstar_pc: without mbe-rs (no cargo found, or DSTAR_PC_MBE_RS=OFF) - decoder mbelib-neo only")
+    message(STATUS "dstar_pc: without mbe-rs (no cargo found, or DSTAR_PC_MBE_RS=OFF) - mbelib-neo only")
 endif()
 
 add_executable(dstar_cli cli_main.c dstar_cli.rc)   # version information

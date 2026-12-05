@@ -17,7 +17,7 @@ BlueDV に近い使い方ですが、AMBE の符号化と復号を ESP32 版や 
 | `engine.c` | 局の中心：リフレクターとのつながり、受信の復号と再生、PTT 中の送信（1 本のスレッド） |
 | `refl.c` | DExtra・DCS のパケット（xlxd のソースと、本物のリフレクターで確かめた形式） |
 | `vocoder.c` | 符号化は `main/dv3000_protocol.c` を同じプロセスで呼ぶ（pc_server と同じ前処理と符号化）、復号は `main/ambe_codec.c`（mbelib-neo）か mbe-rs（設定で選ぶ） |
-| `mbe_rs\` | mbe-rs（[enactive-systems/mbe-rs](https://github.com/enactive-systems/mbe-rs)、MIT、純粋な Rust）の D-STAR 復号器を C から呼ぶための小さなクレート（`mbe_rs.h`、静的ライブラリ）。Rust があるときだけビルドに入る |
+| `mbe_rs\` | mbe-rs（[okatu3/mbe-rs](https://github.com/okatu3/mbe-rs)。[enactive-systems/mbe-rs](https://github.com/enactive-systems/mbe-rs) に D-STAR の符号器を足したフォーク、MIT、純粋な Rust）の D-STAR 復号器・符号器を C から呼ぶための小さなクレート（`mbe_rs.h`、静的ライブラリ）。Rust があるときだけビルドに入る |
 | `mic_win.c` | マイク（waveIn、8 kHz 16 bit） |
 | `gui_main.c` | 画面（無線機の表示部のような暗い配色：黒いパネルに緑の表示、黄色の PTT。主画面・設定・リフレクターを選ぶ）。`dstar_pc.rc`・`dstar_pc.manifest`・`dstar_pc.ico`（`make_icon.ps1` で作る。`dstar_pc_icon.png` はその 256 ドットの絵） |
 | `hosts\` | リフレクターの一覧（Pi-Star の `XLXHosts.txt`・`DExtra_Hosts.txt`・`DCS_Hosts.txt`）と、RS-MS3W の宛先の一覧 `JARL_Repeaters.txt`（JARL の D-STAR レピーター 248 局・277 宛先、2026-10-01 現在）。ビルドで `build_dstar_pc\hosts\` に写る |
@@ -35,16 +35,26 @@ w64devkit（または Windows SDK 付きの MSVC）、CMake、Ninja が必要（
 rustup target add x86_64-pc-windows-gnu      （w64devkit のとき。MSVC なら x86_64-pc-windows-msvc）
 ```
 `cargo` が見つかると、CMake が `mbe_rs\` を Cargo でビルドしてつなぐ（最初の 1 回は mbe-rs を GitHub から取ってくる。
-版は `mbe_rs\Cargo.toml` の rev と `Cargo.lock` で固定）。ログの最初に「dstar_pc: with the mbe-rs decoder」と出れば入っている。
+版は `mbe_rs\Cargo.toml` の rev と `Cargo.lock` で固定）。ログの最初に「dstar_pc: with mbe-rs, decoder and encoder」と出れば入っている。
 わざと外すなら `cmake ... -DDSTAR_PC_MBE_RS=OFF`。
 
 ### 復号器の選択（mbelib-neo ／ mbe-rs）
 設定の「復号（受信の音）」の「復号器」で選ぶ（`dstar_pc.ini` の `decoder=0` が mbelib-neo（従来・既定）、`decoder=1` が mbe-rs）。
 次の「接続」から使い、ログに `decoder: mbe-rs` のように出る。リフレクターからの受信、無線機（ID-31）の PTT の音、
 `recordings\` の WAV（`_tx_ab.wav` の左も）が、選んだ復号器の音になる。
-**送信（符号化）は変わらない**（mbe-rs には符号化器がないので、内蔵の mbelib-neo か ESP32 のまま）。
+送信（符号化）は下の「符号化器の選択」で別に選ぶ。
 Rust なしでビルドした exe では「mbe-rs（このビルドには無し）」と出て、選んでもログに `[W]` を出して mbelib-neo で復号する。
 mbe-rs は、FEC で直せないほど壊れたフレームを、自分の規則で前のフレームの繰り返しか消音にして鳴らす。
+
+### 符号化器の選択（内蔵 mbelib-neo ／ 内蔵 mbe-rs ／ ESP32）
+設定の「符号化」の「方式」で選ぶ（`dstar_pc.ini` の `encoder=0` が内蔵 mbelib-neo（従来・既定）、`encoder=1` が ESP32 など（DV3000）、
+`encoder=2` が内蔵 mbe-rs）。dstar_cli は `--encoder mbe-rs`。ログに `encoder: built in, mbe-rs` と出る。
+- 前処理（ハイパス・ノイズゲート・AGC など、`main/audio_pre.c`）はどちらの内蔵符号化器にも同じように掛かる。
+- mbe-rs の符号化器は先読みのため、mbelib-neo より約 2 フレーム（40ms）遅れて AMBE が出る。`_tx_ab.wav` の左右はその分を詰めて揃える。
+  PTT を離したとき、最後の 2〜3 フレーム（40〜60ms）の音は送られない。
+- 音質の目安（2026-11-30、TTS を原音にした測定）: 原音との音量の相関・平均の差・スペクトル距離は mbelib-neo の符号化器とほぼ同じ
+  （日本語 0.924／−1.58dB／9.02dB 対 mbelib-neo 0.944／−1.67dB／8.87dB）。実際の無線機（DVSI のチップ）で聞いた確認はまだ。
+- Rust なしでビルドした exe では「内蔵 mbe-rs（このビルドには無し）」と出て、選んでもログに `[W]` を出して mbelib-neo で符号化する。
 
 ## 使い方（dstar_pc.exe）
 画面は、無線機の表示部のような暗い配色（2026-11-12 から）。よく使う欄は、前の版と同じく主画面で直接変えられる。
@@ -198,7 +208,7 @@ dstar_cli HOST REFLECTOR MODULE MYCALL [--proto dcs] [--ur U] [--suffix S] [--ms
 dstar_cli --rsms3w COM21 MYCALL --ur /JP4YEFA [同じオプション]   （RS-MS3W の無線機として）
 dstar_cli --local MYCALL --radio COM15 [同じオプション]   （ネットなし。送信は無線機にだけ）
   無線機：[--radio COMx] [--radio-monitor] [--radio-no-play] [--radio-no-net]
-  符号化：[--encoder 192.168.0.100 | --encoder COM5]   （ESP32 で符号化。既定はこの PC）
+  符号化：[--encoder 192.168.0.100 | --encoder COM5 | --encoder mbe-rs]   （ESP32 で符号化、または内蔵の符号化器を mbe-rs に。既定はこの PC の mbelib-neo）
   復号：[--decoder mbelib | --decoder mbe-rs]   （受信の復号器。既定は mbelib-neo）
 dstar_cli -l          （マイクとスピーカーの一覧）
 ```

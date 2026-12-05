@@ -732,6 +732,14 @@ static DWORD WINAPI run(LPVOID arg)
     s_ur_new[0] = 0;                             /* (and s_cfg.ur the destination) */
     LeaveCriticalSection(&s_cs);
     bool coder_ok = vocoder_connect(s_cfg.vocoder, s_log);   /* (logs the error itself) */
+    if (!s_cfg.vocoder[0]) {
+        if (vocoder_set_encoder((vocoder_encoder_t)s_cfg.encoder)) {
+            logf_("encoder: built in, %s", vocoder_encoder_name(vocoder_encoder()));
+        } else {
+            logf_("[W] encoder: %s is not in this build (built without Rust), using %s",
+                  vocoder_encoder_name((vocoder_encoder_t)s_cfg.encoder), vocoder_encoder_name(vocoder_encoder()));
+        }
+    }
     if (vocoder_set_decoder((vocoder_decoder_t)s_cfg.decoder)) {
         logf_("decoder: %s", vocoder_decoder_name(vocoder_decoder()));
     } else {
