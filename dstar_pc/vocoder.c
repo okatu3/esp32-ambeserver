@@ -13,6 +13,11 @@
 #ifdef DSTAR_PC_HAVE_MBE_RS
 #include "mbe_rs.h"
 #endif
+#ifdef DSTAR_PC_HAVE_DMRVOC
+#include "ambe.h"                                /* va3bpf/dmr-vocoder c/ambe (fixed point) */
+static ambe_encoder s_dv_enc;
+static ambe_decoder s_dv_dec;
+#endif
 
 /* ---------------------------------------------------------------- decoder choice */
 static vocoder_decoder_t s_decoder = VOCODER_DEC_MBELIB;
@@ -29,15 +34,21 @@ static mbers_dstar_enc *s_mbers_enc;     /* made on first use */
 bool vocoder_encoder_available(vocoder_encoder_t e)
 {
 #ifdef DSTAR_PC_HAVE_MBE_RS
-    return e == VOCODER_ENC_MBELIB || e == VOCODER_ENC_MBERS;
-#else
-    return e == VOCODER_ENC_MBELIB;
+    if (e == VOCODER_ENC_MBERS) {
+        return true;
+    }
 #endif
+#ifdef DSTAR_PC_HAVE_DMRVOC
+    if (e == VOCODER_ENC_DMRVOC) {
+        return true;
+    }
+#endif
+    return e == VOCODER_ENC_MBELIB;
 }
 
 const char *vocoder_encoder_name(vocoder_encoder_t e)
 {
-    return e == VOCODER_ENC_MBERS ? "mbe-rs" : "mbelib-neo";
+    return e == VOCODER_ENC_MBERS ? "mbe-rs" : (e == VOCODER_ENC_DMRVOC ? "dmr-vocoder" : "mbelib-neo");
 }
 
 bool vocoder_set_encoder(vocoder_encoder_t e)
@@ -53,6 +64,9 @@ bool vocoder_set_encoder(vocoder_encoder_t e)
     if (s_mbers_enc) {
         mbers_dstar_enc_reset(s_mbers_enc);
     }
+#endif
+#ifdef DSTAR_PC_HAVE_DMRVOC
+    ambe_enc_init_dstar(&s_dv_enc);
 #endif
     s_encoder = e;
     return true;
@@ -81,15 +95,21 @@ bool vocoder_init(void)
 bool vocoder_decoder_available(vocoder_decoder_t d)
 {
 #ifdef DSTAR_PC_HAVE_MBE_RS
-    return d == VOCODER_DEC_MBELIB || d == VOCODER_DEC_MBERS;
-#else
-    return d == VOCODER_DEC_MBELIB;
+    if (d == VOCODER_DEC_MBERS) {
+        return true;
+    }
 #endif
+#ifdef DSTAR_PC_HAVE_DMRVOC
+    if (d == VOCODER_DEC_DMRVOC) {
+        return true;
+    }
+#endif
+    return d == VOCODER_DEC_MBELIB;
 }
 
 const char *vocoder_decoder_name(vocoder_decoder_t d)
 {
-    return d == VOCODER_DEC_MBERS ? "mbe-rs" : "mbelib-neo";
+    return d == VOCODER_DEC_MBERS ? "mbe-rs" : (d == VOCODER_DEC_DMRVOC ? "dmr-vocoder" : "mbelib-neo");
 }
 
 bool vocoder_set_decoder(vocoder_decoder_t d)
@@ -105,6 +125,9 @@ bool vocoder_set_decoder(vocoder_decoder_t d)
     if (s_mbers) {
         mbers_dstar_reset(s_mbers);
     }
+#endif
+#ifdef DSTAR_PC_HAVE_DMRVOC
+    ambe_dec_init(&s_dv_dec);
 #endif
     s_decoder = d;
     return true;
@@ -361,6 +384,13 @@ int vocoder_latency_frames(void)
         return mbers_dstar_enc_latency() - 1;
     }
 #endif
+#ifdef DSTAR_PC_HAVE_DMRVOC
+    if (s_encoder == VOCODER_ENC_DMRVOC) {
+        /* its look-ahead (AMBE_ENC_DELAY) + about one frame more analysis delay than mbelib-neo (measured by
+         * cross-correlation on speech, 2026-12-05) */
+        return 2;
+    }
+#endif
     return 0;
 }
 
@@ -382,6 +412,9 @@ void vocoder_tx_start(void)
     if (s_mbers_enc) {
         mbers_dstar_enc_reset(s_mbers_enc);
     }
+#endif
+#ifdef DSTAR_PC_HAVE_DMRVOC
+    ambe_enc_init_dstar(&s_dv_enc);
 #endif
 }
 
@@ -434,6 +467,14 @@ void vocoder_encode(const int16_t pcm[160], uint8_t ambe[9])
         return;
     }
 #endif
+#ifdef DSTAR_PC_HAVE_DMRVOC
+    if (s_encoder == VOCODER_ENC_DMRVOC) {
+        if (!ambe_enc_frame(&s_dv_enc, work, ambe)) {
+            memcpy(ambe, SILENCE, 9);            /* its look-ahead: nothing out yet */
+        }
+        return;
+    }
+#endif
     if (!ambe_encode_dstar(work, ambe)) {
         memcpy(ambe, ambe_codec_is_2450() ? ambe_codec_silence() : SILENCE, 9);
     }
@@ -452,6 +493,9 @@ void vocoder_rx_start(void)
         mbers_dstar_reset(s_mbers);
     }
 #endif
+#ifdef DSTAR_PC_HAVE_DMRVOC
+    ambe_dec_init(&s_dv_dec);
+#endif
 }
 
 bool vocoder_decode(const uint8_t ambe[9], int16_t pcm[160])
@@ -459,6 +503,12 @@ bool vocoder_decode(const uint8_t ambe[9], int16_t pcm[160])
 #ifdef DSTAR_PC_HAVE_MBE_RS
     if (s_decoder == VOCODER_DEC_MBERS && s_mbers) {
         return mbers_dstar_decode(s_mbers, ambe, pcm) > 0;   /* a repeated / muted frame is still played */
+    }
+#endif
+#ifdef DSTAR_PC_HAVE_DMRVOC
+    if (s_decoder == VOCODER_DEC_DMRVOC) {
+        int kind = ambe_dec_frame_dstar(&s_dv_dec, ambe, pcm);   /* 'V' 'R' 'E' 'T' 'M' */
+        return kind == 'V' || kind == 'R' || kind == 'T';
     }
 #endif
     if (!ambe_decode_dstar(ambe, pcm)) {

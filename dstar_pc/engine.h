@@ -35,8 +35,8 @@ typedef struct {
     bool radio_monitor_tx;         /* our own (software-encoded) transmissions are also sent to the radio */
     bool radio_to_net;             /* the radio's own transmissions (its PTT) go out on the reflector */
     char vocoder[80];              /* where encoding runs: "" = built in, "192.168.0.100[:2460]" = ESP32 over UDP */
-    int decoder;                   /* which decoder plays received AMBE: 0 = mbelib-neo, 1 = mbe-rs (vocoder.h) */
-    int encoder;                   /* the built-in encoder (vocoder ""): 0 = mbelib-neo, 1 = mbe-rs (vocoder.h) */
+    int decoder;                   /* which decoder plays received AMBE: 0 = mbelib-neo, 1 = mbe-rs, 2 = dmr-vocoder */
+    int encoder;                   /* the built-in encoder (vocoder ""): 0 = mbelib-neo, 1 = mbe-rs, 2 = dmr-vocoder */
 } engine_cfg_t;
 
 typedef enum { LINK_OFF, LINK_CONNECTING, LINK_UP, LINK_REFUSED } link_state_t;
