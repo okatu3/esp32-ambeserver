@@ -21,12 +21,13 @@
 #include "engine.h"
 #include "version.h"
 #include "mic_win.h"
+#include "vocoder.h"
 
 enum {
     ID_NAME = 100, ID_HOST, ID_MODULE, ID_PROTO, ID_CONNECT, ID_MYCALL, ID_SUFFIX, ID_UR, ID_MSG, ID_MIC, ID_SPK,
     ID_TXGAIN, ID_RXGAIN, ID_JITTER, ID_PTT, ID_STATUS, ID_RXINFO, ID_HEARD, ID_LOG,
     ID_SAVEWAV, ID_MODE, ID_COMPORT, ID_RPLAY, ID_RMON, ID_RNET, ID_RADIOSTAT, ID_COMHINT, ID_CODER,
-    ID_CODERADDR, ID_SETBTN, ID_SETCLOSE, ID_COMPICK, ID_REFLPICK, ID_REFLHINT, ID_URKIND,
+    ID_CODERADDR, ID_SETBTN, ID_SETCLOSE, ID_COMPICK, ID_REFLPICK, ID_REFLHINT, ID_URKIND, ID_DECODER,
     ID_TIMER = 1
 };
 #define WM_APP_LOG (WM_APP + 1)
@@ -776,6 +777,7 @@ static void load_settings(void)
     ini_get(L"jitter_ms", L"300", ID_JITTER);
     ini_get(L"encoder_addr", L"192.168.0.100", ID_CODERADDR);
     SendMessageW(ctl(ID_CODER), CB_SETCURSEL, GetPrivateProfileIntW(L"station", L"encoder", 0, s_ini) != 0, 0);
+    SendMessageW(ctl(ID_DECODER), CB_SETCURSEL, GetPrivateProfileIntW(L"station", L"decoder", 0, s_ini) == 1, 0);
     SendMessageW(ctl(ID_PROTO), CB_SETCURSEL, GetPrivateProfileIntW(L"station", L"protocol", 0, s_ini), 0);
     SendMessageW(ctl(ID_MODE), CB_SETCURSEL, GetPrivateProfileIntW(L"station", L"mode", 0, s_ini), 0);
     SendMessageW(ctl(ID_MIC), CB_SETCURSEL, GetPrivateProfileIntW(L"station", L"mic", -1, s_ini) + 1, 0);
@@ -804,6 +806,7 @@ static void save_settings(void)
     ini_put(L"jitter_ms", ID_JITTER);
     ini_put(L"encoder_addr", ID_CODERADDR);
     ini_put_int(L"encoder", SendMessageW(ctl(ID_CODER), CB_GETCURSEL, 0, 0) == 1);
+    ini_put_int(L"decoder", SendMessageW(ctl(ID_DECODER), CB_GETCURSEL, 0, 0) == 1);
     ini_put_int(L"protocol", (int)SendMessageW(ctl(ID_PROTO), CB_GETCURSEL, 0, 0));
     ini_put_int(L"mode", (int)SendMessageW(ctl(ID_MODE), CB_GETCURSEL, 0, 0));
     ini_put_int(L"mic", (int)SendMessageW(ctl(ID_MIC), CB_GETCURSEL, 0, 0) - 1);
@@ -965,7 +968,8 @@ static void make_summary(summary_t *s)
     } else {
         swprintf(s->row[1], 80, L"%ls", port[0] ? port : L"使わない");
     }
-    swprintf(s->row[2], 80, L"%ls", SendMessageW(ctl(ID_CODER), CB_GETCURSEL, 0, 0) == 1 ? addr : L"内蔵（この PC）");
+    swprintf(s->row[2], 80, L"%ls%ls", SendMessageW(ctl(ID_CODER), CB_GETCURSEL, 0, 0) == 1 ? addr : L"内蔵（この PC）",
+             SendMessageW(ctl(ID_DECODER), CB_GETCURSEL, 0, 0) == 1 ? L"  ·  復号 mbe-rs" : L"");
 
     if (msg[0]) {
         swprintf(s->detail[0], 220, L"メッセージ  %ls", msg);
@@ -1257,6 +1261,7 @@ static void do_connect(void)
             return;
         }
     }
+    c.decoder = SendMessageW(ctl(ID_DECODER), CB_GETCURSEL, 0, 0) == 1 ? VOCODER_DEC_MBERS : VOCODER_DEC_MBELIB;
     c.radio_play_rx = tg_get(ctl(ID_RPLAY));
     c.radio_monitor_tx = tg_get(ctl(ID_RMON));
     c.radio_to_net = tg_get(ctl(ID_RNET));
@@ -2149,6 +2154,16 @@ static void create_settings(void)
     label(L"アドレス", 28, y, 90);
     field(ID_CODERADDR, 122, y, 170, 60, false, false);
     note(L"IP なら Wi-Fi（UDP 2460）、COM5 なら USB", 302, y + 1, 176, 32, -1);
+
+    y = card(12, 276, 96, L"復号（受信の音）");
+    label(L"復号器", 28, y, 90);
+    HWND dc = combo(ID_DECODER, 122, y, 220, CBS_DROPDOWNLIST);
+    SendMessageW(dc, CB_ADDSTRING, 0, (LPARAM)L"mbelib-neo（従来）");
+    SendMessageW(dc, CB_ADDSTRING, 0, (LPARAM)(vocoder_decoder_available(VOCODER_DEC_MBERS)
+                                                ? L"mbe-rs" : L"mbe-rs（このビルドには無し）"));
+    note(vocoder_decoder_available(VOCODER_DEC_MBERS) ? L"受信の音だけ。送信は変わりません"
+                                                      : L"Rust を入れてビルドすると使えます",
+         352, y + 1, 126, 32, -1);
 
     /* right column */
     y = card(504, 12, 200, L"音声");
