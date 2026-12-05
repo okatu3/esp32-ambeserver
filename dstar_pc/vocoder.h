@@ -21,7 +21,17 @@ void vocoder_tx_start(void);
 void vocoder_seed_noise(const int16_t *pcm, int frames);
 /* 160 samples (20 ms, 8 kHz) -> 9 bytes D-STAR AMBE. */
 void vocoder_encode(const int16_t pcm[160], uint8_t ambe[9]);
+/* Which decoder turns received AMBE into sound (all decoding: the network, the radio's PTT, the WAV files).
+ * Encoding is not affected (mbe-rs has no encoder). VOCODER_DEC_MBERS is there only when dstar_pc was built with
+ * Rust (DSTAR_PC_HAVE_MBE_RS); otherwise vocoder_set_decoder() falls back to mbelib-neo and returns false.
+ * Set it between calls (it resets the decoder). */
+typedef enum { VOCODER_DEC_MBELIB = 0, VOCODER_DEC_MBERS = 1 } vocoder_decoder_t;
+bool vocoder_decoder_available(vocoder_decoder_t d);
+bool vocoder_set_decoder(vocoder_decoder_t d);
+vocoder_decoder_t vocoder_decoder(void);
+const char *vocoder_decoder_name(vocoder_decoder_t d);
 /* Before a received call: fresh decoder history. */
 void vocoder_rx_start(void);
-/* 9 bytes -> 160 samples; false when the frame could not be decoded (pcm is then silence). */
+/* 9 bytes -> 160 samples; false when the frame could not be decoded (mbelib-neo: pcm is then silence; mbe-rs:
+ * pcm is its repeat or mute of the last good frame). */
 bool vocoder_decode(const uint8_t ambe[9], int16_t pcm[160]);
