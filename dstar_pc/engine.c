@@ -18,6 +18,7 @@
 #include "itap_radio.h"
 #include "mic_win.h"
 #include "serial_win.h"
+#include "post_filter.h"
 #include "vocoder.h"
 #include "wav.h"
 
@@ -84,6 +85,7 @@ void engine_default_cfg(engine_cfg_t *c)
 {
     memset(c, 0, sizeof(*c));
     c->mode = MODE_REFLECTOR;
+    c->rx_filter = true;
     strcpy(c->com_port, "COM21");
     c->refl.proto = REFL_DEXTRA;
     c->refl.mymod = 'D';
@@ -265,6 +267,7 @@ static void rx_start(const dstar_header_t *h, uint16_t sid, double t)
     }
     dstar_rx_init(&R.sd);
     vocoder_rx_start();
+    pf_reset();
     if (s_spk) {
         R.at_start = *audio_stats(s_spk);
     }
@@ -307,6 +310,7 @@ static void rx_voice(const uint8_t frame[DSTAR_FRAME_LEN], double t)
     }
     int16_t pcm[160];
     vocoder_decode(frame, pcm);
+    pf_process(pcm);
     apply_gain(pcm, 160, s_cfg.rx_gain_db);
     if (s_spk) {
         audio_push(s_spk, pcm);
@@ -570,6 +574,9 @@ static void radio_header(void *ctx, const dstar_header_t *h)
         udp_send(pkt, n);
     }
     RT.decode = !R.active && !T.active;   /* the decoder is shared: only when nothing else is decoded */
+    if (RT.decode) {
+        pf_reset();
+    }
     if (s_cfg.wav_dir[0]) {
         SYSTEMTIME st;
         GetLocalTime(&st);
@@ -641,6 +648,7 @@ static void radio_voice(void *ctx, const uint8_t frame[DSTAR_FRAME_LEN], unsigne
          * quality is judged on genuine frames. */
         int16_t pcm[160];
         vocoder_decode(frame, pcm);
+        pf_process(pcm);
         if (RT.wav.f) {
             wav_write(&RT.wav, pcm, 160);
         }
@@ -747,7 +755,8 @@ static DWORD WINAPI run(LPVOID arg)
               vocoder_encoder_name((vocoder_encoder_t)s_cfg.encoder), vocoder_encoder_name(vocoder_encoder()));
     }
     if (vocoder_set_decoder((vocoder_decoder_t)s_cfg.decoder)) {
-        logf_("decoder: %s", vocoder_decoder_name(vocoder_decoder()));
+        logf_("decoder: %s, receive filter %s", vocoder_decoder_name(vocoder_decoder()),
+              !pf_available() ? "not available" : pf_enabled() ? "on" : "off");
     } else {
         logf_("[W] decoder: %s is not available (not in this build, or no DV3000), using %s",
               vocoder_decoder_name((vocoder_decoder_t)s_cfg.decoder), vocoder_decoder_name(vocoder_decoder()));
@@ -1005,6 +1014,16 @@ static DWORD WINAPI run(LPVOID arg)
     return 0;
 }
 
+/* The weights of the receive post-filter are a resource of the program. */
+static void load_post_filter(void)
+{
+    HRSRC r = FindResourceA(NULL, "POSTFILTER", MAKEINTRESOURCEA(10));   /* RT_RCDATA */
+    HGLOBAL g = r ? LoadResource(NULL, r) : NULL;
+    if (g) {
+        pf_load(LockResource(g), SizeofResource(NULL, r));
+    }
+}
+
 static bool init_once(void)
 {
     static bool done, ok;
@@ -1016,6 +1035,7 @@ static bool init_once(void)
         srand((unsigned)GetTickCount());
         s_st.mic_dbfs = s_st.rx_dbfs = -99;
         ok = vocoder_init();
+        load_post_filter();
         done = true;
     }
     return ok;
@@ -1028,6 +1048,7 @@ bool engine_start(const engine_cfg_t *c, engine_log_fn log)
     }
     s_cfg = *c;
     s_log = log;
+    pf_enable(c->rx_filter);
     memset(&s_st, 0, sizeof(s_st));
     s_st.mic_dbfs = s_st.rx_dbfs = -99;
     InterlockedExchange(&s_stop, 0);
@@ -1060,6 +1081,11 @@ bool engine_running(void)
 void engine_set_ptt(bool on)
 {
     InterlockedExchange(&s_ptt, on ? 1 : 0);
+}
+
+void engine_set_rx_filter(bool on)
+{
+    pf_enable(on);
 }
 
 void engine_set_ur(const char *ur)

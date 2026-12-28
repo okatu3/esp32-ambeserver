@@ -7,7 +7,7 @@ set(ROOT "${CMAKE_CURRENT_LIST_DIR}/..")
 include("${ROOT}/pc_server/mbelib_neo.cmake")
 
 add_library(dstar_core STATIC
-    engine.c refl.c vocoder.c mic_win.c itap_host.c
+    engine.c refl.c vocoder.c post_filter.c mic_win.c itap_host.c
     "${ROOT}/vradio/dstar.c" "${ROOT}/vradio/audio_win.c" "${ROOT}/vradio/wav.c"
     "${ROOT}/vradio/itap_radio.c" "${ROOT}/vradio/serial_win.c"
     "${ROOT}/main/ambe_codec.c" "${ROOT}/main/audio_pre.c" "${ROOT}/main/noise_reduce.c")
@@ -83,6 +83,8 @@ if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/gui_main.c")
         target_link_options(dstar_pc PRIVATE -municode)   # wWinMain (Unicode window)
     endif()
 endif()
+
+set_source_files_properties(dstar_cli.rc dstar_pc.rc PROPERTIES OBJECT_DEPENDS "${CMAKE_CURRENT_LIST_DIR}/post_filter.bin")
 
 foreach(t dstar_core dstar_cli dstar_pc)
     if(TARGET ${t})

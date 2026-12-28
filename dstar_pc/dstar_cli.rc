@@ -1,4 +1,5 @@
-// dstar_cli.exe: version information only (see version.h).
+// dstar_cli.exe: version information (see version.h) and the weights of the receive post-filter.
+POSTFILTER 10 "post_filter.bin"
 
 #include <winver.h>
 #include "version.h"
