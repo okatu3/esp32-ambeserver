@@ -18,6 +18,7 @@ BlueDV に近い使い方ですが、AMBE の符号化と復号を ESP32 版や 
 | `refl.c` | DExtra・DCS のパケット（xlxd のソースと、本物のリフレクターで確かめた形式） |
 | `vocoder.c` | 符号化は `main/dv3000_protocol.c` を同じプロセスで呼ぶ（pc_server と同じ前処理と符号化）、復号は `main/ambe_codec.c`（mbelib-neo）か mbe-rs（設定で選ぶ） |
 | `mbe_rs\` | mbe-rs（[okatu3/mbe-rs](https://github.com/okatu3/mbe-rs)。[enactive-systems/mbe-rs](https://github.com/enactive-systems/mbe-rs) に D-STAR の符号器を足したフォーク、MIT、純粋な Rust）の D-STAR 復号器・符号器を C から呼ぶための小さなクレート（`mbe_rs.h`、静的ライブラリ）。Rust があるときだけビルドに入る |
+| `post_filter.c` | 受信の音質改善（復号の後）。重みは `post_filter.bin`、学習の道具は `../tools/post_filter/` |
 | `mic_win.c` | マイク（waveIn、8 kHz 16 bit） |
 | `gui_main.c` | 画面（無線機の表示部のような暗い配色：黒いパネルに緑の表示、黄色の PTT。主画面・設定・リフレクターを選ぶ）。`dstar_pc.rc`・`dstar_pc.manifest`・`dstar_pc.ico`（`make_icon.ps1` で作る。`dstar_pc_icon.png` はその 256 ドットの絵） |
 | `hosts\` | リフレクターの一覧（Pi-Star の `XLXHosts.txt`・`DExtra_Hosts.txt`・`DCS_Hosts.txt`）と、RS-MS3W の宛先の一覧 `JARL_Repeaters.txt`（JARL の D-STAR レピーター 248 局・277 宛先、2026-10-01 現在）。ビルドで `build_dstar_pc\hosts\` に写る |
@@ -49,6 +50,16 @@ AMBE を送って 160 サンプルを待つ（60 ms まで、遅れたら無音�
 送信（符号化）は下の「符号化器の選択」で別に選ぶ。
 Rust なしでビルドした exe では「mbe-rs（このビルドには無し）」と出て、選んでもログに `[W]` を出して mbelib-neo で復号する。
 mbe-rs は、FEC で直せないほど壊れたフレームを、自分の規則で前のフレームの繰り返しか消音にして鳴らす。
+
+### 受信の音質改善（2026-12-28）
+設定の「復号（受信の音）」の「受信の音質改善」で入切する（既定は入。`dstar_pc.ini` の `rx_filter=`、`dstar_cli --no-rx-filter`）。
+聞いている途中でも切り替えられる。復号した音を作り直すのではなく、8 ms ごとに、0〜4 kHz を 129 に分けた帯域の強さだけを
+小さなニューラルネットで整える（最大 ±9 dB。`post_filter.c`、重みは `post_filter.bin` で、exe の中に入る）。
+* 効くのは受信の音：リフレクターからの交信、無線機（ID-31）の PTT の音、`recordings\` のその WAV。
+  送信、無線機へ渡す AMBE、`.ambe`、`_tx_ab.wav` には効かない。
+* 入のとき、音は 28 ms 遅れる。切で始まった交信の音は、復号したままで 1 サンプルも変わらない。
+* 学習は内蔵 mbelib（mbelib-neo 2.6.15）の符号化と復号の音で行った。本物のチップが作った AMBE とほかの復号器の音では、学習していない。
+  mbelib-neo を上げて音が変わったら、`tools\post_filter\` で学習し直す（ambe_roundtrip.c → prepare.py → train.py → export.py）。
 
 ### 符号化器の選択（内蔵 mbelib-neo ／ 内蔵 mbe-rs ／ ESP32）
 設定の「符号化」の「方式」で選ぶ（`dstar_pc.ini` の `encoder=0` が内蔵 mbelib-neo（従来・既定）、`encoder=1` が ESP32 など（DV3000）、
