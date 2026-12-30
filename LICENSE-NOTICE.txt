@@ -18,3 +18,6 @@ mbe-rs (dstar_pc only, fetched by Cargo when dstar_pc is built with Rust; not in
 Receive post-filter of dstar_pc (dstar_pc/post_filter.bin): weights trained for this project on clean speech of the
   Edinburgh 56 speaker dataset (https://datashare.is.ed.ac.uk/handle/10283/2791; its license is linked there), taken from
   https://github.com/microsoft/MS-SNSD. No recordings are included.
+
+High-band restoration of dstar_pc (dstar_pc/hf_restore_net.h): weights trained for this project on part of FLEURS
+  (Japanese and English; Conneau et al. 2022, https://arxiv.org/abs/2205.12446; License: CC BY 4.0). No recordings are included.

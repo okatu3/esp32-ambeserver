@@ -7,7 +7,7 @@ set(ROOT "${CMAKE_CURRENT_LIST_DIR}/..")
 include("${ROOT}/pc_server/mbelib_neo.cmake")
 
 add_library(dstar_core STATIC
-    engine.c refl.c vocoder.c post_filter.c mic_win.c itap_host.c
+    engine.c refl.c vocoder.c post_filter.c hf_restore.c mic_win.c itap_host.c
     "${ROOT}/vradio/dstar.c" "${ROOT}/vradio/audio_win.c" "${ROOT}/vradio/wav.c"
     "${ROOT}/vradio/itap_radio.c" "${ROOT}/vradio/serial_win.c"
     "${ROOT}/main/ambe_codec.c" "${ROOT}/main/audio_pre.c" "${ROOT}/main/noise_reduce.c")

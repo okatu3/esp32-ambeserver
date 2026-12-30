@@ -18,6 +18,7 @@
 #include "itap_radio.h"
 #include "mic_win.h"
 #include "serial_win.h"
+#include "hf_restore.h"
 #include "post_filter.h"
 #include "vocoder.h"
 #include "wav.h"
@@ -86,6 +87,7 @@ void engine_default_cfg(engine_cfg_t *c)
     memset(c, 0, sizeof(*c));
     c->mode = MODE_REFLECTOR;
     c->rx_filter = true;
+    c->rx_hf = true;
     strcpy(c->com_port, "COM21");
     c->refl.proto = REFL_DEXTRA;
     c->refl.mymod = 'D';
@@ -207,6 +209,21 @@ static struct {
     unsigned radio_seq;
 } R;
 
+/* A recording is 16 kHz when "高域の復元" was on at the start of the call, else 8 kHz without its delay. */
+static uint32_t rx_wav_rate(void)
+{
+    return hr_enabled() ? 16000 : 8000;
+}
+
+static void rx_wav(wav_t *w, const int16_t pcm[160], const int16_t wide[HR_OUT])
+{
+    if (w->rate == 16000) {
+        wav_write(w, wide, HR_OUT);
+    } else {
+        wav_write(w, pcm, 160);
+    }
+}
+
 static void rx_finish(const char *why)
 {
     if (!R.active) {
@@ -268,6 +285,7 @@ static void rx_start(const dstar_header_t *h, uint16_t sid, double t)
     dstar_rx_init(&R.sd);
     vocoder_rx_start();
     pf_reset();
+    hr_reset();
     if (s_spk) {
         R.at_start = *audio_stats(s_spk);
     }
@@ -282,7 +300,7 @@ static void rx_start(const dstar_header_t *h, uint16_t sid, double t)
         }
         snprintf(path, sizeof(path), "%s\\%04u%02u%02u_%02u%02u%02u_%s.wav", s_cfg.wav_dir, st.wYear, st.wMonth % 13u,
                  st.wDay % 32u, st.wHour % 24u, st.wMinute % 60u, st.wSecond % 60u, my[0] ? my : "unknown");
-        wav_open(&R.wav, path);
+        wav_open_rate(&R.wav, path, rx_wav_rate());
     }
     /* flag1 bits 2..0 (D-STAR): 1 relay unavailable, 2 no response, 3 ACK, 4 resend, 6 auto reply */
     static const char *const status[8] = { "", "  [relay unavailable]", "  [no response]", "  [ACK]", "  [resend]",
@@ -308,14 +326,15 @@ static void rx_voice(const uint8_t frame[DSTAR_FRAME_LEN], double t)
         R.radio_seq = R.frames % DSTAR_SUPERFRAME;
         itap_host_send_voice(&s_rhost, frame, R.radio_seq);
     }
-    int16_t pcm[160];
+    int16_t pcm[160], wide[HR_OUT];
     vocoder_decode(frame, pcm);
     pf_process(pcm);
     apply_gain(pcm, 160, s_cfg.rx_gain_db);
+    hr_process(pcm, wide, !pf_enabled());
     if (s_spk) {
-        audio_push(s_spk, pcm);
+        audio_push(s_spk, wide);
     }
-    wav_write(&R.wav, pcm, 160);
+    rx_wav(&R.wav, pcm, wide);
     dstar_rx_frame(&R.sd, frame);
     R.frames++;
     float lv = level_dbfs(pcm, 160);
@@ -576,6 +595,7 @@ static void radio_header(void *ctx, const dstar_header_t *h)
     RT.decode = !R.active && !T.active;   /* the decoder is shared: only when nothing else is decoded */
     if (RT.decode) {
         pf_reset();
+        hr_reset();
     }
     if (s_cfg.wav_dir[0]) {
         SYSTEMTIME st;
@@ -596,7 +616,7 @@ static void radio_header(void *ctx, const dstar_header_t *h)
         }
         if (RT.decode) {
             snprintf(path, sizeof(path), "%s.wav", base);
-            wav_open(&RT.wav, path);
+            wav_open_rate(&RT.wav, path, rx_wav_rate());
             vocoder_rx_start();
         }
     }
@@ -646,15 +666,16 @@ static void radio_voice(void *ctx, const uint8_t frame[DSTAR_FRAME_LEN], unsigne
     if (RT.decode) {
         /* Played as well as saved: the radio's AMBE comes from a real DVSI chip, so this is how our decoder's
          * quality is judged on genuine frames. */
-        int16_t pcm[160];
+        int16_t pcm[160], wide[HR_OUT];
         vocoder_decode(frame, pcm);
         pf_process(pcm);
+        hr_process(pcm, wide, !pf_enabled());
         if (RT.wav.f) {
-            wav_write(&RT.wav, pcm, 160);
+            rx_wav(&RT.wav, pcm, wide);
         }
         if (s_spk) {
-            apply_gain(pcm, 160, s_cfg.rx_gain_db);
-            audio_push(s_spk, pcm);
+            apply_gain(wide, HR_OUT, s_cfg.rx_gain_db);
+            audio_push(s_spk, wide);
         }
     }
     EnterCriticalSection(&s_cs);
@@ -755,8 +776,8 @@ static DWORD WINAPI run(LPVOID arg)
               vocoder_encoder_name((vocoder_encoder_t)s_cfg.encoder), vocoder_encoder_name(vocoder_encoder()));
     }
     if (vocoder_set_decoder((vocoder_decoder_t)s_cfg.decoder)) {
-        logf_("decoder: %s, receive filter %s", vocoder_decoder_name(vocoder_decoder()),
-              !pf_available() ? "not available" : pf_enabled() ? "on" : "off");
+        logf_("decoder: %s, receive filter %s, high band %s", vocoder_decoder_name(vocoder_decoder()),
+              !pf_available() ? "not available" : pf_enabled() ? "on" : "off", hr_enabled() ? "on" : "off");
     } else {
         logf_("[W] decoder: %s is not available (not in this build, or no DV3000), using %s",
               vocoder_decoder_name((vocoder_decoder_t)s_cfg.decoder), vocoder_decoder_name(vocoder_decoder()));
@@ -786,7 +807,7 @@ static DWORD WINAPI run(LPVOID arg)
         timeEndPeriod(1);
         return 0;
     }
-    s_spk = s_cfg.no_speaker ? NULL : audio_open(s_cfg.spk_device, s_cfg.jitter_ms);
+    s_spk = s_cfg.no_speaker ? NULL : audio_open_rate(s_cfg.spk_device, s_cfg.jitter_ms, 16000);
     mic_in_t *mic = s_cfg.tx_wav[0] ? NULL : mic_open(s_cfg.mic_device);
     if (s_cfg.tx_wav[0] && !load_wav(s_cfg.tx_wav)) {
         logf_("[E] cannot read %s", s_cfg.tx_wav);
@@ -1049,6 +1070,7 @@ bool engine_start(const engine_cfg_t *c, engine_log_fn log)
     s_cfg = *c;
     s_log = log;
     pf_enable(c->rx_filter);
+    hr_enable(c->rx_hf);
     memset(&s_st, 0, sizeof(s_st));
     s_st.mic_dbfs = s_st.rx_dbfs = -99;
     InterlockedExchange(&s_stop, 0);
@@ -1086,6 +1108,11 @@ void engine_set_ptt(bool on)
 void engine_set_rx_filter(bool on)
 {
     pf_enable(on);
+}
+
+void engine_set_rx_hf(bool on)
+{
+    hr_enable(on);
 }
 
 void engine_set_ur(const char *ur)

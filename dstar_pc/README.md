@@ -19,6 +19,7 @@ BlueDV に近い使い方ですが、AMBE の符号化と復号を ESP32 版や 
 | `vocoder.c` | 符号化は `main/dv3000_protocol.c` を同じプロセスで呼ぶ（pc_server と同じ前処理と符号化）、復号は `main/ambe_codec.c`（mbelib-neo）か mbe-rs（設定で選ぶ） |
 | `mbe_rs\` | mbe-rs（[okatu3/mbe-rs](https://github.com/okatu3/mbe-rs)。[enactive-systems/mbe-rs](https://github.com/enactive-systems/mbe-rs) に D-STAR の符号器を足したフォーク、MIT、純粋な Rust）の D-STAR 復号器・符号器を C から呼ぶための小さなクレート（`mbe_rs.h`、静的ライブラリ）。Rust があるときだけビルドに入る |
 | `post_filter.c` | 受信の音質改善（復号の後）。重みは `post_filter.bin`、学習の道具は `../tools/post_filter/` |
+| `hf_restore.c` | 高域の復元（受信の音質改善の後）。重みは `hf_restore_net.h`、学習の道具は `../tools/hf_restore/` |
 | `mic_win.c` | マイク（waveIn、8 kHz 16 bit） |
 | `gui_main.c` | 画面（無線機の表示部のような暗い配色：黒いパネルに緑の表示、黄色の PTT。主画面・設定・リフレクターを選ぶ）。`dstar_pc.rc`・`dstar_pc.manifest`・`dstar_pc.ico`（`make_icon.ps1` で作る。`dstar_pc_icon.png` はその 256 ドットの絵） |
 | `hosts\` | リフレクターの一覧（Pi-Star の `XLXHosts.txt`・`DExtra_Hosts.txt`・`DCS_Hosts.txt`）と、RS-MS3W の宛先の一覧 `JARL_Repeaters.txt`（JARL の D-STAR レピーター 248 局・277 宛先、2026-10-01 現在）。ビルドで `build_dstar_pc\hosts\` に写る |
@@ -60,6 +61,16 @@ mbe-rs は、FEC で直せないほど壊れたフレームを、自分の規則
 * 入のとき、音は 28 ms 遅れる。切で始まった交信の音は、復号したままで 1 サンプルも変わらない。
 * 学習は内蔵 mbelib（mbelib-neo 2.6.15）の符号化と復号の音で行った。本物のチップが作った AMBE とほかの復号器の音では、学習していない。
   mbelib-neo を上げて音が変わったら、`tools\post_filter\` で学習し直す（ambe_roundtrip.c → prepare.py → train.py → export.py）。
+
+### 高域の復元（2026-12-30）
+設定の「復号（受信の音）」の「高域の復元」で入切する（既定は入。`dstar_pc.ini` の `rx_hf=`、`dstar_cli --no-rx-hf`）。
+聞いている途中でも切り替えられる。D-STAR の音声に入っていない 3.4〜7.6 kHz を受信側で作って足し、こもった感じを減らす（`hf_restore.c`）。
+* 足す音は受信したものではなく、**復号した声からの推定**。声の細かい形は復号した音から作り、4 つの帯域の強さを 8 ms ごとに小さなニューラルネットで決める。
+* 「受信の音質改善」が切のときは、300〜3400 Hz に弱い固定のイコライザー（最大 +3 dB）もかける。
+* 効く範囲は「受信の音質改善」と同じ（送信、無線機へ渡す AMBE、`.ambe`、`_tx_ab.wav` には効かない）。
+* スピーカーへは入切に関係なく 16 kHz で出し、音は 28 ms 遅れる（「受信の音質改善」の 28 ms とは別）。
+  `recordings\` の受信の WAV は、交信の始めに入なら 16 kHz、切なら 8 kHz。
+* 学習は FLEURS（日本語・英語の朗読）を mbelib-neo と mbe-rs の符号化・復号に通した音で行った。本物のチップの AMBE では確かめていない。
 
 ### 符号化器の選択（内蔵 mbelib-neo ／ 内蔵 mbe-rs ／ ESP32）
 設定の「符号化」の「方式」で選ぶ（`dstar_pc.ini` の `encoder=0` が内蔵 mbelib-neo（従来・既定）、`encoder=1` が ESP32 など（DV3000）、

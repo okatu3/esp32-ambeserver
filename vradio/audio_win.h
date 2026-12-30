@@ -1,5 +1,5 @@
 #pragma once
-/* Speaker output for received calls (Win32 waveOut, 8 kHz, 16 bit, mono) with a jitter buffer: RS-MS3W delivers
+/* Speaker output for received calls (Win32 waveOut, 8 or 16 kHz, 16 bit, mono) with a jitter buffer: RS-MS3W delivers
  * voice faster than real time (one frame per ACK, about 16.6 ms apart) and the network adds gaps, so playback
  * starts only when `prebuffer_ms` of audio is queued, then runs at the sound card's own 20 ms pace.
  * Adaptive playout: a call can also arrive slower than real time on average (a Peanut call via XRF080 needed
@@ -10,7 +10,8 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#define AUDIO_FRAME 160                     /* samples per 20 ms frame */
+#define AUDIO_FRAME 160                     /* samples per 20 ms frame at 8 kHz */
+#define AUDIO_FRAME_MAX 320                 /* ... at 16 kHz */
 
 typedef struct audio_out audio_out_t;
 
@@ -23,10 +24,12 @@ typedef struct {
 
 /* device: -1 = Windows' default output. Returns NULL (and prints why) on failure. */
 audio_out_t *audio_open(int device, unsigned prebuffer_ms);
+/* The same for 8000 or 16000 samples per second: audio_push then takes rate / 50 samples. */
+audio_out_t *audio_open_rate(int device, unsigned prebuffer_ms, unsigned rate);
 void audio_close(audio_out_t *a);
 
 /* Queues one 20 ms frame (dropped, with a count, when more than 60 s are already waiting). */
-void audio_push(audio_out_t *a, const int16_t pcm[AUDIO_FRAME]);
+void audio_push(audio_out_t *a, const int16_t *pcm);
 /* The call ended: play what is queued even if it is less than the prebuffer. */
 void audio_end_of_call(audio_out_t *a);
 /* Recycles finished buffers and hands queued frames to the sound card. */

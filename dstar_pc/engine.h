@@ -38,6 +38,7 @@ typedef struct {
                                     * used by encoder / decoder VOCODER_*_REMOTE */
     int decoder;                   /* which decoder plays received AMBE: vocoder_decoder_t (3 = the DV3000) */
     bool rx_filter;                /* evens out the received voice after the decoder (post_filter.h) */
+    bool rx_hf;                    /* adds 3.4-7.6 kHz to the received voice (hf_restore.h) */
     int encoder;                   /* which encoder: vocoder_encoder_t (3 = the DV3000) */
 } engine_cfg_t;
 
@@ -71,6 +72,7 @@ void engine_stop(void);                                         /* ends a transm
 bool engine_running(void);
 void engine_set_ptt(bool on);
 void engine_set_rx_filter(bool on);                             /* any time, also while a call is heard */
+void engine_set_rx_hf(bool on);                                 /* the same */
 void engine_set_ur(const char *ur);                             /* UR for the next transmission (running only) */
 void engine_get_status(engine_status_t *s);
 

@@ -15,9 +15,10 @@
 struct audio_out {
     HWAVEOUT wo;
     WAVEHDR hdr[NBUF];
-    int16_t buf[NBUF][AUDIO_FRAME];
+    unsigned frame;                         /* samples per 20 ms */
+    int16_t buf[NBUF][AUDIO_FRAME_MAX];
     bool busy[NBUF];                        /* handed to the sound card, not yet done */
-    int16_t fifo[FIFO_LEN][AUDIO_FRAME];
+    int16_t fifo[FIFO_LEN][AUDIO_FRAME_MAX];
     bool quiet[FIFO_LEN];
     unsigned head, count;                   /* fifo read position and fill */
     unsigned prebuffer;                     /* frames: start threshold and the depth playout aims for */
@@ -48,15 +49,24 @@ void audio_list_devices(void)
 
 audio_out_t *audio_open(int device, unsigned prebuffer_ms)
 {
-    audio_out_t *a = calloc(1, sizeof(*a));
+    return audio_open_rate(device, prebuffer_ms, 8000);
+}
+
+audio_out_t *audio_open_rate(int device, unsigned prebuffer_ms, unsigned rate)
+{
+    audio_out_t *a = rate == 8000 || rate == 16000 ? calloc(1, sizeof(*a)) : NULL;
+    if (!a) {
+        return NULL;
+    }
+    a->frame = rate / 50;
     WAVEFORMATEX fmt;
     memset(&fmt, 0, sizeof(fmt));
     fmt.wFormatTag = WAVE_FORMAT_PCM;
     fmt.nChannels = 1;
-    fmt.nSamplesPerSec = 8000;
+    fmt.nSamplesPerSec = rate;
     fmt.wBitsPerSample = 16;
     fmt.nBlockAlign = 2;
-    fmt.nAvgBytesPerSec = 16000;
+    fmt.nAvgBytesPerSec = rate * 2;
     MMRESULT r = waveOutOpen(&a->wo, device < 0 ? WAVE_MAPPER : (UINT)device, &fmt, 0, 0, CALLBACK_NULL);
     if (r != MMSYSERR_NOERROR) {
         char msg[128] = "";
@@ -67,7 +77,7 @@ audio_out_t *audio_open(int device, unsigned prebuffer_ms)
     }
     for (int i = 0; i < NBUF; ++i) {
         a->hdr[i].lpData = (LPSTR)a->buf[i];
-        a->hdr[i].dwBufferLength = sizeof(a->buf[i]);
+        a->hdr[i].dwBufferLength = a->frame * sizeof(int16_t);
         waveOutPrepareHeader(a->wo, &a->hdr[i], sizeof(WAVEHDR));
     }
     a->prebuffer = (prebuffer_ms + 19) / 20;
@@ -90,19 +100,19 @@ void audio_close(audio_out_t *a)
     free(a);
 }
 
-void audio_push(audio_out_t *a, const int16_t pcm[AUDIO_FRAME])
+void audio_push(audio_out_t *a, const int16_t *pcm)
 {
     if (a->count == FIFO_LEN) {
         a->st.dropped++;
         return;
     }
     unsigned slot = (a->head + a->count) % FIFO_LEN;
-    memcpy(a->fifo[slot], pcm, sizeof(a->fifo[0]));
+    memcpy(a->fifo[slot], pcm, a->frame * sizeof(int16_t));
     float e = 0.0f;
-    for (int i = 0; i < AUDIO_FRAME; ++i) {
+    for (unsigned i = 0; i < a->frame; ++i) {
         e += (float)pcm[i] * (float)pcm[i];
     }
-    a->quiet[slot] = e < QUIET_RMS * QUIET_RMS * AUDIO_FRAME;
+    a->quiet[slot] = e < QUIET_RMS * QUIET_RMS * (float)a->frame;
     a->count++;
     a->flushing = false;
     unsigned q = audio_queued_ms(a);
@@ -155,7 +165,7 @@ void audio_pump(audio_out_t *a)
             --i;                                                  /* this sound card buffer is still free */
             continue;
         }
-        memcpy(a->buf[i], a->fifo[a->head], sizeof(a->buf[i]));
+        memcpy(a->buf[i], a->fifo[a->head], a->frame * sizeof(int16_t));
         unsigned max_repeats = total * 2 <= target ? 3 : (total < target ? 1 : 0);
         if (quiet && a->repeats < max_repeats) {
             a->repeats++;                                         /* play this pause frame once more */

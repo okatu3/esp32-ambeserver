@@ -27,7 +27,7 @@ enum {
     ID_NAME = 100, ID_HOST, ID_MODULE, ID_PROTO, ID_CONNECT, ID_MYCALL, ID_SUFFIX, ID_UR, ID_MSG, ID_MIC, ID_SPK,
     ID_TXGAIN, ID_RXGAIN, ID_JITTER, ID_PTT, ID_STATUS, ID_RXINFO, ID_HEARD, ID_LOG,
     ID_SAVEWAV, ID_MODE, ID_COMPORT, ID_RPLAY, ID_RMON, ID_RNET, ID_RADIOSTAT, ID_COMHINT, ID_CODER,
-    ID_CODERADDR, ID_SETBTN, ID_SETCLOSE, ID_COMPICK, ID_REFLPICK, ID_REFLHINT, ID_URKIND, ID_DECODER, ID_RXFILTER,
+    ID_CODERADDR, ID_SETBTN, ID_SETCLOSE, ID_COMPICK, ID_REFLPICK, ID_REFLHINT, ID_URKIND, ID_DECODER, ID_RXFILTER, ID_RXHF,
     ID_TIMER = 1
 };
 #define WM_APP_LOG (WM_APP + 1)
@@ -795,6 +795,7 @@ static void load_settings(void)
     SendMessageW(ctl(ID_MIC), CB_SETCURSEL, GetPrivateProfileIntW(L"station", L"mic", -1, s_ini) + 1, 0);
     SendMessageW(ctl(ID_SPK), CB_SETCURSEL, GetPrivateProfileIntW(L"station", L"speaker", -1, s_ini) + 1, 0);
     tg_set(ctl(ID_RXFILTER), GetPrivateProfileIntW(L"station", L"rx_filter", 1, s_ini) != 0);
+    tg_set(ctl(ID_RXHF), GetPrivateProfileIntW(L"station", L"rx_hf", 1, s_ini) != 0);
     tg_set(ctl(ID_SAVEWAV), GetPrivateProfileIntW(L"station", L"save_wav", 0, s_ini) != 0);
 }
 
@@ -825,6 +826,7 @@ static void save_settings(void)
     ini_put_int(L"mic", (int)SendMessageW(ctl(ID_MIC), CB_GETCURSEL, 0, 0) - 1);
     ini_put_int(L"speaker", (int)SendMessageW(ctl(ID_SPK), CB_GETCURSEL, 0, 0) - 1);
     ini_put_int(L"rx_filter", tg_get(ctl(ID_RXFILTER)));
+    ini_put_int(L"rx_hf", tg_get(ctl(ID_RXHF)));
     ini_put_int(L"save_wav", tg_get(ctl(ID_SAVEWAV)));
 }
 
@@ -1307,6 +1309,7 @@ static void do_connect(void)
     get_a(ID_JITTER, v, sizeof(v));
     c.jitter_ms = (unsigned)atoi(v) ? (unsigned)atoi(v) : 300;
     c.rx_filter = tg_get(ctl(ID_RXFILTER));
+    c.rx_hf = tg_get(ctl(ID_RXHF));
     if (tg_get(ctl(ID_SAVEWAV))) {
         /* recordings\ next to the program */
         wchar_t dir[MAX_PATH];
@@ -2156,7 +2159,7 @@ static void settings_open(void)
 static void create_settings(void)
 {
     s_set_wnd = make_window(L"dstar_pc_settings", settings_proc, L"dstar_pc - 設定",
-                            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, 996, 462, s_wnd, CW_USEDEFAULT, 0);
+                            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, 996, 496, s_wnd, CW_USEDEFAULT, 0);
     s_parent = s_set_wnd;
     s_set_cards.n = 0;
 
@@ -2184,7 +2187,7 @@ static void create_settings(void)
     field(ID_CODERADDR, 122, y, 170, 60, false, false);
     note(L"IP なら Wi-Fi（UDP 2460）、COM5 なら USB", 302, y + 1, 176, 32, -1);
 
-    y = card(12, 276, 130, L"復号（受信の音）");
+    y = card(12, 276, 164, L"復号（受信の音）");
     label(L"復号器", 28, y, 90);
     HWND dc = combo(ID_DECODER, 122, y, 220, CBS_DROPDOWNLIST);
     /* the same order and names as 符号化 (DEC_ROW); ESP32 = the address above */
@@ -2196,6 +2199,7 @@ static void create_settings(void)
                                                 ? L"内蔵 dmr-vocoder（聴き比べ）" : L"内蔵 dmr-vocoder（このビルドには無し）"));
     note(L"受信の音だけ。ESP32 は上のアドレス", 352, y + 1, 126, 32, -1);
     toggle(ID_RXFILTER, L"受信の音質改善（聞きながら切り替え可）", 28, y + 38, 450);
+    toggle(ID_RXHF, L"高域の復元（こもりを減らす。聞きながら切り替え可）", 28, y + 72, 450);
 
     /* right column */
     y = card(504, 12, 200, L"音声");
@@ -2236,9 +2240,9 @@ static void create_settings(void)
     toggle(ID_RNET, L"無線機の送信をリフレクターへ", 520, y + 68, 440);
 
     s_cur_bg = C_BG;
-    note(L"接続のしかた・COM ポート・リフレクター・UR は主画面で。変更は次の「接続」から使います（閉じると保存）。", 16, 420,
+    note(L"接続のしかた・COM ポート・リフレクター・UR は主画面で。変更は次の「接続」から使います（閉じると保存）。", 16, 454,
          820, 18, -1);
-    button(ID_SETCLOSE, L"閉じる", K_BUTTON, 854, 412, 130, 36);
+    button(ID_SETCLOSE, L"閉じる", K_BUTTON, 854, 446, 130, 36);
     s_parent = s_wnd;
 }
 
@@ -2366,6 +2370,9 @@ static void handle_command(WPARAM wp, LPARAM lp)
         break;
     case ID_RXFILTER:                          /* heard at once, also during a call */
         engine_set_rx_filter(tg_get(ctl(ID_RXFILTER)));
+        break;
+    case ID_RXHF:
+        engine_set_rx_hf(tg_get(ctl(ID_RXHF)));
         break;
     case ID_MODE:
     case ID_CODER:
